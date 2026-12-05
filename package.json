@@ -55,7 +55,8 @@
         "dsAutocomplete.model": {
           "type": "string",
           "default": "deepseek-v4-flash",
-          "enum": [
+          "examples": [
+            "deepseek-v4.1-flash",
             "deepseek-v4-flash",
             "deepseek-v4-pro",
             "deepseek-coder"

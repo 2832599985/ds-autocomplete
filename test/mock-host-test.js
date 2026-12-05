@@ -94,8 +94,11 @@ FakeDocument._nextId = 1;
 let capturedProvider = null;
 let registeredSelectors = [];
 let lastRequestBody = null;
+let lastRequestUrl = "";
 let requestCount = 0;
 let sseResponseText = ' world")';
+let sseChunks = null;
+let sseCrlf = false;
 let cursorTriggerCount = 0;
 let selectionListeners = [];
 let docListeners = [];
@@ -156,6 +159,7 @@ const mockVscode = {
 const mockHttps = {
   request: (url, opts, cb) => {
     requestCount++;
+    lastRequestUrl = url;
     const req = new EventEmitter();
     req.write = (body) => { lastRequestBody = JSON.parse(body); };
     req.end = () => {
@@ -166,11 +170,19 @@ const mockHttps = {
         // 同时给 FIM 形态(text)和 chat 形态(delta.content)——两条解析路径都能吃到。
         // 此前只有 text, chat 路径 delta.content 永远空串, T16 只断言请求体没暴露,
         // T23 全局编辑预测是第一个真消费 chat 响应内容的测试。
+        const sep = sseCrlf ? "\r\n\r\n" : "\n\n";
         const mk = (s) => JSON.stringify({ choices: [{ text: s, delta: { content: s } }] });
-        const c1 = `data: ${mk(sseResponseText.slice(0, 3))}\n\n`;
-        const c2 = `data: ${mk(sseResponseText.slice(3))}\n\ndata: [DONE]\n\n`;
-        res.emit("data", Buffer.from(c1));
-        res.emit("data", Buffer.from(c2));
+        if (sseChunks) {
+          for (const ch of sseChunks) {
+            res.emit("data", Buffer.from(`data: ${mk(ch)}${sep}`));
+          }
+          res.emit("data", Buffer.from(`data: [DONE]${sep}`));
+        } else {
+          const c1 = `data: ${mk(sseResponseText.slice(0, 3))}${sep}`;
+          const c2 = `data: ${mk(sseResponseText.slice(3))}${sep}data: [DONE]${sep}`;
+          res.emit("data", Buffer.from(c1));
+          res.emit("data", Buffer.from(c2));
+        }
       });
     };
     req.destroy = () => {};
@@ -793,7 +805,172 @@ async function run() {
   assert(!appliedEdit, "T26: 忽略不得 applyEdit");
   console.log("✓ T26 删除类预测(一键删除整行/忽略不动)");
 
-  console.log("\nALL 26 TESTS PASSED");
+  // ── T27: multi-line FIM early-resolve (>= 8 SSE tokens) preserves leading newline & indent ──
+  settings.commentToCode = false;
+  sseChunks = ["\n", "    ", "if", " x", " >", " 0", ":\n", "        ", "return", " x"];
+  const docT27 = new FakeDocument("def foo(x):");
+  const items27 = await capturedProvider.provideInlineCompletionItems(
+    docT27, new Position(0, 11), auto, cancelToken());
+  sseChunks = null;
+  assert(items27.length === 1, "T27: early-resolved multi-line completion must be returned");
+  assert.strictEqual(String(items27[0].insertText), "\n    if x > 0:",
+    `T27: early-resolve must preserve leading newline + indent, got ${JSON.stringify(items27[0].insertText)}`);
+  console.log("✓ T27 multi-line FIM early-resolve preserves leading newline and indentation");
+
+  // ── T28: suffix dedup must NOT strip leading newline + whitespace from completion ──
+  sseResponseText = "\n    return x";
+  const docT28 = new FakeDocument("def bar(x):\n    y = 1\n");
+  const items28 = await capturedProvider.provideInlineCompletionItems(
+    docT28, new Position(0, 11), auto, cancelToken());
+  assert(items28.length === 1, "T28: completion must be returned");
+  assert.strictEqual(String(items28[0].insertText), "\n    return x",
+    `T28: suffix dedup must not strip leading whitespace/newline, got ${JSON.stringify(items28[0].insertText)}`);
+  console.log("✓ T28 suffix dedup preserves leading newline and indentation");
+
+  // ── T29: leaked DeepSeek V4/V4.1 DSML tag and trailing garbage stripped ──
+  sseResponseText = "    return a + b\n</｜DSML｜ parameter>extra";
+  const docT29 = new FakeDocument("def mul(a, b):\n");
+  const items29 = await capturedProvider.provideInlineCompletionItems(
+    docT29, new Position(1, 0), auto, cancelToken());
+  assert(items29.length === 1, "T29: completion must be returned");
+  assert.strictEqual(String(items29[0].insertText), "    return a + b",
+    `T29: DSML tag and tail must be stripped, got ${JSON.stringify(items29[0].insertText)}`);
+
+  sseResponseText = "    return a - b\n</｜｜DSML｜｜ parameter>extra";
+  const docT29b = new FakeDocument("def mul2(a, b):\n");
+  const items29b = await capturedProvider.provideInlineCompletionItems(
+    docT29b, new Position(1, 0), auto, cancelToken());
+  assert(items29b.length === 1, "T29b: completion must be returned");
+  assert.strictEqual(String(items29b[0].insertText), "    return a - b",
+    `T29b: double-pipe DSML tag and tail must be stripped, got ${JSON.stringify(items29b[0].insertText)}`);
+  console.log("✓ T29 DSML tag (single & double pipe) and trailing content stripped");
+
+  // ── T30: missing leading newline restored for indented block at line-end, not for single-space mid-line ──
+  sseResponseText = "    return a + b";
+  const docT30a = new FakeDocument("def sub(a, b):\n\nprint(sub(2, 1))\n");
+  const items30a = await capturedProvider.provideInlineCompletionItems(
+    docT30a, new Position(0, 14), auto, cancelToken());
+  assert(items30a.length === 1, "T30a: completion must be returned");
+  assert.strictEqual(String(items30a[0].insertText), "\n    return a + b",
+    `T30a: indented block at line end must prepend newline, got ${JSON.stringify(items30a[0].insertText)}`);
+
+  sseResponseText = " + 2";
+  const docT30b = new FakeDocument("x = 1");
+  const items30b = await capturedProvider.provideInlineCompletionItems(
+    docT30b, new Position(0, 5), auto, cancelToken());
+  assert(items30b.length === 1, "T30b: completion must be returned");
+  assert.strictEqual(String(items30b[0].insertText), " + 2",
+    `T30b: single-space mid-line continuation must NOT prepend newline, got ${JSON.stringify(items30b[0].insertText)}`);
+
+  sseResponseText = "\t\treturn a\n\t}";
+  const docT30c = new FakeDocument("package main\n\nfunc max(a, b int) int {\n\tif a > b {\n\treturn b\n}\n", "go");
+  const items30c = await capturedProvider.provideInlineCompletionItems(
+    docT30c, new Position(3, 11), auto, cancelToken());
+  assert(items30c.length === 1, "T30c: completion must be returned");
+  assert.strictEqual(String(items30c[0].insertText), "\n\t\treturn a\n\t}",
+    `T30c: multi-tab indented block at line end must prepend newline, got ${JSON.stringify(items30c[0].insertText)}`);
+  console.log("✓ T30 line-end indented block (spaces & multi-tab) prepends newline without affecting mid-line spacing");
+
+  // ── T31: multiLine=false at line end: an indented next-line body can't get a newline in single-line mode;
+  //    gluing it ("def t31(a, b):    return a + b") is broken code, so it is dropped. Single-space inline text stays. ──
+  settings.multiLine = false;
+  sseResponseText = "    return a + b";
+  const docT31 = new FakeDocument("def t31(a, b):");
+  const items31 = await capturedProvider.provideInlineCompletionItems(
+    docT31, new Position(0, 14), auto, cancelToken());
+  assert(items31.length === 0,
+    `T31: multiLine=false must drop glued indented next-line body, got ${JSON.stringify(items31.map((it) => it.insertText))}`);
+  sseResponseText = " return a + b";
+  const docT31b = new FakeDocument("def t31b(a, b):");
+  const items31b = await capturedProvider.provideInlineCompletionItems(
+    docT31b, new Position(0, 15), auto, cancelToken());
+  settings.multiLine = true;
+  assert(items31b.length === 1, "T31b: single-space inline completion must be returned");
+  assert.strictEqual(String(items31b[0].insertText), " return a + b",
+    `T31b: multiLine=false must not prepend newline, got ${JSON.stringify(items31b[0].insertText)}`);
+  console.log("✓ T31 multiLine=false drops glued indented body, keeps single-space inline text without newline");
+
+  // ── T32: requestChat strips leaked DSML tag before JSON.parse in nextEdit ──
+  sseResponseText = '{"old": "total = 0", "new": "total = 42", "reason": "dsml"}\n</｜DSML｜ parameter>junk';
+  const docT32 = new FakeDocument("total = 0\nx = 1\n");
+  mockVscode.window.activeTextEditor = {
+    document: docT32,
+    selection: { active: new Position(1, 0), isEmpty: true },
+    revealRange() {},
+  };
+  statusBarText = "";
+  await commandHandlers["dsAutocomplete.nextEdit"]();
+  assert(statusBarText.includes("dsml"),
+    `T32: nextEdit must parse JSON cleanly after DSML strip, got statusBarText=${JSON.stringify(statusBarText)}`);
+  const items32 = await capturedProvider.provideInlineCompletionItems(
+    docT32, new Position(0, 9), auto, cancelToken());
+  assert(items32[0] && String(items32[0].insertText) === "total = 42",
+    `T32: nextEdit item must carry clean new text, got ${JSON.stringify(items32[0]?.insertText)}`);
+  console.log("✓ T32 requestChat strips leaked DSML before JSON parse");
+
+  // ── T33: CRLF (\r\n\r\n) SSE event delimiters work for streaming early-resolve ──
+  sseCrlf = true;
+  sseChunks = ["\n", "    ", "if", " y", " >", " 0", ":\n", "        ", "return", " y"];
+  const docT33 = new FakeDocument("def crlf_fn(y):");
+  const items33 = await capturedProvider.provideInlineCompletionItems(
+    docT33, new Position(0, 15), auto, cancelToken());
+  sseChunks = null;
+  sseCrlf = false;
+  assert(items33.length === 1, "T33: CRLF SSE completion must be returned");
+  assert.strictEqual(String(items33[0].insertText), "\n    if y > 0:",
+    `T33: CRLF SSE early-resolve failed, got ${JSON.stringify(items33[0].insertText)}`);
+  console.log("✓ T33 CRLF SSE event delimiters supported");
+
+  // ── T34: URL resolution across /beta/completions, /v1/completions, /v1, /v1/chat/completions, bare host ──
+  const savedApiBase = settings.apiBase;
+  sseResponseText = "pass";
+  // /beta/completions -> FIM stays /beta/completions, Chat goes to /v1/chat/completions
+  settings.apiBase = "https://api.example.com/beta/completions";
+  await capturedProvider.provideInlineCompletionItems(new FakeDocument("def u1(): "), new Position(0, 10), auto, cancelToken());
+  assert.strictEqual(lastRequestUrl, "https://api.example.com/beta/completions", "T34: /beta/completions FIM URL");
+  assert(lastRequestBody.prompt !== undefined && !lastRequestBody.messages, "T34: /beta/completions uses native FIM");
+
+  // /v1/completions -> FIM stays /v1/completions, Chat goes to /v1/chat/completions (not /v1/completions/v1/chat/completions)
+  settings.apiBase = "https://api.example.com/v1/completions";
+  await capturedProvider.provideInlineCompletionItems(new FakeDocument("def u2(): "), new Position(0, 10), auto, cancelToken());
+  assert.strictEqual(lastRequestUrl, "https://api.example.com/v1/completions", "T34: /v1/completions FIM URL");
+  sseResponseText = '{"old": "a = 1", "new": "a = 2", "reason": "ok"}';
+  const docT34 = new FakeDocument("a = 1\n");
+  mockVscode.window.activeTextEditor = { document: docT34, selection: { active: new Position(1, 0), isEmpty: true }, revealRange() {} };
+  await commandHandlers["dsAutocomplete.nextEdit"]();
+  assert.strictEqual(lastRequestUrl, "https://api.example.com/v1/chat/completions", "T34: /v1/completions resolves chat URL properly");
+
+  // /v1 -> Chat-FIM resolves to /v1/chat/completions with messages
+  sseResponseText = "pass";
+  settings.apiBase = "https://api.example.com/v1/";
+  await capturedProvider.provideInlineCompletionItems(new FakeDocument("def u3(): "), new Position(0, 10), auto, cancelToken());
+  assert.strictEqual(lastRequestUrl, "https://api.example.com/v1/chat/completions", "T34: /v1/ resolves to /v1/chat/completions");
+  assert(Array.isArray(lastRequestBody.messages), "T34: /v1/ uses Chat-FIM messages");
+
+  // bare host -> Chat-FIM resolves to /v1/chat/completions
+  settings.apiBase = "https://api.example.com";
+  await capturedProvider.provideInlineCompletionItems(new FakeDocument("def u4(): "), new Position(0, 10), auto, cancelToken());
+  assert.strictEqual(lastRequestUrl, "https://api.example.com/v1/chat/completions", "T34: bare host resolves to /v1/chat/completions");
+
+  // explicit /v1/chat/completions -> stays as-is
+  settings.apiBase = "https://api.example.com/v1/chat/completions";
+  await capturedProvider.provideInlineCompletionItems(new FakeDocument("def u5(): "), new Position(0, 10), auto, cancelToken());
+  assert.strictEqual(lastRequestUrl, "https://api.example.com/v1/chat/completions", "T34: explicit chat URL stays unchanged");
+
+  settings.apiBase = savedApiBase;
+  console.log("✓ T34 URL resolution verified across all apiBase formats");
+
+  // ── T35: leaked <CURSOR> / </Cursor> tags stripped cleanly ──
+  sseResponseText = "\n        return x</Cursor><CURSOR>";
+  const docT35 = new FakeDocument("def t35(x):\n    if x > 0:");
+  const items35 = await capturedProvider.provideInlineCompletionItems(
+    docT35, new Position(1, 13), auto, cancelToken());
+  assert(items35.length === 1, "T35: completion must be returned");
+  assert.strictEqual(String(items35[0].insertText), "\n        return x",
+    `T35: cursor tags must be stripped, got ${JSON.stringify(items35[0].insertText)}`);
+  console.log("✓ T35 leaked <CURSOR>/</Cursor> tags stripped");
+
+  console.log("\nALL 35 TESTS PASSED");
   process.exit(0);
 }
 

@@ -1,5 +1,7 @@
 const vscode = require("vscode");
+const http = require("http");
 const https = require("https");
+const { StringDecoder } = require("string_decoder");
 
 // ══════════════════════════════════════════════════════════════════════
 // dsAutocomplete — DeepSeek 代码自动补全
@@ -12,6 +14,16 @@ const https = require("https");
 
 function config() {
   return vscode.workspace.getConfiguration("dsAutocomplete");
+}
+
+// document.lineAt 越界会抛异常(真实 VSCode) 或返回 undefined(mock/竞态),
+// 统一兜底成 { text: "" }, 调用方不用每处 try/catch
+function safeLineAt(document, line) {
+  try {
+    const l = document.lineAt(line);
+    if (l && typeof l.text === "string") return l;
+  } catch {}
+  return { text: "" };
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -44,6 +56,7 @@ function dbg(msg) {
 let _statusBar = null;
 let _statusTimer = null;
 const _availableModels = [
+  { label: "DeepSeek V4.1 Flash", description: "v4.1 · fast · cheap", value: "deepseek-v4.1-flash" },
   { label: "DeepSeek V4 Flash", description: "fast · cheap · default", value: "deepseek-v4-flash" },
   { label: "DeepSeek V4 Pro", description: "smart · slower · higher quality", value: "deepseek-v4-pro" },
   { label: "DeepSeek Coder", description: "code-specialized · FIM-native", value: "deepseek-coder" },
@@ -173,7 +186,7 @@ function shouldSkip(document, position) {
   // 所以默认关闭
 
   if (config().get("skipInString")) {
-    const linePrefix = document.lineAt(position.line).text.slice(0, position.character);
+    const linePrefix = safeLineAt(document, position.line).text.slice(0, position.character);
     const singles = (linePrefix.match(RE_SINGLE_QUOTE) || []).length;
     const doubles = (linePrefix.match(RE_DOUBLE_QUOTE) || []).length;
     const backticks = (linePrefix.match(RE_BACKTICK) || []).length;
@@ -189,8 +202,12 @@ function shouldSkip(document, position) {
 
 const RE_FIM_END = /<｜fim▁end｜>/g;
 const RE_FIM_BEGIN = /<｜fim▁begin｜>/g;
+const RE_FIM_HOLE = /<｜fim▁hole｜>/g;
+const RE_EOS = /<｜end▁of▁sentence｜>/g;
 const RE_EOF = /<\|endoftext\|>/g;
-const RE_MARKDOWN_FENCE = /```[a-z]*\n?/g;
+const RE_DSML_TAIL = /<\/?[｜|]+DSML[｜|]+[\s\S]*$/i;
+const RE_CURSOR_TAG = /<\/?cursor>/gi;
+const RE_MARKDOWN_FENCE = /```[^\r\n]*\r?\n?/g;
 const RE_MULTIBLANK = /\n{3,}/g;
 const RE_FUNC_START = /^(def |class |async def |@)/;
 const RE_SINGLE_QUOTE = /'/g;
@@ -244,12 +261,12 @@ function extractImportsFast(text) {
 function findScopeChain(document, position) {
   // 估计光标处的上下文缩进：
   // 空行时光标列(VSCode auto-indent 已放好)和上方非空行缩进取大者
-  const curLine = (document.lineAt(position.line) || {}).text || "";
+  const curLine = safeLineAt(document, position.line).text;
   let ctxIndent;
   if (curLine.trim().length === 0) {
     let aboveIndent = 0;
     for (let i = position.line - 1; i >= 0; i--) {
-      const t = (document.lineAt(i) || {}).text || "";
+      const t = safeLineAt(document, i).text;
       if (t.trim().length > 0) { aboveIndent = t.match(/^\s*/)[0].length; break; }
     }
     ctxIndent = Math.max(position.character, aboveIndent);
@@ -262,7 +279,7 @@ function findScopeChain(document, position) {
   const chain = [];
   let bound = ctxIndent;
   for (let i = position.line - 1; i >= 0 && chain.length < 4; i--) {
-    const t = (document.lineAt(i) || {}).text || "";
+    const t = safeLineAt(document, i).text;
     const m = t.match(/^(\s*)(?:async\s+def|def|class)\s+\w+/);
     if (m && m[1].length < bound) {
       chain.unshift(t.trim());
@@ -319,7 +336,7 @@ function trackEdit(document, contentChanges) {
     const line = change.range?.start?.line;
     if (line === undefined) continue; // 无法定位的编辑不追踪
     // 快照改动后的整行（比 diff 片段可读，模型看得懂上下文）
-    const lineText = ((document.lineAt(line) || {}).text || "").trim();
+    const lineText = safeLineAt(document, line).text.trim();
     if (!lineText) continue;
     // 同行的打字爆发只留最新快照（5 次按键 = 1 条记录）
     const last = _recentEdits[_recentEdits.length - 1];
@@ -362,37 +379,35 @@ function formatRecentEdits(document, position) {
 // 注释后自动切 chat API
 // 模型把注释当指令执行
 
+// 单行注释识别: # (Python/Shell/Ruby) | // (C 系/JS/TS/Go/Rust) | -- (SQL/Lua/Haskell)
+function isCommentLine(s) {
+  return /^\s*(?:#|\/\/|--(?:\s|$))/.test(String(s || ""));
+}
+
+// 文档字符串开头("""xxx / '''xxx); 单独一行的 """ / ''' 往往是闭合引号, 不算指令
+function isDocstringOpen(s) {
+  const t = String(s || "").trim();
+  if (!(t.startsWith('"""') || t.startsWith("'''"))) return false;
+  return t.length > 3;
+}
+
 function isCommentBlock(document, position) {
   const cfg = config();
   if (!cfg.get("commentToCode")) return false;
   if (!cfg.get("multiLine")) return false;
 
-  const line = document.lineAt(position.line).text;
+  const line = safeLineAt(document, position.line).text;
   const trimmed = line.slice(0, position.character).trim();
 
-  // 注释后空行 → 触发
+  // 注释后空行(含仅缩进的行) → 触发
   if (trimmed.length === 0) {
-    if (position.line > 0) {
-      const prev = document.lineAt(position.line - 1).text.trim();
-      if (prev.startsWith("#") || prev.startsWith('"""') || prev.startsWith("'''")) {
-        return true;
-      }
-    }
     if (position.line === 0) return false;
-    // 注释块后第一行第一列
-    return false;
+    const prev = safeLineAt(document, position.line - 1).text;
+    return isCommentLine(prev) || isDocstringOpen(prev);
   }
 
   // 注释行上 → 生成下一行
-  if (trimmed.startsWith("#")) return true;
-
-  // 注释行下一行开头
-  if (position.line > 0 && position.character === 0) {
-    const prev = document.lineAt(position.line - 1).text.trim();
-    if (prev.startsWith("#")) return true;
-  }
-
-  return false;
+  return isCommentLine(trimmed);
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -484,7 +499,7 @@ function buildFIM(document, position) {
     maxSuffix = full.length - offset;     // 光标后全量
   }
 
-  const prefixStart = wholeFile ? 0 : findPrefixBoundary(full, offset, maxPrefix - overhead);
+  const prefixStart = wholeFile ? 0 : findPrefixBoundary(full, offset, Math.max(200, maxPrefix - overhead));
   const rawPrefix = full.slice(prefixStart, offset);
   const prefix = (header + imports + rawPrefix).slice(-maxPrefix);
   const suffix = full.slice(offset, offset + maxSuffix);
@@ -497,9 +512,16 @@ function buildFIM(document, position) {
 // ══════════════════════════════════════════════════════════════════════
 
 function cleanCompletion(text, multiLine) {
-  let cleaned = text
+  // 先统一换行(CRLF/孤立 CR → LF), 再剥标签/FIM token/围栏, 最后才折叠空行
+  // (顺序反了的话, 标签剥掉后留下的空行不会被折叠)
+  let cleaned = String(text || "")
+    .replace(/\r\n?/g, "\n")
+    .replace(RE_DSML_TAIL, "")
+    .replace(RE_CURSOR_TAG, "")
     .replace(RE_FIM_END, "")
     .replace(RE_FIM_BEGIN, "")
+    .replace(RE_FIM_HOLE, "")
+    .replace(RE_EOS, "")
     .replace(RE_EOF, "")
     .replace(RE_MARKDOWN_FENCE, "")
     .replace(RE_MULTIBLANK, "\n\n")
@@ -548,7 +570,7 @@ function firstCodeLineIndex(compLines) {
 // 返回 { startLine } — 被改正区域的起点行; 不构成改正返回 null。
 function detectCorrectionRange(compLines, document, position) {
   // 光标行前缀非空 = 正在续写当前行, 不判改正(与 0a 同一前提)
-  const curLineText = (document.lineAt(position.line) || {}).text || "";
+  const curLineText = safeLineAt(document, position.line).text;
   if (curLineText.slice(0, position.character).trim() !== "") return null;
 
   // 最近编辑过的行集合(Zeta 范式: 改正目标几乎总是刚写/刚改的代码)
@@ -570,7 +592,7 @@ function detectCorrectionRange(compLines, document, position) {
     let similarCount = 0;
     let valid = true;
     for (let i = 0; i < k; i++) {
-      const docLine = ((document.lineAt(startLine + i) || {}).text || "").trim();
+      const docLine = safeLineAt(document, startLine + i).text.trim();
       const compLine = codeLines[i].trim();
       if (compLine === docLine) continue;                    // 精确重复, 不算改正
       if (!recentLines.has(startLine + i)) { valid = false; break; }
@@ -589,20 +611,88 @@ function detectCorrectionRange(compLines, document, position) {
 // 三个产出补全项的路径(chat/cache/FIM)统一走这里。
 function makeCorrectionAwareItem(final, document, position) {
   const corr = detectCorrectionRange(final.split("\n"), document, position);
+  // 光标严格在空白行缩进内部: range 覆盖光标后剩余缩进(唯一的非改正 range 场景)
+  const indentRange = indentReplaceRange(document, position);
   if (corr) {
     dbg(`correction mode: replacing from line ${corr.startLine}`);
     return makeCompletionItem(final, new vscode.Range(
-      new vscode.Position(corr.startLine, 0), position));
+      new vscode.Position(corr.startLine, 0), indentRange ? indentRange.end : position));
   }
-  return makeCompletionItem(final);
+  return makeCompletionItem(final, indentRange);
 }
 
 // ══════════════════════════════════════════════════════════════════════
 // 后处理 — 去重(模型把下文重抄) + 缩进对齐(模型不知道你在几层)
 // ══════════════════════════════════════════════════════════════════════
 
+// 缩进列宽: 每个 \t 记 tabCols 列, 每个空格记 1 列(tab/空格混用也能正确比较深浅)
+function indentWidth(ws, tabCols) {
+  let w = 0;
+  for (const ch of String(ws || "")) w += ch === "\t" ? tabCols : 1;
+  return w;
+}
+
+// 探测文档缩进单位:
+//   tab 行占多数 → "\t"(按 4 列折算);
+//   否则取空格缩进: 有 2 用 2, 有 4(或全是 4 的倍数)用 4, 再否则取最小的 ≥2 缩进; 兜底 4 空格。
+//   文档里没有任何可参考的缩进行时, 依次参考光标行缩进、补全自身缩进。
+function detectIndentUnit(document, cursorIndent, completionLines) {
+  const docLines = document.getText().replace(/\r\n?/g, "\n").split("\n");
+  let tabCount = 0;
+  const spaceSizes = [];
+  for (let i = 0; i < Math.min(docLines.length, 200); i++) {
+    const m = docLines[i].match(/^([ \t]+)\S/);
+    if (!m) continue;
+    if (m[1].startsWith("\t")) { tabCount++; continue; }
+    spaceSizes.push(m[1].length);
+  }
+  if (tabCount > 0 && tabCount > spaceSizes.length) return { indentUnit: "\t", unitCols: 4 };
+  const pickSpaces = (sizes) => {
+    const ge2 = sizes.filter((n) => n >= 2);
+    if (ge2.length === 0) return null;
+    if (ge2.includes(2)) return 2;
+    if (ge2.includes(4) || ge2.every((n) => n % 4 === 0)) return 4;
+    return Math.min(...ge2);
+  };
+  const fromDoc = pickSpaces(spaceSizes);
+  if (fromDoc) return { indentUnit: " ".repeat(fromDoc), unitCols: fromDoc };
+  // 文档无缩进参考: 光标行缩进
+  if (cursorIndent.startsWith("\t")) return { indentUnit: "\t", unitCols: 4 };
+  if (/^ +$/.test(cursorIndent)) {
+    const n = cursorIndent.length;
+    const unit = n % 4 === 0 ? 4 : n % 2 === 0 ? 2 : 4;
+    return { indentUnit: " ".repeat(unit), unitCols: unit };
+  }
+  // 再看补全自身
+  const compIndents = (completionLines || [])
+    .map((l) => (l.match(/^([ \t]+)\S/) || [])[1])
+    .filter(Boolean);
+  if (compIndents.some((s) => s.startsWith("\t"))) return { indentUnit: "\t", unitCols: 4 };
+  const fromComp = pickSpaces(compIndents.map((s) => s.length));
+  if (fromComp) return { indentUnit: " ".repeat(fromComp), unitCols: fromComp };
+  return { indentUnit: "    ", unitCols: 4 };
+}
+
+// 光标严格位于【空白行】的缩进内部(列 < 缩进长度)时, 补全项需要 range 覆盖光标后剩余的缩进,
+// 否则剩余缩进会被挤到插入文本最后一行的末尾("    b = 2  ")。其他场景一律不带 range。
+function indentReplaceRange(document, position) {
+  const line = safeLineAt(document, position.line).text;
+  if (line.trim() !== "") return undefined;
+  if (position.character >= line.length) return undefined;
+  return new vscode.Range(position, new vscode.Position(position.line, line.length));
+}
+
+// Python 块语句行(以 : 结尾) —— 行尾补全若无前导换行且非缩进, 需要补 \n
+const RE_PY_BLOCK_LINE = /^\s*(?:(?:async\s+)?(?:def|for|with)|class|if|elif|else|while|try|except|finally|match|case)\b.*:\s*$/;
+// 补全首行"像代码语句"(用于注释行尾: 模型直接吐下一行代码却没带换行)
+const RE_CODE_STATEMENT_START = /^(?:(?:return|import|from|def|class|const|let|var|function|if|for|while|async|await|print|func|fn|pub|package|try|with|raise|throw|yield|export|public|private|static)\b|[A-Za-z_$][\w$.]*\s*(?:[-+*/]?=(?!=)|\())/;
+
 function postProcessCompletion(cleaned, document, position) {
   if (!cleaned) return cleaned;
+  cleaned = String(cleaned).replace(/\r\n?/g, "\n");
+
+  const curLine = safeLineAt(document, position.line).text;
+  const charIdx = position.character;
 
   // 0. 前缀去重 — 模型把光标前已写好的代码又输出一遍时裁掉
   //    用户痛点: 前面写了2行正确代码, 补全又原样重复一遍
@@ -611,8 +701,8 @@ function postProcessCompletion(cleaned, document, position) {
     // 0a. 整行重复: 补全的前 k 行 == 光标前 k 行 → 丢这 k 行
     //     仅在光标行前缀为空时启用——否则补全首行是当前行的延续, 不是重复
     //     前导注释行跳过对齐但保留在结果里(模型的解释是有价值的)
-    const curPrefix = ((document.lineAt(position.line) || {}).text || "")
-      .slice(0, position.character).trim();
+    //     空行不算重复("" === "" 会把模型有意输出的前导空行误裁)
+    const curPrefix = curLine.slice(0, charIdx).trim();
     if (curPrefix === "" && cleaned.includes("\n")) {
       const compLines = cleaned.split("\n");
       const codeStart = firstCodeLineIndex(compLines);
@@ -624,8 +714,9 @@ function postProcessCompletion(cleaned, document, position) {
         if (startLine < 0) continue;
         let ok = true;
         for (let i = 0; i < k; i++) {
-          const docLine = (document.lineAt(startLine + i) || {}).text || "";
-          if (codeLines[i].trim() !== docLine.trim()) { ok = false; break; }
+          const compT = codeLines[i].trim();
+          const docLine = safeLineAt(document, startLine + i).text;
+          if (compT === "" || compT !== docLine.trim()) { ok = false; break; }
         }
         if (ok) { drop = k; break; }
       }
@@ -638,7 +729,9 @@ function postProcessCompletion(cleaned, document, position) {
     // 0b. 行内重叠: 补全开头与光标前文本尾部重叠(如光标在 "pri" 后, 模型输出 "print(x)")
     //     replacePartialWord=true 时跳过——range 替换机制需要完整词
     if (!config().get("replacePartialWord")) {
-      const before = document.getText(new vscode.Range(new vscode.Position(0, 0), position));
+      const before = document
+        .getText(new vscode.Range(new vscode.Position(0, 0), position))
+        .replace(/\r\n?/g, "\n");
       const maxLen = Math.min(cleaned.length, before.length, 120);
       for (let len = maxLen; len >= 3; len--) {
         if (before.endsWith(cleaned.slice(0, len))) {
@@ -652,13 +745,12 @@ function postProcessCompletion(cleaned, document, position) {
 
   // 1. Dedup — trim prefix that already appears right after cursor
   const endPos = document.positionAt(document.getText().length);
-  const suffix = document.getText(
-    new vscode.Range(position, endPos)
-  );
+  const suffix = document.getText(new vscode.Range(position, endPos)).replace(/\r\n?/g, "\n");
   if (suffix) {
-    // Google each prefix length from longest to shortest
+    // Try each prefix length from longest to shortest
     for (let len = Math.min(cleaned.length, suffix.length, 40); len >= 2; len--) {
-      if (suffix.startsWith(cleaned.slice(0, len))) {
+      const candidate = cleaned.slice(0, len);
+      if (/\S/.test(candidate) && suffix.startsWith(candidate)) {
         cleaned = cleaned.slice(len);
         break;
       }
@@ -666,74 +758,74 @@ function postProcessCompletion(cleaned, document, position) {
     if (!cleaned) return "";
   }
 
-  // 2. Fix indentation — match cursor's line indentation level
-  if (cleaned.includes("\n")) {
-    const lineObj = document.lineAt(position.line);
-    if (!lineObj || !lineObj.text) return cleaned; // 光标行超出文档范围（mock/竞态）
-    const cursorLine = lineObj.text;
-    const cursorIndent = cursorLine.match(/^(\s*)/)[1];
-    const charIdx = position.character;
+  // 2. Fix indentation — 光标在缩进行(列 0 / 缩进内部 / 缩进末尾)时对齐到光标行缩进
+  //    VSCode 在 position 处插入, 光标前已有的缩进会保留——首行只能补"缺的那部分",
+  //    否则就是 cursorIndent + cursorIndent 的双重缩进。
+  const cursorIndent = curLine.match(/^[ \t]*/)[0];
+  if (cursorIndent.length > 0 && charIdx <= cursorIndent.length) {
+    const lineBlank = curLine.trim() === "";
+    const insideIndent = lineBlank && charIdx < cursorIndent.length; // 有 range 覆盖光标后剩余缩进
+    const { indentUnit, unitCols } = detectIndentUnit(document, cursorIndent, cleaned.split("\n"));
+    const cursorCols = indentWidth(cursorIndent, unitCols);
+    const beforeOnLine = curLine.slice(0, charIdx);
+    const beforeCols = indentWidth(beforeOnLine, unitCols);
 
-    // Only fix when cursor is on an indented line (column 0 or inside indent)
-    if (charIdx <= cursorIndent.length) {
+    if (!cleaned.includes("\n")) {
+      // 单行: 去掉与光标前已有缩进重复的部分, 保留比光标更深的缩进
+      const m = cleaned.match(/^[ \t]+/);
+      if ((charIdx > 0 && m) || insideIndent) {
+        const modelCols = m ? indentWidth(m[0], unitCols) : 0;
+        const extraCols = Math.max(0, modelCols - cursorCols);
+        const target = cursorIndent + indentUnit.repeat(Math.round(extraCols / unitCols));
+        cleaned = target.slice(charIdx) + cleaned.slice(m ? m[0].length : 0);
+      }
+    } else {
       const lines = cleaned.split("\n");
-
-      // Detect document's indentation unit (tabs or spaces)
-      // Scan nearby lines for leading whitespace patterns
-      let indentUnit = "    "; // fallback: 4 spaces
-      let useTabs = false;
-      const docLines = document.getText().split("\n");
-      const spaceCounts = {};
-      let tabCount = 0;
-      for (let i = 0; i < Math.min(docLines.length, 50); i++) {
-        const m = docLines[i].match(/^(\s+)\S/);
-        if (!m) continue;
-        if (m[1].startsWith("\t")) { tabCount++; continue; }
-        const len = m[1].length;
-        spaceCounts[len] = (spaceCounts[len] || 0) + 1;
-      }
-      if (tabCount > 0 && tabCount > (Object.values(spaceCounts).reduce((a, b) => a + b, 0) || 0)) {
-        useTabs = true;
-        indentUnit = "\t";
-      } else if (Object.keys(spaceCounts).length > 0) {
-        // Most common space count = base unit
-        const mostCommon = Object.entries(spaceCounts).sort((a, b) => b[1] - a[1])[0][0];
-        indentUnit = " ".repeat(mostCommon);
-      }
-      // relDepth 是空格数，换算成缩进单位数：tab 按 1tab≈4空格 折算
-      // 坑：v1.6.3 用了 unitLen 但没声明，多行补全+缩进光标时整个补全被异常吞掉
-      const unitLen = useTabs ? 4 : indentUnit.length;
-
-      // Find the first non-empty line in the completion
-      const firstNonEmpty = lines.findIndex(l => l.trim().length > 0);
+      const indentOf = (l) => l.match(/^[ \t]*/)[0];
+      const firstNonEmpty = lines.findIndex((l) => l.trim().length > 0);
       if (firstNonEmpty >= 0) {
-        // Model's indent for the first line (its "anchor" indent)
-        const modelFirstIndent = lines[firstNonEmpty].match(/^(\s*)/)[1];
+        const modelFirstCols = indentWidth(indentOf(lines[firstNonEmpty]), unitCols);
+        // 模型的"锚点缩进": 后续行相对它计算深浅
+        let modelAnchorCols = modelFirstCols;
+        if (firstNonEmpty === 0 && modelFirstCols === 0 && beforeCols > 0) {
+          // 首行无缩进(模型知道光标已在缩进后, 或被 0b 裁掉了重复缩进):
+          // 后续行可能是"相对 0"(首行是块开头, 下一行 +1 级), 也可能是"文件绝对缩进"
+          const refCols = lineBlank ? cursorCols : beforeCols;
+          const laterCols = lines
+            .slice(1)
+            .filter((l) => l.trim().length > 0)
+            .map((l) => indentWidth(indentOf(l), unitCols));
+          if (
+            laterCols.length === 0 ||
+            Math.min(...laterCols) === 0 ||
+            (Math.max(...laterCols) <= refCols && /[:{([]\s*$/.test(lines[0].trimEnd()))
+          ) {
+            modelAnchorCols = 0;
+          } else {
+            modelAnchorCols = refCols;
+          }
+        }
 
-        // Target: first line aligns with cursor's indent
-        // Subsequent lines: keep model's relative indent, rebased to cursor
         for (let i = firstNonEmpty; i < lines.length; i++) {
           if (lines[i].trim().length === 0) continue;
-          const lineIndent = lines[i].match(/^(\s*)/)[1];
-
-          // Relative indent from model's first line
-          // positive = deeper than first line, negative = shallower (dedent)
-          const relDepth = lineIndent.length - modelFirstIndent.length;
-
+          if (i === firstNonEmpty) {
+            // 首行: 光标前已有 charIdx 个缩进字符, 只补剩下的(消灭双重缩进)
+            if (i === 0 && charIdx > 0) lines[0] = cursorIndent.slice(charIdx) + lines[0].trimStart();
+            else lines[i] = cursorIndent + lines[i].trimStart();
+            continue;
+          }
+          // 后续行: 保留相对锚点的深浅, 按列宽换算成缩进单位后重定基到光标缩进
+          const relCols = indentWidth(indentOf(lines[i]), unitCols) - modelAnchorCols;
           let newIndent;
-          if (relDepth >= 0) {
-            // Deeper than first line: cursor indent + relative depth
-            const addUnits = useTabs
-              ? Math.round(relDepth / 4)          // spaces→tabs
-              : Math.round(relDepth / unitLen);
-            newIndent = cursorIndent + indentUnit.repeat(Math.max(0, addUnits));
+          if (relCols >= 0) {
+            newIndent = cursorIndent + indentUnit.repeat(Math.max(0, Math.round(relCols / unitCols)));
           } else {
-            // Shallower (dedent): reduce cursor indent by |relDepth|
-            const subUnits = Math.round(Math.abs(relDepth) / unitLen);
-            const totalUnits = Math.max(0, Math.round(cursorIndent.length / unitLen) - subUnits);
+            const totalUnits = Math.max(
+              0,
+              Math.round(cursorCols / unitCols) - Math.round(Math.abs(relCols) / unitCols)
+            );
             newIndent = indentUnit.repeat(totalUnits);
           }
-
           lines[i] = newIndent + lines[i].trimStart();
         }
         cleaned = lines.join("\n");
@@ -757,22 +849,75 @@ function postProcessCompletion(cleaned, document, position) {
 
   // P2b. 括号整体配平 — 模型被 maxTokens 截断时括号不收尾
   // （Continue processSingleLineCompletion 的 bracket balance 思路）
-  // 开括号 > 闭括号 = 表达式没写完：从尾部丢行直到配平；丢光就不显示
+  // 开括号 > 闭括号 = 表达式没写完：从尾部丢行直到配平(完全配平的前缀优先)；
+  // 首行就开了块 { 导致永远配不平时, 退而保留"( [ 深度恰为 0"的最长行前缀(只剩块 { 未闭合);
+  // 连这样的前缀都没有(未闭合的 ( [ 表达式)才不显示
   // （显示半个未闭合表达式会和编辑器自动闭括号打架）
   if (cleaned.includes("\n")) {
     const countB = (s, re) => (s.match(re) || []).length;
     let opens = countB(cleaned, /[([{]/g);
     let closes = countB(cleaned, /[)\]}]/g);
     if (opens > closes) {
-      const lines = cleaned.split("\n");
+      const allLines = cleaned.split("\n");
+      const lines = allLines.slice();
       while (lines.length > 1 && opens > closes) {
         lines.pop();
         const t = lines.join("\n");
         opens = countB(t, /[([{]/g);
         closes = countB(t, /[)\]}]/g);
       }
-      cleaned = opens > closes ? "" : lines.join("\n").trimEnd();
+      if (opens <= closes) {
+        cleaned = lines.join("\n").trimEnd();
+      } else {
+        // 回退: 最长的、末行结束时 ( [ 深度恰为 0 的行前缀
+        let depth = 0;
+        let keep = 0;
+        for (let i = 0; i < allLines.length; i++) {
+          depth += countB(allLines[i], /[([]/g) - countB(allLines[i], /[)\]]/g);
+          if (depth === 0 && allLines[i].trim().length > 0) keep = i + 1;
+        }
+        cleaned = keep > 0 ? allLines.slice(0, keep).join("\n").trimEnd() : "";
+      }
       if (!cleaned.trim()) return "";
+    }
+  }
+
+  // 3. 行尾补全的换行处理 — 光标在一行代码末尾(后面没东西)
+  {
+    const beforeOnLine = curLine.slice(0, charIdx);
+    const afterOnLine = curLine.slice(charIdx);
+    if (beforeOnLine.trim().length > 0 && afterOnLine.trim().length === 0) {
+      // 模型给的是"下一行的缩进代码"却没带换行(Chat-FIM 常见)
+      const isIndentedNextLine = /^(?: {2,}|\t+)[ \t]*\S/.test(cleaned);
+      // 例外: 行尾注释(PEP8 两空格 + #)本来就该留在同一行
+      const isInlineComment =
+        !cleaned.includes("\n") && /^(?: {2,}|\t+)(?:#|\/\/|\/\*|--)/.test(cleaned);
+      if (!config().get("multiLine")) {
+        // 单行模式不能插入换行; 把下一行的语句体粘在当前行尾("def f():    return x")
+        // 是坏代码——宁可不显示
+        if (isIndentedNextLine && !isInlineComment) return "";
+      } else if (!cleaned.startsWith("\n")) {
+        if (isIndentedNextLine && !isInlineComment) {
+          cleaned = "\n" + cleaned;
+        } else if (RE_PY_BLOCK_LINE.test(beforeOnLine) && /^\S/.test(cleaned)) {
+          // "def f(x):" + "return x" → 换行并缩进到块体(模型给的是相对 0 的缩进)
+          const lineIndent = curLine.match(/^[ \t]*/)[0];
+          const { indentUnit } = detectIndentUnit(document, lineIndent, cleaned.split("\n"));
+          const bodyIndent = lineIndent + indentUnit;
+          cleaned = "\n" + cleaned
+            .split("\n")
+            .map((l) => (l.trim().length > 0 ? bodyIndent + l : l))
+            .join("\n");
+        } else if (
+          isCommentLine(beforeOnLine) &&
+          /\S$/.test(beforeOnLine) &&
+          cleaned.includes("\n") &&
+          RE_CODE_STATEMENT_START.test(cleaned)
+        ) {
+          // 注释行尾: 模型直接吐出下一行的代码 → 换行, 不能把代码吞进注释里
+          cleaned = "\n" + cleaned;
+        }
+      }
     }
   }
 
@@ -784,6 +929,74 @@ function postProcessCompletion(cleaned, document, position) {
 // ══════════════════════════════════════════════════════════════════════
 
 let _activeRequest = null;
+const DEFAULT_FIM_URL = "https://api.deepseek.com/beta/completions";
+
+// 顺替在途请求: 标记 _superseded 后 destroy, 其 finish 会 resolve(null) 而不是 reject "socket hang up"
+function supersedeActiveRequest() {
+  if (!_activeRequest) return;
+  const prev = _activeRequest;
+  _activeRequest = null;
+  prev._superseded = true;
+  try { prev.destroy(); } catch {}
+}
+
+// 非 200(或 200 HTML) 响应: 收集错误体(UTF-8 安全), 抽取 error.message, 带 statusCode reject
+function collectErrorBody(res, finish) {
+  const errDecoder = new StringDecoder("utf8");
+  let errData = "";
+  res.on("data", (c) => { errData += errDecoder.write(c); });
+  res.on("end", () => {
+    errData += errDecoder.end();
+    let msg = res.statusCode === 200
+      ? "HTTP 200 text/html (proxy/portal page?)"
+      : `HTTP ${res.statusCode}`;
+    try {
+      msg = JSON.parse(errData).error?.message || msg;
+    } catch {}
+    const err = new Error(msg);
+    err.statusCode = res.statusCode;
+    finish(err, true);
+  });
+  res.on("aborted", () => finish(makeAbortError(), true));
+  res.on("error", (e) => finish(e, true));
+}
+
+function makeAbortError() {
+  const err = new Error("aborted");
+  err.code = "ECONNRESET";
+  return err;
+}
+
+function makeTimeoutError() {
+  const err = new Error("timeout");
+  err.code = "ETIMEDOUT";
+  return err;
+}
+function isChatFimBase(apiBase) {
+  // 空 apiBase = 默认的 DeepSeek 原生 FIM 端点(不是 Chat-FIM)
+  const b = String(apiBase || "").trim().split(/[?#]/)[0].replace(/\/+$/, "");
+  if (!b) return false;
+  return b.endsWith("/chat/completions") || !b.endsWith("/completions");
+}
+
+function resolveChatUrl(apiBase) {
+  const raw = String(apiBase || "").trim() || "https://api.deepseek.com/beta/completions";
+  // query string(如 ?api-version=...)原样保留到最终 URL 尾部
+  const qIdx = raw.search(/[?#]/);
+  const query = qIdx >= 0 ? raw.slice(qIdx) : "";
+  const b = (qIdx >= 0 ? raw.slice(0, qIdx) : raw).replace(/\/+$/, "");
+  let url;
+  if (b.endsWith("/chat/completions")) url = b;
+  else if (/(?:\/beta|\/v1)?\/completions$/.test(b)) {
+    url = b.replace(/(?:\/beta|\/v1)?\/completions$/, "/v1/chat/completions");
+  } else if (b.endsWith("/v1")) url = b + "/chat/completions";
+  else url = b + "/v1/chat/completions";
+  return url + query;
+}
+
+function requestTransport(urlStr) {
+  return /^http:\/\//i.test(String(urlStr || "")) ? http : https;
+}
 
 function requestFIM(prompt, suffix, cancelToken) {
   const cfg = config();
@@ -798,39 +1011,120 @@ function requestFIM(prompt, suffix, cancelToken) {
   const stops = multiLine ? ["\n\n\n"] : ["\n"];
   const extraStops = cfg.get("stopTokens") || [];
 
-  const body = JSON.stringify({
-    model: cfg.get("model"),
-    prompt,
-    suffix,
-    max_tokens: cfg.get("maxTokens"),
-    temperature: cfg.get("temperature"),
-    stream: true,
-    stop: [...stops, ...extraStops],
-  });
+  const apiBase = cfg.get("apiBase");
+  const isChatFim = isChatFimBase(apiBase);
+  const targetUrl = isChatFim ? resolveChatUrl(apiBase) : (String(apiBase || "").trim() || DEFAULT_FIM_URL);
+
+  const body = JSON.stringify(
+    isChatFim
+      ? {
+          model: cfg.get("model"),
+          messages: [
+            {
+              role: "system",
+              content:
+                "You are a code completion engine. Given code with a <CURSOR> marker, output ONLY the exact code to insert at <CURSOR>. Preserve leading newlines and indentation if the completion starts on a new line. Do not repeat surrounding code, do not wrap in markdown fences, and do not add explanations.",
+            },
+            {
+              role: "user",
+              content: prompt + "<CURSOR>" + suffix,
+            },
+          ],
+          max_tokens: cfg.get("maxTokens"),
+          temperature: cfg.get("temperature"),
+          stream: true,
+          stop: [...stops, ...extraStops],
+          thinking: { type: "disabled" },
+        }
+      : {
+          model: cfg.get("model"),
+          prompt,
+          suffix,
+          max_tokens: cfg.get("maxTokens"),
+          temperature: cfg.get("temperature"),
+          stream: true,
+          stop: [...stops, ...extraStops],
+        }
+  );
 
   statBump("requests");
 
   return new Promise((resolve, reject) => {
-    if (_activeRequest) {
-      _activeRequest.destroy();
-      _activeRequest = null;
-    }
+    // 新请求顶替旧请求: 先标记 superseded 再 destroy——旧请求随后触发的
+    // "socket hang up"/"aborted" 错误会被 finish 识别并 resolve(null), 而不是 reject
+    supersedeActiveRequest();
 
     let done = false;
     let accumulated = "";
     let buffer = "";
     let tokenCount = 0;
+    let req = null;
+    const decoder = new StringDecoder("utf8"); // 多字节 UTF-8(中文/emoji)跨 TCP 分片不乱码
 
     const finish = (value, isError) => {
       if (done) return;
       done = true;
-      _activeRequest = null;
+      if (_activeRequest === req) _activeRequest = null;
+      if (isError && req && req._superseded) { resolve(null); return; }
       if (isError) reject(value);
       else resolve(value);
     };
 
-    const req = https.request(
-      cfg.get("apiBase"),
+    // 处理一个 SSE 事件; 返回 true 表示请求已结束
+    const handleEvent = (event) => {
+      const line = event.split("\n").find((l) => l.startsWith("data:"));
+      if (!line) return false;
+      const payload = line.slice(5).trim(); // "data: {...}" 与 "data:{...}" 都合规
+      if (payload === "[DONE]") {
+        finish(accumulated, false);
+        return true;
+      }
+      try {
+        const j = JSON.parse(payload);
+        const delta = isChatFim
+          ? (j.choices?.[0]?.delta?.content ?? "")
+          : (j.choices?.[0]?.text ?? "");
+        if (delta) {
+          accumulated += delta;
+          tokenCount++;
+
+          // Early resolve — show ghost text as soon as we have
+          // enough to be useful. Copilot/Cursor prioritize speed
+          // over completion completeness. 5 tokens for single-line,
+          // 8 for multi-line.
+          // 括号未闭合时不早停: 早停会把多行对象/代码块拦腰截断, 随后 P2b 配平会把整段丢光
+          const minTokens = multiLine ? 8 : 5;
+          if (tokenCount >= minTokens && accumulated.trim().length > 0) {
+            const unclosed =
+              (accumulated.match(/[([{]/g) || []).length > (accumulated.match(/[)\]}]/g) || []).length;
+            const trimmed = accumulated.trimEnd();
+            // Resolve at a word boundary for cleaner partial results
+            if (!unclosed && (RE_EARLY_BOUNDARY.test(trimmed) || trimmed.endsWith(":") || accumulated.endsWith(" "))) {
+              req.destroy();
+              finish(trimmed, false);
+              return true;
+            }
+          }
+
+          // Early exit: we have enough, kill the stream (saves server-side generation)
+          // 仅当已有实际内容时才按 \n\n 早停——流的首个 token 就是 "\n\n"(前导空行)时要继续读
+          if (multiLine && accumulated.endsWith("\n\n") && accumulated.trim().length > 0) {
+            req.destroy();
+            finish(accumulated.replace(RE_DOUBLENEWLINE_END, "\n"), false);
+            return true;
+          }
+          if (!multiLine && accumulated.includes("\n")) {
+            req.destroy();
+            finish(accumulated.split("\n")[0], false);
+            return true;
+          }
+        }
+      } catch {}
+      return false;
+    };
+
+    req = requestTransport(targetUrl).request(
+      targetUrl,
       {
         method: "POST",
         headers: {
@@ -842,74 +1136,36 @@ function requestFIM(prompt, suffix, cancelToken) {
         timeout: cfg.get("requestTimeoutMs"),
       },
       (res) => {
-        if (res.statusCode !== 200) {
-          let errData = "";
-          res.on("data", (c) => (errData += c));
-          res.on("end", () => {
-            let msg = `HTTP ${res.statusCode}`;
-            try {
-              msg = JSON.parse(errData).error?.message || msg;
-            } catch {}
-            const err = new Error(msg);
-            err.statusCode = res.statusCode;
-            finish(err, true);
-          });
+        const ctype = String((res.headers && res.headers["content-type"]) || "").toLowerCase();
+        // 非 200, 或 200 却是 HTML(代理/认证门户页) → 当错误处理, 不能静默返回空
+        if (res.statusCode !== 200 || ctype.includes("text/html")) {
+          collectErrorBody(res, finish);
           return;
         }
 
         res.on("data", (chunk) => {
           if (done) return;
-          buffer += chunk.toString();
+          buffer = (buffer + decoder.write(chunk)).replace(/\r\n/g, "\n");
           let idx;
           while ((idx = buffer.indexOf("\n\n")) >= 0) {
             const event = buffer.slice(0, idx);
             buffer = buffer.slice(idx + 2);
-            const line = event.split("\n").find((l) => l.startsWith("data: "));
-            if (!line) continue;
-            const payload = line.slice(6).trim();
-            if (payload === "[DONE]") {
-              finish(accumulated, false);
-              return;
-            }
-            try {
-              const j = JSON.parse(payload);
-              const delta = j.choices?.[0]?.text ?? "";
-              if (delta) {
-                accumulated += delta;
-                tokenCount++;
-
-                // Early resolve — show ghost text as soon as we have
-                // enough to be useful. Copilot/Cursor prioritize speed
-                // over completion completeness. 5 tokens for single-line,
-                // 8 for multi-line.
-                const minTokens = multiLine ? 8 : 5;
-                if (tokenCount >= minTokens && accumulated.trim().length > 0) {
-                  const trimmed = accumulated.trim();
-                  // Resolve at a word boundary for cleaner partial results
-                  const boundary = RE_EARLY_BOUNDARY;
-                  if (boundary.test(trimmed) || trimmed.endsWith(":") || trimmed.endsWith(" ")) {
-                    req.destroy();
-                    finish(trimmed, false);
-                    return;
-                  }
-                }
-
-                // Early exit: we have enough, kill the stream (saves server-side generation)
-                if (multiLine && accumulated.endsWith("\n\n")) {
-                  req.destroy();
-                  finish(accumulated.replace(RE_DOUBLENEWLINE_END, "\n"), false);
-                  return;
-                }
-                if (!multiLine && accumulated.includes("\n")) {
-                  req.destroy();
-                  finish(accumulated.split("\n")[0], false);
-                  return;
-                }
-              }
-            } catch {}
+            if (handleEvent(event)) return;
           }
         });
-        res.on("end", () => finish(accumulated, false));
+        res.on("end", () => {
+          if (!done) {
+            // 流结束时最后一个事件没有以 \n\n 收尾: 照样解析, 不能丢
+            buffer = (buffer + decoder.end()).replace(/\r\n/g, "\n");
+            for (const event of buffer.split("\n\n")) {
+              if (done) break;
+              if (event.trim()) handleEvent(event);
+            }
+            buffer = "";
+          }
+          finish(accumulated, false);
+        });
+        res.on("aborted", () => finish(makeAbortError(), true));
         res.on("error", (e) => finish(e, true));
       }
     );
@@ -917,15 +1173,15 @@ function requestFIM(prompt, suffix, cancelToken) {
     req.on("error", (e) => finish(e, true));
     req.on("timeout", () => {
       req.destroy();
-      finish(new Error("timeout"), true);
+      finish(makeTimeoutError(), true);
     });
 
     _activeRequest = req;
 
     if (cancelToken) {
       cancelToken.onCancellationRequested(() => {
-        req.destroy();
         finish(null, false);
+        req.destroy();
       });
     }
 
@@ -947,18 +1203,35 @@ function requestCommentToCode(document, position, cancelToken) {
   const full = document.getText();
   const offset = document.offsetAt(position);
 
-  // Collect the comment block above the cursor as instructions
-  const lines = full.slice(0, offset).split("\n");
-  let commentStart = lines.length - 1;
-  while (commentStart >= 0 && lines[commentStart].trim().startsWith("#")) {
-    commentStart--;
-  }
+  // Collect the comment block above the cursor as instructions.
+  // 光标在注释后的空行/纯缩进行时, 先跨过这行再向上收集注释——
+  // 否则收集循环从空行开始立刻停下, instruction 永远是空串(模型拿到空任务就重贴整个文件)
+  const lines = full.slice(0, offset).replace(/\r\n?/g, "\n").split("\n");
+  let end = lines.length - 1; // exclusive upper bound of the comment block
+  while (end >= 0 && lines[end].trim() === "") end--;
+  let commentStart = end;
+  while (commentStart >= 0 && isCommentLine(lines[commentStart])) commentStart--;
   commentStart++; // back to first comment line
-  const instruction = lines.slice(commentStart).join("\n").trim();
-  const preceding = lines.slice(0, commentStart).join("\n");
+  let instruction = lines.slice(commentStart, end + 1).join("\n").trim();
+  // 注释块为空(比如上一行是 docstring 开头)→退而取光标前最后一行非空文本
+  if (!instruction && end >= 0) {
+    commentStart = end;
+    instruction = lines[end].trim();
+  }
+  const preceding = lines.slice(0, Math.max(0, commentStart)).join("\n").slice(-6000);
+  const suffixBrief = full.slice(offset, offset + 600).replace(/\r\n?/g, "\n");
+  const lang = document.languageId || "";
 
-  const systemMsg = "你是一个代码生成器。根据注释描述的任务，直接输出实现代码。不要输出 markdown 代码块标记，不要解释——只要代码。";
-  const userMsg = `文件上下文:\n${preceding}\n\n任务（根据注释）:\n${instruction}\n\n实现代码:`;
+  const systemMsg =
+    "你是一个代码生成器。根据注释描述的任务，直接输出在光标处插入的实现代码。" +
+    "严禁重复文件中已有的 import、函数/类定义或光标前后的周边代码；" +
+    "不要输出 markdown 代码块标记，不要解释——只要代码。";
+  const userMsg =
+    `语言: ${lang}\n` +
+    `文件上下文(光标前):\n${preceding}\n\n` +
+    `任务（根据注释）:\n${instruction}\n\n` +
+    (suffixBrief.trim() ? `光标后的代码(仅供参考, 不要重复):\n${suffixBrief}\n\n` : "") +
+    `只输出要插入的新代码（不要重复已有 import/定义/周边代码）:`;
   return requestChat(systemMsg, userMsg, cancelToken);
 }
 
@@ -976,9 +1249,6 @@ function requestChat(systemMsg, userMsg, cancelToken, opts = {}) {
   const cfg = config();
   const key = cfg.get("apiKey");
   if (!key) return Promise.reject(new Error("No API key"));
-
-  // Kill any in-flight FIM request — chat API takes over
-  if (_activeRequest) { _activeRequest.destroy(); _activeRequest = null; }
 
   const thinkMax = cfg.get("chatThinking") === "max";
   const chatBudget = cfg.get("chatMaxTokens") || (thinkMax ? 16000 : 8000);
@@ -1000,24 +1270,50 @@ function requestChat(systemMsg, userMsg, cancelToken, opts = {}) {
   statBump("requests");
 
   return new Promise((resolve, reject) => {
+    // Kill any in-flight FIM/chat request — this one takes over (superseded → 旧请求 resolve null)
+    supersedeActiveRequest();
+
     let done = false;
     let accumulated = "";
     let buffer = "";
+    let req = null;
+    const decoder = new StringDecoder("utf8");
 
     const finish = (value, isError) => {
       if (done) return;
       done = true;
+      if (_activeRequest === req) _activeRequest = null;
+      if (isError && req && req._superseded) { resolve(null); return; }
       if (isError) reject(value);
-      else resolve(value);
+      else resolve(typeof value === "string" ? value.replace(RE_DSML_TAIL, "") : value);
     };
 
-    const chatBase = cfg.get("apiBase").replace("/beta/completions", "");
+    // 处理一个 SSE 事件; 返回 true 表示请求已结束
+    const handleEvent = (event) => {
+      const line = event.split("\n").find((l) => l.startsWith("data:"));
+      if (!line) return false;
+      const payload = line.slice(5).trim();
+      if (payload === "[DONE]") { finish(accumulated, false); return true; }
+      try {
+        const j = JSON.parse(payload);
+        const delta = j.choices?.[0]?.delta?.content ?? "";
+        accumulated += delta;
+        // Stop at a natural break — 并掐断流, 不让服务端白白继续生成
+        if (accumulated.includes("\n\n\n")) {
+          req.destroy();
+          finish(accumulated.replace(/\n\n\n.*$/s, ""), false);
+          return true;
+        }
+      } catch {}
+      return false;
+    };
 
-    const req = https.request(
-      chatBase,
+    const chatUrl = resolveChatUrl(cfg.get("apiBase"));
+
+    req = requestTransport(chatUrl).request(
+      chatUrl,
       {
         method: "POST",
-        path: "/v1/chat/completions",
         headers: {
           Authorization: "Bearer " + key,
           "Content-Type": "application/json",
@@ -1027,47 +1323,41 @@ function requestChat(systemMsg, userMsg, cancelToken, opts = {}) {
         timeout: cfg.get("requestTimeoutMs"),
       },
       (res) => {
-        if (res.statusCode !== 200) {
-          let errData = "";
-          res.on("data", (c) => (errData += c));
-          res.on("end", () => {
-            let msg = `HTTP ${res.statusCode}`;
-            try { msg = JSON.parse(errData).error?.message || msg; } catch {}
-            finish(new Error(msg), true);
-          });
+        const ctype = String((res.headers && res.headers["content-type"]) || "").toLowerCase();
+        if (res.statusCode !== 200 || ctype.includes("text/html")) {
+          collectErrorBody(res, finish);
           return;
         }
         res.on("data", (chunk) => {
           if (done) return;
-          buffer += chunk.toString();
+          buffer = (buffer + decoder.write(chunk)).replace(/\r\n/g, "\n");
           let idx;
           while ((idx = buffer.indexOf("\n\n")) >= 0) {
             const event = buffer.slice(0, idx);
             buffer = buffer.slice(idx + 2);
-            const line = event.split("\n").find((l) => l.startsWith("data: "));
-            if (!line) continue;
-            const payload = line.slice(6).trim();
-            if (payload === "[DONE]") { finish(accumulated, false); return; }
-            try {
-              const j = JSON.parse(payload);
-              const delta = j.choices?.[0]?.delta?.content ?? "";
-              accumulated += delta;
-              // Stop at a natural break
-              if (accumulated.includes("\n\n\n")) {
-                finish(accumulated.replace(/\n\n\n.*$/s, ""), false);
-                return;
-              }
-            } catch {}
+            if (handleEvent(event)) return;
           }
         });
-        res.on("end", () => finish(accumulated, false));
+        res.on("end", () => {
+          if (!done) {
+            buffer = (buffer + decoder.end()).replace(/\r\n/g, "\n");
+            for (const event of buffer.split("\n\n")) {
+              if (done) break;
+              if (event.trim()) handleEvent(event);
+            }
+            buffer = "";
+          }
+          finish(accumulated, false);
+        });
+        res.on("aborted", () => finish(makeAbortError(), true));
         res.on("error", (e) => finish(e, true));
       }
     );
     req.on("error", (e) => finish(e, true));
-    req.on("timeout", () => { req.destroy(); finish(new Error("timeout"), true); });
+    req.on("timeout", () => { req.destroy(); finish(makeTimeoutError(), true); });
+    _activeRequest = req;
     if (cancelToken) {
-      cancelToken.onCancellationRequested(() => { req.destroy(); finish(null, false); });
+      cancelToken.onCancellationRequested(() => { finish(null, false); req.destroy(); });
     }
     req.write(body);
     req.end();
@@ -1090,22 +1380,35 @@ let _pendingNextEdit = null; // {uri, range, insertText} 预计算的编辑, pro
 // (模型可能丢缩进)。返回 {start, end} 字符偏移; 找不到返回 null。
 function locateOldText(full, old, anchorOffset) {
   const hits = [];
-  let i = full.indexOf(old);
-  while (i >= 0) { hits.push({ start: i, end: i + old.length }); i = full.indexOf(old, i + 1); }
+  const pushExact = (needle) => {
+    if (!needle) return;
+    let i = full.indexOf(needle);
+    while (i >= 0) { hits.push({ start: i, end: i + needle.length }); i = full.indexOf(needle, i + 1); }
+  };
+  pushExact(old);
+  // CRLF 文件: 模型给的 old 是 \n 换行, 换成 \r\n 再精确找一次
+  if (hits.length === 0 && full.includes("\r\n") && old.includes("\n")) {
+    pushExact(old.replace(/\r?\n/g, "\r\n"));
+  }
   if (hits.length === 0) {
-    const oldLines = old.split("\n").map((l) => l.trim()).filter((l) => l);
+    // 模糊: 按行 trim 比较(模型可能丢缩进); 去掉首尾空行, 保留内部空行
+    const oldLines = old.replace(/\r/g, "").split("\n").map((l) => l.trim());
+    while (oldLines.length && !oldLines[0]) oldLines.shift();
+    while (oldLines.length && !oldLines[oldLines.length - 1]) oldLines.pop();
     if (oldLines.length === 0) return null;
     const docLines = full.split("\n");
     const offsets = [0];
     for (let r = 0; r < docLines.length; r++) offsets.push(offsets[r] + docLines[r].length + 1);
+    const bare = (s) => s.replace(/\r$/, "");
     outer:
     for (let s = 0; s + oldLines.length <= docLines.length; s++) {
       for (let j = 0; j < oldLines.length; j++) {
-        if (docLines[s + j].trim() !== oldLines[j]) continue outer;
+        if (bare(docLines[s + j]).trim() !== oldLines[j]) continue outer;
       }
-      // 命中: 覆盖整行(含缩进), 替换时把缩进控制权交给模型的 new
-      hits.push({ start: offsets[s], end: offsets[s + oldLines.length - 1] + docLines[s + oldLines.length - 1].length });
-      break; // 模糊匹配只取第一个——多义性高, 宁缺毋滥
+      // 命中: 覆盖整行(含缩进, 不含行尾 \r), 替换时把缩进控制权交给模型的 new
+      const last = s + oldLines.length - 1;
+      hits.push({ start: offsets[s], end: offsets[last] + bare(docLines[last]).length });
+      // 不 break: 收集全部命中, 下面取离光标最近的
     }
   }
   if (hits.length === 0) return null;
@@ -1223,6 +1526,24 @@ old 必须逐字存在于文件(含缩进),可以跨行;没有值得预测的修
   }
 }
 
+function isRetryableNetworkError(err) {
+  if (!err) return false;
+  if (err.code === "ECONNRESET" || err.code === "ETIMEDOUT" || err.code === "ECONNABORTED") return true;
+  const msg = String(err.message).toLowerCase();
+  return ["econnreset", "etimedout", "timeout", "socket hang up", "aborted"].some((m) => msg.includes(m));
+}
+
+// 可取消的等待: cancelToken 触发时立即返回, 不干等到超时
+function cancellableSleep(ms, cancelToken) {
+  return new Promise((resolve) => {
+    if (cancelToken && cancelToken.isCancellationRequested) { resolve(); return; }
+    const t = setTimeout(resolve, ms);
+    if (cancelToken && typeof cancelToken.onCancellationRequested === "function") {
+      cancelToken.onCancellationRequested(() => { clearTimeout(t); resolve(); });
+    }
+  });
+}
+
 async function evaluateFIM(prompt, suffix, cancelToken) {
   const maxRetry = 1;
   for (let attempt = 0; attempt <= maxRetry; attempt++) {
@@ -1232,10 +1553,11 @@ async function evaluateFIM(prompt, suffix, cancelToken) {
       const retryable =
         err.statusCode === 429 ||
         (err.statusCode >= 500 && err.statusCode < 600) ||
-        ["ECONNRESET", "ETIMEDOUT", "timeout"].some((m) => String(err.message).includes(m));
+        isRetryableNetworkError(err);
       if (attempt < maxRetry && retryable && !(cancelToken && cancelToken.isCancellationRequested)) {
         statBump("retries");
-        await new Promise((r) => setTimeout(r, 800));
+        await cancellableSleep(800, cancelToken);
+        if (cancelToken && cancelToken.isCancellationRequested) return null;
         continue;
       }
       throw err;
@@ -1318,7 +1640,7 @@ function checkGhostAccepted(document, newPosition) {
       new vscode.Position(_ghostAnchor.startLine, _ghostAnchor.startCharacter),
       new vscode.Position(_ghostAnchor.endLine, _ghostAnchor.endCharacter)
     );
-    if (document.getText(range) === _ghostAnchor.text) {
+    if (document.getText(range).replace(/\r\n/g, "\n") === _ghostAnchor.text.replace(/\r\n/g, "\n")) {
       _ghostAnchor = null;
       return true;
     }
@@ -1463,7 +1785,6 @@ class DeepSeekCompletionProvider {
           dbg(`instant-remainder(vscode) typed=${JSON.stringify(typed)} → return null (VSCode shrinks)`);
           return null;
         }
-        statBump("accepted");
         endRequest("accepted");
         dbg("instant-remainder(vscode) fully consumed");
         return [];
@@ -1569,11 +1890,10 @@ class DeepSeekCompletionProvider {
     return new Promise((resolve) => {
       this._pendingResolve = resolve;
       token.onCancellationRequested(() => {
-        if (this._debounceTimer) {
+        // 只有当前挂起的还是自己时才清定时器——否则会误杀后续按键排好的 debounce
+        if (this._pendingResolve === resolve) {
           clearTimeout(this._debounceTimer);
           this._debounceTimer = null;
-        }
-        if (this._pendingResolve === resolve) {
           this._pendingResolve = null;
           resolve([]);
         }
@@ -1596,6 +1916,7 @@ class DeepSeekCompletionProvider {
             if (token.isCancellationRequested || !result) { resolve([]); return; }
             const cleaned = cleanCompletion(result, true);
             const final = postProcessCompletion(cleaned, document, position);
+            if (!final) { resolve([]); return; }
             startRequest(final, document, position);
             dbg(`state SET (chat) → ${final.length}c`);
             _lastSuggestion = {
@@ -1717,7 +2038,7 @@ function watchAcceptance(context) {
       for (const change of e.contentChanges) {
         if (!change.text || !_lastSuggestion) continue;
         // Tab 全接受: VSCode 把幽灵文全部插入
-        if (change.text === _lastSuggestion.text) {
+        if (change.text.replace(/\r\n/g, "\n") === _lastSuggestion.text.replace(/\r\n/g, "\n")) {
           endRequest("accepted");
           dbg("state CLEAR ≡ Tab full-accept (watchAcceptance)");
           _lastSuggestion = null;
@@ -1781,6 +2102,7 @@ function activate(context) {
       endRequest("accepted");
       _lastSuggestion = null;
       _ghostAnchor = null;
+      _pendingNextEdit = null; // 全局编辑预测已被接受, 不能再重复供给
       dbg("ghost accepted (Tab via command callback — Tabby pattern)");
 
       // ── 连锁补全(Cursor/Zed 的 tab-tab-tab 心流) ──
@@ -1827,17 +2149,29 @@ function activate(context) {
         return;
       }
       // Cursor moved elsewhere while ghost was showing → rejection
+      // 例外: 光标只是顺着幽灵文往前打字(锚点→光标的文本是幽灵文前缀), 不算拒绝
       if (_ghostAnchor && _ghostAnchor.uri === editor.document.uri.toString()) {
-        endRequest("rejected");
-        dbg("ghost rejected (cursor moved away from ghost end)");
-        _ghostAnchor = null;
-        _lastSuggestion = null;
+        let typingAlong = false;
+        try {
+          const anchorStart = new vscode.Position(_ghostAnchor.startLine, _ghostAnchor.startCharacter);
+          const doc0 = editor.document;
+          if (doc0.offsetAt(pos) >= doc0.offsetAt(anchorStart)) {
+            const typed = doc0.getText(new vscode.Range(anchorStart, pos)).replace(/\r\n/g, "\n");
+            typingAlong = _ghostAnchor.text.replace(/\r\n/g, "\n").startsWith(typed);
+          }
+        } catch {}
+        if (!typingAlong) {
+          endRequest("rejected");
+          dbg("ghost rejected (cursor moved away from ghost end)");
+          _ghostAnchor = null;
+          _lastSuggestion = null;
+        }
       }
 
       // ── Empty-paren auto-trigger ──
       if (!config().get("triggerOnExplicit")) return;
       const doc = editor.document;
-      const line = doc.lineAt(pos.line).text;
+      const line = safeLineAt(doc, pos.line).text;
       const before = line.slice(0, pos.character);
       const after = line.slice(pos.character);
       const openParen = before.lastIndexOf("(");
@@ -1996,10 +2330,27 @@ function activate(context) {
 }
 
 function deactivate() {
+  // 在途 HTTP 请求、定时器、输出面板、状态一并释放, 不留泄漏/延迟回调
+  supersedeActiveRequest();
+  if (_statusTimer) { clearTimeout(_statusTimer); _statusTimer = null; }
+  if (_cursorTriggerTimer) { clearTimeout(_cursorTriggerTimer); _cursorTriggerTimer = null; }
+  if (_statsSaveTimer) {
+    clearTimeout(_statsSaveTimer);
+    _statsSaveTimer = null;
+    try { _context?.globalState.update("dsAutocomplete.stats", _stats); } catch {} // 落盘未保存的统计
+  }
   if (_statusBar) {
     _statusBar.dispose();
     _statusBar = null;
   }
+  if (_output) {
+    try { _output.dispose(); } catch {}
+    _output = null;
+  }
+  _pendingNextEdit = null;
+  _pendingRemainder = null;
+  _lastSuggestion = null;
+  _ghostAnchor = null;
 }
 
 module.exports = { activate, deactivate };
