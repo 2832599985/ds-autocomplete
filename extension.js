@@ -216,6 +216,266 @@ const RE_BACKTICK = /`/g;
 const RE_EARLY_BOUNDARY = /[)\]}'"\s,;]$/;
 const RE_DOUBLENEWLINE_END = /\n\n$/;
 const RE_WHITESPACE_WORD = /^\s*\S+/;
+const RE_ANNOTATION_LINE = /^\s*@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\s*\([^()\n]*(?:\([^()\n]*\)[^()\n]*)*\))?\s*$/;
+
+const C_FAMILY_LANGS = new Set([
+  "java", "javascript", "typescript", "javascriptreact", "typescriptreact",
+  "go", "rust", "c", "cpp", "csharp", "kotlin", "scala", "swift", "dart",
+  "php", "groovy",
+]);
+const DASH_COMMENT_LANGS = new Set(["sql", "lua", "haskell"]);
+
+function commentPrefix(languageId) {
+  if (C_FAMILY_LANGS.has(languageId)) return "//";
+  if (DASH_COMMENT_LANGS.has(languageId)) return "--";
+  return "#";
+}
+
+// 缩进列宽: 每个 \t 记 tabCols 列, 每个空格记 1 列(tab/空格混用也能正确比较深浅)
+function indentWidth(ws, tabCols) {
+  let w = 0;
+  for (const ch of String(ws || "")) w += ch === "\t" ? tabCols : 1;
+  return w;
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// Java 词法/声明解析辅助 — scope chain / outline / prefix boundary 共用
+// ══════════════════════════════════════════════════════════════════════
+
+// 扫描单行 Java 源码的括号增量, 跳过字符串/字符字面量/注释中的虚假括号
+function scanJavaLineBraces(line, state) {
+  let inBlock = state ? !!state.inBlockComment : false;
+  let inTb = state ? !!state.inTextBlock : false;
+  let openBraces = 0;
+  let closeBraces = 0;
+  let code = "";
+  const n = line.length;
+  for (let i = 0; i < n; i++) {
+    const c = line[i];
+    if (inBlock) {
+      if (c === "*" && line[i + 1] === "/") { inBlock = false; i++; }
+      continue;
+    }
+    if (inTb) {
+      if (c === "\\") { i++; continue; }
+      if (c === '"' && line.startsWith('"""', i)) { inTb = false; i += 2; }
+      continue;
+    }
+    if (c === "/" && line[i + 1] === "/") break;
+    if (c === "/" && line[i + 1] === "*") { inBlock = true; i++; continue; }
+    if (c === '"' && line.startsWith('"""', i)) { inTb = true; i += 2; continue; }
+    if (c === '"') {
+      i++;
+      while (i < n && line[i] !== '"') { if (line[i] === "\\") i++; i++; }
+      continue;
+    }
+    if (c === "'") {
+      i++;
+      while (i < n && line[i] !== "'") { if (line[i] === "\\") i++; i++; }
+      continue;
+    }
+    if (c === "{") openBraces++;
+    else if (c === "}") closeBraces++;
+    code += c;
+  }
+  if (state) {
+    state.inBlockComment = inBlock;
+    state.inTextBlock = inTb;
+  }
+  return { code, openBraces, closeBraces, braceDelta: openBraces - closeBraces };
+}
+
+function isInsideJavaTextBlock(document, position) {
+  if (document.languageId !== "java") return false;
+  const before = document.getText(new vscode.Range(new vscode.Position(0, 0), position));
+  const state = { inBlockComment: false, inTextBlock: false };
+  for (const rawLine of before.split("\n")) {
+    scanJavaLineBraces(rawLine.replace(/\r$/, ""), state);
+  }
+  return state.inTextBlock;
+}
+
+const JAVA_TYPE_RE = /^(?:(?:public|protected|private|static|final|abstract|sealed|non-sealed|strictfp)\s+)*(class|interface|enum|record|@interface)\s+([A-Za-z_$][\w$]*)/;
+const JAVA_COMPACT_CTOR_RE = /^(?:(?:public|protected|private|strictfp)\s+)*([A-Z][\w$]*)\s*\{$/;
+const JAVA_CTRL_PREFIX_RE = /^(?:if|else|for|while|do|switch|case|default\s*:|default\s*->|try|catch|finally|synchronized\s*$|return|throw|new|assert|yield|break|continue|package|import)\b/;
+const JAVA_MODIFIER_RE = /^(?:public|protected|private|static|final|abstract|synchronized|native|strictfp|default)\b\s*/;
+
+function stripLeadingJavaAnnotations(s) {
+  let cur = s.trimStart();
+  while (cur.startsWith("@")) {
+    const m = cur.match(/^@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*/);
+    if (!m || m[0] === "@interface") break;
+    let i = m[0].length;
+    while (i < cur.length && /\s/.test(cur[i])) i++;
+    if (cur[i] === "(") {
+      let depth = 0;
+      let quote = null;
+      while (i < cur.length) {
+        const ch = cur[i];
+        if (quote) {
+          if (ch === "\\") { i += 2; continue; }
+          if (ch === quote) quote = null;
+        } else {
+          if (ch === '"' || ch === "'") quote = ch;
+          else if (ch === "(") depth++;
+          else if (ch === ")") { depth--; i++; if (depth === 0) break; continue; }
+        }
+        i++;
+      }
+      if (depth !== 0) break;
+    }
+    cur = cur.slice(i).trimStart();
+  }
+  return cur;
+}
+
+function findJavaTopLevelParen(s) {
+  let angle = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === "<") angle++;
+    else if (c === ">" && angle > 0) angle--;
+    else if (c === "(" && angle === 0) return i;
+  }
+  return -1;
+}
+
+function findMatchingParen(s, openIdx) {
+  let depth = 0;
+  let quote = null;
+  for (let i = openIdx; i < s.length; i++) {
+    const c = s[i];
+    if (quote) {
+      if (c === "\\") { i++; continue; }
+      if (c === quote) quote = null;
+      continue;
+    }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === "(") depth++;
+    else if (c === ")") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function hasTopLevelComma(s) {
+  let angle = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === "<") angle++;
+    else if (s[i] === ">" && angle > 0) angle--;
+    else if (s[i] === "," && angle === 0) return true;
+  }
+  return false;
+}
+
+function splitJavaReturnAndName(sigTail) {
+  let angle = 0;
+  let lastSpace = -1;
+  for (let i = 0; i < sigTail.length; i++) {
+    const c = sigTail[i];
+    if (c === "<") angle++;
+    else if (c === ">" && angle > 0) angle--;
+    else if (/\s/.test(c) && angle === 0) lastSpace = i;
+  }
+  if (lastSpace < 0) return { ret: "", name: sigTail };
+  return { ret: sigTail.slice(0, lastSpace).trim(), name: sigTail.slice(lastSpace + 1).trim() };
+}
+
+function parseJavaDeclHeader(headerText) {
+  const raw = String(headerText || "").trim();
+  if (!raw) return null;
+  const cleaned = stripLeadingJavaAnnotations(raw);
+  if (!cleaned) return null;
+  const { braceDelta } = scanJavaLineBraces(cleaned);
+  const opensBlock = braceDelta > 0;
+
+  // 1. Type declaration (class / interface / enum / record / @interface)
+  const tm = cleaned.match(JAVA_TYPE_RE);
+  if (tm) {
+    if (!cleaned.includes("{")) return null;
+    const scope = raw.replace(/\s*\{[\s\S]*$/, "").trim();
+    return { kind: "type", opensBlock, endsSemi: false, scope, outline: `${tm[1]} ${tm[2]}` };
+  }
+
+  // 2. Record compact constructor: `public OrderDto {` / `Point {`
+  const cm = cleaned.match(JAVA_COMPACT_CTOR_RE);
+  if (cm && !JAVA_CTRL_PREFIX_RE.test(cm[1])) {
+    const scope = raw.replace(/\s*\{[\s\S]*$/, "").trim();
+    return { kind: "ctor", opensBlock: true, endsSemi: false, scope, outline: cm[1] };
+  }
+
+  // 3. Method or constructor declaration ending in `{...}` or `;`
+  const parenIdx = findJavaTopLevelParen(cleaned);
+  if (parenIdx <= 0) return null;
+  const beforeParen = cleaned.slice(0, parenIdx).trim();
+  if (!beforeParen || JAVA_CTRL_PREFIX_RE.test(beforeParen) || /[=;]/.test(beforeParen) || beforeParen.includes("->")) {
+    return null;
+  }
+  const closeIdx = findMatchingParen(cleaned, parenIdx);
+  if (closeIdx < 0) return null;
+  const afterParen = cleaned.slice(closeIdx + 1).trim();
+  const endsSemi = afterParen === ";";
+  if (!endsSemi && !/^(?:throws\s+[\w$.<>,\s[\]?&]+)?\{/.test(afterParen)) {
+    return null;
+  }
+
+  // Strip modifiers and optional generic <...> params from beforeParen
+  let rest = beforeParen;
+  while (true) {
+    const mm = rest.match(JAVA_MODIFIER_RE);
+    if (mm) { rest = rest.slice(mm[0].length).trimStart(); continue; }
+    if (rest.startsWith("<")) {
+      let angle = 0;
+      let i = 0;
+      for (; i < rest.length; i++) {
+        if (rest[i] === "<") angle++;
+        else if (rest[i] === ">") { angle--; if (angle === 0) { i++; break; } }
+      }
+      if (angle !== 0) return null;
+      rest = rest.slice(i).trimStart();
+      continue;
+    }
+    break;
+  }
+  if (!rest || JAVA_CTRL_PREFIX_RE.test(rest)) return null;
+
+  const { ret, name } = splitJavaReturnAndName(rest);
+  if (!/^[A-Za-z_$][\w$]*$/.test(name)) return null;
+  if (!ret) {
+    // Constructor: must open a block (never ';') and start with uppercase class name
+    if (endsSemi || !/^[A-Z][\w$]*$/.test(name)) return null;
+  } else {
+    if (/\b(?:return|throw|new|else|case|yield)\b/.test(ret)) return null;
+  }
+
+  const paramsRaw = cleaned.slice(parenIdx + 1, closeIdx).replace(/\s+/g, " ").trim();
+  const paramsCompact = paramsRaw.length > 24 ? "..." : paramsRaw;
+  const outline = ret ? `${ret} ${name}(${paramsCompact})` : `${name}(${paramsCompact})`;
+  const scope = raw.replace(/\s*\{[\s\S]*$/, "").trim();
+  return { kind: ret ? "method" : "ctor", opensBlock, endsSemi, scope, outline };
+}
+
+function parseJavaFieldDecl(line) {
+  let clean = stripLeadingJavaAnnotations(String(line || "").trim());
+  if (!clean.endsWith(";")) return null;
+  if (JAVA_CTRL_PREFIX_RE.test(clean) || clean.includes("->")) return null;
+  clean = clean.slice(0, -1).trim();
+  const eqIdx = clean.indexOf("=");
+  const lhs = (eqIdx >= 0 ? clean.slice(0, eqIdx) : clean).trim();
+  if (!lhs || lhs.includes("(") || hasTopLevelComma(lhs)) return null;
+  let rest = lhs;
+  while (true) {
+    const mm = rest.match(/^(?:public|protected|private|static|final|volatile|transient)\b\s*/);
+    if (!mm) break;
+    rest = rest.slice(mm[0].length).trimStart();
+  }
+  const { ret: typePart, name } = splitJavaReturnAndName(rest);
+  if (!typePart || !/^[A-Za-z_$][\w$]*$/.test(name)) return null;
+  if (/\b(?:return|throw|new|else|case|yield)\b/.test(typePart)) return null;
+  return `${typePart} ${name}`;
+}
 
 // ══════════════════════════════════════════════════════════════════════
 // imports 缓存 — getText() 便宜，扫 imports 贵。按 (uri,version) 缓存
@@ -232,21 +492,52 @@ function getCachedImports(document) {
   }
   _importCache.uri = uri;
   _importCache.version = document.version;
-  _importCache.imports = extractImportsFast(document.getText());
+  _importCache.imports = extractImportsFast(document.getText(), document.languageId);
   return _importCache.imports;
 }
 
-function extractImportsFast(text) {
-  const lines = text.split("\n");
+function extractImportsFast(text, languageId) {
+  const lines = String(text || "").split("\n");
   const imports = [];
-  for (let i = 0; i < Math.min(lines.length, 40); i++) {
-    const line = lines[i].trim();
-    if (line.startsWith("import ") || line.startsWith("from ")) {
-      imports.push(line);
-    } else if (imports.length > 0 && line.length === 0) {
-      continue;
-    } else if (imports.length > 0 && !line.startsWith("#")) {
+  const isJava = languageId === "java";
+  const maxLines = Math.min(lines.length, isJava ? 300 : 60);
+  let inBlockComment = false;
+
+  for (let i = 0; i < maxLines; i++) {
+    let line = lines[i].replace(/\r$/, "").trim();
+    if (isJava) {
+      while (line.length > 0) {
+        if (inBlockComment) {
+          const endIdx = line.indexOf("*/");
+          if (endIdx < 0) { line = ""; break; }
+          inBlockComment = false;
+          line = line.slice(endIdx + 2).trim();
+          continue;
+        }
+        if (line.startsWith("/*")) {
+          const endIdx = line.indexOf("*/", 2);
+          if (endIdx < 0) { inBlockComment = true; line = ""; break; }
+          line = line.slice(endIdx + 2).trim();
+          continue;
+        }
+        break;
+      }
+      if (!line || line.startsWith("//")) continue;
+      if (/^package\s+[\w.]+\s*;/.test(line)) continue;
+      const im = line.match(/^import\s+(?:static\s+)?[\w.*]+\s*;/);
+      if (im) {
+        imports.push(im[0]);
+        continue;
+      }
       break;
+    } else {
+      if (line.startsWith("import ") || line.startsWith("from ")) {
+        imports.push(line);
+      } else if (imports.length > 0 && line.length === 0) {
+        continue;
+      } else if (imports.length > 0 && !line.startsWith("#")) {
+        break;
+      }
     }
   }
   return imports.length > 0 ? imports.join("\n") + "\n\n" : "";
@@ -267,23 +558,58 @@ function findScopeChain(document, position) {
     let aboveIndent = 0;
     for (let i = position.line - 1; i >= 0; i--) {
       const t = safeLineAt(document, i).text;
-      if (t.trim().length > 0) { aboveIndent = t.match(/^\s*/)[0].length; break; }
+      if (t.trim().length > 0) { aboveIndent = indentWidth(t.match(/^\s*/)[0], 4); break; }
     }
-    ctxIndent = Math.max(position.character, aboveIndent);
+    ctxIndent = Math.max(position.character, indentWidth(curLine.slice(0, position.character), 4), aboveIndent);
   } else {
-    ctxIndent = curLine.match(/^\s*/)[0].length;
+    ctxIndent = indentWidth(curLine.match(/^\s*/)[0], 4);
   }
   if (ctxIndent === 0) return []; // 模块级，无外层作用域
 
-  // 向上找缩进逐级减小的 def/class —— 那些才是包住光标的作用域
   const chain = [];
   let bound = ctxIndent;
+  if (document.languageId !== "java") {
+    // 向上找缩进逐级减小的 def/class —— 那些才是包住光标的作用域
+    for (let i = position.line - 1; i >= 0 && chain.length < 4; i--) {
+      const t = safeLineAt(document, i).text;
+      const m = t.match(/^(\s*)(?:async\s+def|def|class)\s+\w+/);
+      if (m) {
+        const w = indentWidth(m[1], 4);
+        if (w < bound) {
+          chain.unshift(t.trim());
+          bound = w;
+          if (bound === 0) break;
+        }
+      }
+    }
+    return chain;
+  }
+
   for (let i = position.line - 1; i >= 0 && chain.length < 4; i--) {
-    const t = safeLineAt(document, i).text;
-    const m = t.match(/^(\s*)(?:async\s+def|def|class)\s+\w+/);
-    if (m && m[1].length < bound) {
-      chain.unshift(t.trim());
-      bound = m[1].length;
+    const raw = safeLineAt(document, i).text;
+    const t = raw.trim();
+    if (!t || t.startsWith("//") || t.startsWith("/*") || t.startsWith("*") || t.startsWith("@")) continue;
+    const w = indentWidth(raw.match(/^\s*/)[0], 4);
+    if (w >= bound) continue;
+
+    let decl = null;
+    if (t.includes("{") && !t.endsWith(";")) {
+      decl = parseJavaDeclHeader(t);
+    } else if (!t.endsWith(";") && !t.endsWith("}") && (t.includes("(") || /\b(?:class|interface|enum|record)\b/.test(t))) {
+      let joined = t;
+      for (let j = i + 1; j < position.line && j <= i + 12; j++) {
+        const nt = safeLineAt(document, j).text.trim();
+        if (!nt || nt.startsWith("//") || nt.startsWith("/*") || nt.startsWith("*")) continue;
+        joined += " " + nt;
+        if (nt.includes("{") || nt.includes(";")) break;
+      }
+      if (joined.includes("{") && !joined.endsWith(";")) {
+        decl = parseJavaDeclHeader(joined);
+      }
+    }
+    if (decl && decl.opensBlock && (decl.kind === "type" || decl.kind === "method" || decl.kind === "ctor")) {
+      chain.unshift(decl.scope);
+      bound = w;
       if (bound === 0) break;
     }
   }
@@ -304,10 +630,69 @@ function getCachedOutline(document) {
     return _outlineCache.text;
   }
   const sigs = [];
-  for (const line of document.getText().split("\n")) {
-    const m = line.match(/^\s*(?:(?:async\s+)?def\s+\w+\s*\([^)]*\)|class\s+\w+[^:]*):/);
-    if (m) sigs.push(m[0].trim().replace(/:\s*$/, ""));
-    if (sigs.length >= 30) break; // 防爆 token，30 个签名足够
+  if (document.languageId !== "java") {
+    for (const line of document.getText().split("\n")) {
+      const m = line.match(/^\s*(?:(?:async\s+)?def\s+\w+\s*\([^)]*\)|class\s+\w+[^:]*):/);
+      if (m) sigs.push(m[0].trim().replace(/:\s*$/, ""));
+      if (sigs.length >= 30) break; // 防爆 token，30 个签名足够
+    }
+  } else {
+    const lines = document.getText().replace(/\r\n?/g, "\n").split("\n");
+    const state = { inBlockComment: false, inTextBlock: false };
+    const braceStack = []; // "type" | "block"
+    for (let i = 0; i < lines.length && sigs.length < 30; i++) {
+      const rawLine = lines[i];
+      const wasInCmt = state.inBlockComment || state.inTextBlock;
+      const { code, openBraces, closeBraces } = scanJavaLineBraces(rawLine, state);
+      const t = code.trim();
+      const top = braceStack[braceStack.length - 1];
+      let pushedKind = null;
+
+      if (!wasInCmt && t && top !== "block") {
+        // Handle multi-line Java method/type signatures that open '{' or ';' on a later line
+        let joined = t;
+        let lastIdx = i;
+        if (
+          !t.includes("{") &&
+          !t.endsWith(";") &&
+          !t.startsWith("package ") &&
+          !t.startsWith("import ") &&
+          !RE_ANNOTATION_LINE.test(t) &&
+          (t.includes("(") || JAVA_TYPE_RE.test(t))
+        ) {
+          const probeState = { inBlockComment: state.inBlockComment, inTextBlock: state.inTextBlock };
+          for (let j = i + 1; j < lines.length && j <= i + 10; j++) {
+            const p = scanJavaLineBraces(lines[j], probeState);
+            const pt = p.code.trim();
+            if (!pt) continue;
+            joined += " " + pt;
+            lastIdx = j;
+            if (p.openBraces > 0 || pt.endsWith(";")) break;
+          }
+        }
+        const decl = parseJavaDeclHeader(joined);
+        if (decl) {
+          sigs.push(decl.outline);
+          if (lastIdx > i) {
+            // Advance outer line cursor & brace state past consumed multi-line header
+            for (let j = i + 1; j <= lastIdx; j++) {
+              const p = scanJavaLineBraces(lines[j], state);
+              for (let k = 0; k < p.openBraces; k++) braceStack.push(decl.kind === "type" ? "type" : "block");
+              for (let k = 0; k < p.closeBraces; k++) braceStack.pop();
+            }
+            i = lastIdx;
+            continue;
+          }
+          pushedKind = decl.kind === "type" ? "type" : "block";
+        } else if (top === "type" && t.endsWith(";")) {
+          const fieldSig = parseJavaFieldDecl(t);
+          if (fieldSig) sigs.push(fieldSig);
+        }
+      }
+
+      for (let k = 0; k < openBraces; k++) braceStack.push(pushedKind || "block");
+      for (let k = 0; k < closeBraces; k++) braceStack.pop();
+    }
   }
   _outlineCache = { uri, version: document.version, text: sigs.join(" | ") };
   return _outlineCache.text;
@@ -360,16 +745,17 @@ function formatRecentEdits(document, position) {
     !(e.uri === curUri && Math.abs(e.line - position.line) <= 1)
   );
   if (fresh.length === 0) return "";
+  const cmt = commentPrefix(document.languageId);
   const out = [];
   let used = 0;
   for (let i = fresh.length - 1; i >= 0 && out.length < 5; i--) {
     const e = fresh[i];
-    const entry = `#   ${e.filename}:${e.line + 1}: ${e.text}`;
+    const entry = `${cmt}   ${e.filename}:${e.line + 1}: ${e.text}`;
     if (used + entry.length > RECENT_EDITS_BUDGET) break;
     out.unshift(entry);
     used += entry.length;
   }
-  return out.length ? `# 最近编辑:\n${out.join("\n")}\n` : "";
+  return out.length ? `${cmt} 最近编辑:\n${out.join("\n")}\n` : "";
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -384,26 +770,52 @@ function isCommentLine(s) {
   return /^\s*(?:#|\/\/|--(?:\s|$))/.test(String(s || ""));
 }
 
-// 文档字符串开头("""xxx / '''xxx); 单独一行的 """ / ''' 往往是闭合引号, 不算指令
-function isDocstringOpen(s) {
+// 文档字符串开头("""xxx / '''xxx); 仅限 Python (避免与 Java 文本块闭合 """; 冲突)
+function isDocstringOpen(s, languageId) {
+  if (languageId !== "python") return false;
   const t = String(s || "").trim();
   if (!(t.startsWith('"""') || t.startsWith("'''"))) return false;
   return t.length > 3;
+}
+
+// 检查行 idx 是否闭合了一个纯注释 /* ... */ 或 /** ... */ 块(闭合后无代码, 开头前也无代码)
+function findBlockCommentStart(lineGetter, idx) {
+  const raw = lineGetter(idx);
+  const closePos = raw.lastIndexOf("*/");
+  if (closePos < 0 || raw.slice(closePos + 2).trim() !== "") return -1;
+  const openSame = raw.lastIndexOf("/*", closePos);
+  if (openSame >= 0) {
+    return raw.slice(0, openSame).trim() === "" ? idx : -1;
+  }
+  const minIdx = Math.max(0, idx - 60);
+  for (let k = idx - 1; k >= minIdx; k--) {
+    const line = lineGetter(k);
+    if (line.includes("*/")) return -1;
+    const openPos = line.lastIndexOf("/*");
+    if (openPos >= 0) {
+      return line.slice(0, openPos).trim() === "" ? k : -1;
+    }
+  }
+  return -1;
 }
 
 function isCommentBlock(document, position) {
   const cfg = config();
   if (!cfg.get("commentToCode")) return false;
   if (!cfg.get("multiLine")) return false;
+  if (isInsideJavaTextBlock(document, position)) return false;
 
   const line = safeLineAt(document, position.line).text;
   const trimmed = line.slice(0, position.character).trim();
 
-  // 注释后空行(含仅缩进的行) → 触发
+  // 注释后空行(含仅缩进的行, 以及中间隔了 @Annotation 的情况) → 触发
   if (trimmed.length === 0) {
     if (position.line === 0) return false;
-    const prev = safeLineAt(document, position.line - 1).text;
-    return isCommentLine(prev) || isDocstringOpen(prev);
+    let idx = position.line - 1;
+    while (idx > 0 && RE_ANNOTATION_LINE.test(safeLineAt(document, idx).text)) idx--;
+    const prev = safeLineAt(document, idx).text;
+    if (isCommentLine(prev) || isDocstringOpen(prev, document.languageId)) return true;
+    return findBlockCommentStart((k) => safeLineAt(document, k).text, idx) >= 0;
   }
 
   // 注释行上 → 生成下一行
@@ -426,49 +838,106 @@ function buildContextHeader(document, position) {
   const filename = document.uri.fsPath
     ? path.basename(document.uri.fsPath)
     : document.uri.toString().split("/").pop();
-  let header = `# ${filename}\n`;
+  const cmt = commentPrefix(document.languageId);
+  let header = `${cmt} ${filename}\n`;
   // P0: 作用域链——模型知道自己在哪个函数/类里，用对 self/参数名
   if (position) {
     const scope = findScopeChain(document, position);
-    if (scope.length > 0) header += `# 作用域: ${scope.join(" > ")}\n`;
+    if (scope.length > 0) header += `${cmt} 作用域: ${scope.join(" > ")}\n`;
   }
   // P1: 符号大纲——模型调函数不瞎编名字
   const outline = getCachedOutline(document);
-  if (outline) header += `# 符号: ${outline}\n`;
+  if (outline) header += `${cmt} 符号: ${outline}\n`;
   // P3: 最近编辑——用户刚改过的代码是"下一步改什么"的最强信号
   if (position) header += formatRecentEdits(document, position);
   return header;
 }
 
 function extractImports(document) {
-  const lines = document.getText().split("\n");
-  const imports = [];
-  for (let i = 0; i < Math.min(lines.length, 40); i++) {
-    const line = lines[i].trim();
-    if (line.startsWith("import ") || line.startsWith("from ")) {
-      imports.push(line);
-    } else if (imports.length > 0 && line.length === 0) {
-      continue; // blank lines within import section
-    } else if (imports.length > 0 && !line.startsWith("#")) {
-      break; // first non-import, non-comment line ends the section
-    }
-  }
-  return imports.length > 0 ? imports.join("\n") + "\n\n" : "";
+  return extractImportsFast(document.getText(), document.languageId);
 }
 
-function findPrefixBoundary(text, offset, maxChars) {
+function findPrefixBoundary(text, offset, maxChars, languageId) {
   const rawStart = Math.max(0, offset - maxChars);
-  // Try to align to the start of the current function or class
   const before = text.slice(0, offset);
   const lines = before.split("\n");
+  const lineStarts = new Array(lines.length);
+  let acc = 0;
+  for (let i = 0; i < lines.length; i++) {
+    lineStarts[i] = acc;
+    acc += lines[i].length + 1;
+  }
+  const snapLineStart = (pos) => {
+    if (pos <= 0 || before[pos - 1] === "\n") return pos;
+    const nextNl = before.indexOf("\n", pos);
+    return (nextNl >= 0 && nextNl + 1 < offset) ? nextNl + 1 : pos;
+  };
+
+  if (languageId !== "java") {
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (RE_FUNC_START.test(lines[i].replace(/\r$/, "").trim())) {
+        const pos = lineStarts[i];
+        if (pos >= rawStart) return pos;
+        return snapLineStart(rawStart);
+      }
+    }
+    return snapLineStart(rawStart);
+  }
+
+  let depth = 0;
+  let minDepth = 0;
   for (let i = lines.length - 1; i >= 0; i--) {
-    if (RE_FUNC_START.test(lines[i].trim())) {
-      const pos = before.lastIndexOf(lines[i]);
-      if (pos >= rawStart) return pos;
-      return rawStart;
+    const rawLine = lines[i].replace(/\r$/, "");
+    const t = rawLine.trim();
+    if (!t || t.startsWith("//") || t.startsWith("/*") || t.startsWith("*")) continue;
+    const { braceDelta } = scanJavaLineBraces(rawLine);
+    depth -= braceDelta;
+    if (depth < minDepth) {
+      minDepth = depth;
+      if (t.includes("{") && !t.endsWith(";")) {
+        let sigLine = i;
+        let joined = t;
+        let decl = parseJavaDeclHeader(joined);
+        if (!decl) {
+          for (let j = i - 1; j >= 0 && j >= i - 12; j--) {
+            const pt = lines[j].replace(/\r$/, "").trim();
+            if (!pt || pt.startsWith("//") || pt.startsWith("/*") || pt.startsWith("*")) continue;
+            joined = pt + " " + joined;
+            decl = parseJavaDeclHeader(joined);
+            if (decl && decl.opensBlock) { sigLine = j; break; }
+            if (pt.includes(";") || pt.includes("{") || pt.includes("}")) break;
+          }
+        }
+        if (decl && decl.opensBlock && (decl.kind === "type" || decl.kind === "method" || decl.kind === "ctor")) {
+          let winStart = sigLine;
+          let inCmt = false;
+          while (winStart > 0) {
+            const prev = lines[winStart - 1].replace(/\r$/, "").trim();
+            if (inCmt) {
+              winStart--;
+              if (prev.includes("/*")) inCmt = false;
+              continue;
+            }
+            if (RE_ANNOTATION_LINE.test(prev) || prev.startsWith("//")) {
+              winStart--;
+              continue;
+            }
+            if (prev.endsWith("*/")) {
+              winStart--;
+              if (!prev.startsWith("/*")) inCmt = true;
+              continue;
+            }
+            break;
+          }
+          if (inCmt) winStart = sigLine;
+          if (lineStarts[winStart] >= rawStart) return lineStarts[winStart];
+          if (lineStarts[sigLine] >= rawStart) return lineStarts[sigLine];
+          return snapLineStart(rawStart);
+        }
+      }
     }
   }
-  return rawStart;
+  return snapLineStart(rawStart);
 }
 
 function buildFIM(document, position) {
@@ -478,7 +947,6 @@ function buildFIM(document, position) {
 
   const header = buildContextHeader(document, position);
   const imports = getCachedImports(document);
-  const overhead = header.length + imports.length;
 
   // Single-line: only need current-line context (token efficiency)
   const multiLine = cfg.get("multiLine");
@@ -494,14 +962,16 @@ function buildFIM(document, position) {
   // 单行模式保持 800/200 小窗口(快优先), 不参与; 大文件仍按 maxPrefixChars 截断。
   const wholeMax = cfg.get("wholeFileMaxChars") || 0;
   const wholeFile = multiLine && wholeMax > 0 && full.length <= wholeMax;
+  const overhead = header.length + (wholeFile ? 0 : imports.length);
   if (wholeFile) {
     maxPrefix = overhead + offset;        // header + 光标前全量
     maxSuffix = full.length - offset;     // 光标后全量
   }
 
-  const prefixStart = wholeFile ? 0 : findPrefixBoundary(full, offset, Math.max(200, maxPrefix - overhead));
+  const prefixStart = wholeFile ? 0 : findPrefixBoundary(full, offset, Math.max(200, maxPrefix - overhead), document.languageId);
   const rawPrefix = full.slice(prefixStart, offset);
-  const prefix = (header + imports + rawPrefix).slice(-maxPrefix);
+  const effectiveImports = (wholeFile || prefixStart === 0) ? "" : imports;
+  const prefix = (header + effectiveImports + rawPrefix).slice(-maxPrefix);
   const suffix = full.slice(offset, offset + maxSuffix);
 
   return { prompt: prefix, suffix: suffix };
@@ -582,6 +1052,9 @@ function detectCorrectionRange(compLines, document, position) {
   }
   if (recentLines.size === 0) return null;
 
+  const tok = (s) => s.match(/[A-Za-z_$][\w$]*|\d+(?:\.\d+)?|[^\s\w]/g) || [];
+  const memberCalls = (s) => (s.match(/\.[A-Za-z_$][\w$]*\s*\(/g) || []).join("|");
+
   // 从长到短试 k 行: 每行要么与 doc 精确相同, 要么"相似但不同"且是最近编辑行
   // 前导注释行跳过对齐(注释保留在最终文本里)
   const codeStart = firstCodeLineIndex(compLines);
@@ -596,7 +1069,14 @@ function detectCorrectionRange(compLines, document, position) {
       const compLine = codeLines[i].trim();
       if (compLine === docLine) continue;                    // 精确重复, 不算改正
       if (!recentLines.has(startLine + i)) { valid = false; break; }
-      if (lineSimilarity(compLine, docLine) < 0.6) { valid = false; break; }
+      if (lineSimilarity(compLine, docLine) < 0.85) { valid = false; break; }
+      if (tok(compLine).length !== tok(docLine).length) { valid = false; break; }
+      // 顺序调用不同方法(如 verify(repo).save(...) vs verify(repo).delete(...), dto.setA(...) vs dto.setB(...))是下一行而非纠错
+      if (docLine.endsWith(";") && compLine.endsWith(";")) {
+        const dm = memberCalls(docLine);
+        const cm = memberCalls(compLine);
+        if (dm && cm && dm !== cm) { valid = false; break; }
+      }
       similarCount++;
     }
     // 至少一行"相似但不同"(全精确重复是 0a 的活, 轮不到我们)
@@ -625,11 +1105,49 @@ function makeCorrectionAwareItem(final, document, position) {
 // 后处理 — 去重(模型把下文重抄) + 缩进对齐(模型不知道你在几层)
 // ══════════════════════════════════════════════════════════════════════
 
-// 缩进列宽: 每个 \t 记 tabCols 列, 每个空格记 1 列(tab/空格混用也能正确比较深浅)
-function indentWidth(ws, tabCols) {
-  let w = 0;
-  for (const ch of String(ws || "")) w += ch === "\t" ? tabCols : 1;
-  return w;
+function scanLineMetrics(s) {
+  let paren = 0, bracket = 0, brace = 0;
+  let quote = null;
+  let codeOnly = "";
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (quote) {
+      if (c === "\\") { i++; continue; }
+      if (c === quote) quote = null;
+      else if (c === "\n") quote = null;
+      continue;
+    }
+    if (c === "/" && s[i + 1] === "/") {
+      const nl = s.indexOf("\n", i);
+      if (nl < 0) break;
+      i = nl;
+      continue;
+    }
+    if (c === "/" && s[i + 1] === "*") {
+      const endC = s.indexOf("*/", i + 2);
+      if (endC < 0) break;
+      i = endC + 1;
+      continue;
+    }
+    if (c === '"' && s.startsWith('"""', i)) {
+      const endTb = s.indexOf('"""', i + 3);
+      if (endTb < 0) break;
+      i = endTb + 2;
+      continue;
+    }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === "(") paren++;
+    else if (c === ")") paren--;
+    else if (c === "[") bracket++;
+    else if (c === "]") bracket--;
+    else if (c === "{") brace++;
+    else if (c === "}") brace--;
+    codeOnly += c;
+  }
+  const badness = Math.abs(paren) + Math.abs(bracket) + Math.abs(brace);
+  const doubleSemi = /;\s*;/.test(codeOnly) && !/\bfor\s*\(/.test(codeOnly);
+  const doubleComma = /,\s*,/.test(codeOnly);
+  return { paren, bracket, brace, unterminatedQuote: quote, badness, doubleSemi, doubleComma };
 }
 
 // 探测文档缩进单位:
@@ -685,7 +1203,7 @@ function indentReplaceRange(document, position) {
 // Python 块语句行(以 : 结尾) —— 行尾补全若无前导换行且非缩进, 需要补 \n
 const RE_PY_BLOCK_LINE = /^\s*(?:(?:async\s+)?(?:def|for|with)|class|if|elif|else|while|try|except|finally|match|case)\b.*:\s*$/;
 // 补全首行"像代码语句"(用于注释行尾: 模型直接吐下一行代码却没带换行)
-const RE_CODE_STATEMENT_START = /^(?:(?:return|import|from|def|class|const|let|var|function|if|for|while|async|await|print|func|fn|pub|package|try|with|raise|throw|yield|export|public|private|static)\b|[A-Za-z_$][\w$.]*\s*(?:[-+*/]?=(?!=)|\())/;
+const RE_CODE_STATEMENT_START = /^(?:(?:return|import|from|def|class|const|let|var|function|if|for|while|async|await|print|func|fn|pub|package|try|with|raise|throw|yield|export|public|private|static|protected|final|switch)\b|[A-Za-z_$][\w$.<>\[\]?, ]*\s+[A-Za-z_$][\w$]*\s*(?:=|;)|[A-Za-z_$][\w$.]*\s*(?:[-+*/]?=(?!=)|\())/;
 
 function postProcessCompletion(cleaned, document, position) {
   if (!cleaned) return cleaned;
@@ -726,15 +1244,53 @@ function postProcessCompletion(cleaned, document, position) {
         if (!cleaned.trim()) return "";
       }
     }
+    // 0a-ann. 光标前紧邻 @Annotation 行时, 剥掉补全开头重复输出的同名注解(如 @Transactional(...) / @Override)
+    if (curPrefix === "" && position.line > 0) {
+      const prevAnns = new Set();
+      for (let ln = position.line - 1; ln >= 0; ln--) {
+        const lt = safeLineAt(document, ln).text;
+        if (!RE_ANNOTATION_LINE.test(lt)) break;
+        const am = lt.match(/^\s*@([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)/);
+        if (am) prevAnns.add(am[1]);
+      }
+      if (prevAnns.size > 0) {
+        const compLines = cleaned.split("\n");
+        const codeStart = firstCodeLineIndex(compLines);
+        let idx = codeStart;
+        const keptAnns = [];
+        let droppedAnn = false;
+        while (idx < compLines.length) {
+          const lt = compLines[idx];
+          if (lt.trim() === "") { idx++; continue; }
+          if (!RE_ANNOTATION_LINE.test(lt)) break;
+          const am = lt.match(/^\s*@([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)/);
+          if (am && prevAnns.has(am[1])) {
+            droppedAnn = true;
+          } else {
+            keptAnns.push(lt);
+          }
+          idx++;
+        }
+        if (droppedAnn && idx < compLines.length) {
+          cleaned = compLines.slice(0, codeStart).concat(keptAnns, compLines.slice(idx)).join("\n");
+          if (!cleaned.trim()) return "";
+        }
+      }
+    }
     // 0b. 行内重叠: 补全开头与光标前文本尾部重叠(如光标在 "pri" 后, 模型输出 "print(x)")
     //     replacePartialWord=true 时跳过——range 替换机制需要完整词
     if (!config().get("replacePartialWord")) {
       const before = document
         .getText(new vscode.Range(new vscode.Position(0, 0), position))
         .replace(/\r\n?/g, "\n");
+      if (before.endsWith(".") && !before.endsWith("..") && /^\.[A-Za-z_$]/.test(cleaned)) {
+        cleaned = cleaned.slice(1);
+        if (!cleaned.trim()) return "";
+      }
       const maxLen = Math.min(cleaned.length, before.length, 120);
       for (let len = maxLen; len >= 3; len--) {
-        if (before.endsWith(cleaned.slice(0, len))) {
+        const prefixCand = cleaned.slice(0, len);
+        if (/\S/.test(prefixCand) && before.endsWith(prefixCand)) {
           cleaned = cleaned.slice(len);
           break;
         }
@@ -756,6 +1312,95 @@ function postProcessCompletion(cleaned, document, position) {
       }
     }
     if (!cleaned) return "";
+  }
+
+  // 1b. Tail overlap dedup against auto-closed brackets/quotes/semicolons on rest of line
+  const afterOnLineCur = curLine.slice(charIdx);
+  if (afterOnLineCur.length > 0) {
+    const beforeOnLineCur = curLine.slice(0, charIdx);
+    if (!isCommentLine(beforeOnLineCur)) {
+      const mBase = scanLineMetrics(beforeOnLineCur);
+      const maxOverlap = Math.min(cleaned.length, afterOnLineCur.length);
+      for (let len = maxOverlap; len >= 1; len--) {
+        const tail = cleaned.slice(-len);
+        if (!/^[)\]}'";,\s]/.test(tail)) continue;
+        if (afterOnLineCur.slice(0, len) !== tail) continue;
+        const rem = cleaned.slice(0, -len);
+        if (!rem.length) continue;
+        if ((tail.startsWith('"') || tail.startsWith("'")) && rem.endsWith("\\")) continue;
+        const mRem = scanLineMetrics((mBase.unterminatedQuote || "") + rem);
+        const mWithout = scanLineMetrics(beforeOnLineCur + cleaned + afterOnLineCur);
+        const mWith = scanLineMetrics(beforeOnLineCur + rem + afterOnLineCur);
+        if (mWithout.unterminatedQuote === null && mWith.unterminatedQuote !== null) continue;
+        const quoteFixed = mWithout.unterminatedQuote !== null && mWith.unterminatedQuote === null;
+        if (/[)\]}]/.test(tail) && (mRem.paren > 0 || mRem.bracket > 0 || mRem.brace > 0)) continue;
+        if (mWith.badness > mWithout.badness) continue;
+        const delimImproved =
+          quoteFixed ||
+          mWith.badness < mWithout.badness ||
+          (mWithout.doubleSemi && !mWith.doubleSemi) ||
+          (mWithout.doubleComma && !mWith.doubleComma) ||
+          /^\s+$/.test(tail);
+        if (delimImproved) {
+          cleaned = rem;
+          break;
+        }
+      }
+      if (!cleaned) return "";
+    }
+  }
+
+  // 1c. Multi-line trailing closing line dedup against immediate suffix start
+  if (cleaned.includes("\n") && afterOnLineCur.trim() === "") {
+    const sufNl = suffix.indexOf("\n");
+    if (sufNl >= 0) {
+      const sufRestLines = suffix.slice(sufNl + 1).split("\n");
+      const firstSufIdx = sufRestLines.findIndex((l) => l.trim().length > 0);
+      const firstSufTrim = firstSufIdx >= 0 ? sufRestLines[firstSufIdx].trim() : "";
+      if (firstSufTrim === "}" || (document.languageId === "java" && /^"""\s*;?$/.test(firstSufTrim))) {
+        const compLines = cleaned.split("\n");
+        const countCodeBraces = (text) => {
+          const st = { inBlockComment: false, inTextBlock: false };
+          let d = 0;
+          for (const ln of text.split("\n")) d += scanJavaLineBraces(ln, st).braceDelta;
+          return d;
+        };
+        const beforeDoc = document
+          .getText(new vscode.Range(new vscode.Position(0, 0), position))
+          .replace(/\r\n?/g, "\n");
+        let changed = false;
+        while (compLines.length > 1) {
+          let lastIdx = compLines.length - 1;
+          while (lastIdx >= 0 && compLines[lastIdx].trim() === "") lastIdx--;
+          if (lastIdx <= 0) break;
+          const lastTrim = compLines[lastIdx].trim();
+          if (firstSufTrim === "}" && lastTrim === "}") {
+            if (countCodeBraces(compLines.slice(0, lastIdx + 1).join("\n")) < 0) {
+              compLines.length = lastIdx;
+              changed = true;
+              continue;
+            }
+          } else if (
+            document.languageId === "java" &&
+            /^"""\s*;?$/.test(firstSufTrim) &&
+            lastTrim === firstSufTrim
+          ) {
+            const beforeTb = (beforeDoc.match(/"""/g) || []).length;
+            const compTb = (compLines.slice(0, lastIdx + 1).join("\n").match(/"""/g) || []).length;
+            if (beforeTb % 2 === 1 && compTb % 2 === 1) {
+              compLines.length = lastIdx;
+              changed = true;
+              continue;
+            }
+          }
+          break;
+        }
+        if (changed) {
+          cleaned = compLines.join("\n").trimEnd();
+          if (!cleaned.trim()) return "";
+        }
+      }
+    }
   }
 
   // 2. Fix indentation — 光标在缩进行(列 0 / 缩进内部 / 缩进末尾)时对齐到光标行缩进
@@ -787,7 +1432,17 @@ function postProcessCompletion(cleaned, document, position) {
         const modelFirstCols = indentWidth(indentOf(lines[firstNonEmpty]), unitCols);
         // 模型的"锚点缩进": 后续行相对它计算深浅
         let modelAnchorCols = modelFirstCols;
-        if (firstNonEmpty === 0 && modelFirstCols === 0 && beforeCols > 0) {
+        let extraFluentUnits = 0;
+        if (
+          firstNonEmpty === 0 &&
+          lines[0].trimStart().startsWith(".") &&
+          modelFirstCols > cursorCols
+        ) {
+          // 流式链续行(+8 缩进): 保留相对于光标缩进的额外链式缩进, 避免首行被压平
+          const extraCols = Math.min(8, modelFirstCols - cursorCols);
+          extraFluentUnits = Math.max(0, Math.round(extraCols / unitCols));
+          modelAnchorCols = modelFirstCols - extraFluentUnits * unitCols;
+        } else if (firstNonEmpty === 0 && modelFirstCols === 0 && beforeCols > 0) {
           // 首行无缩进(模型知道光标已在缩进后, 或被 0b 裁掉了重复缩进):
           // 后续行可能是"相对 0"(首行是块开头, 下一行 +1 级), 也可能是"文件绝对缩进"
           const refCols = lineBlank ? cursorCols : beforeCols;
@@ -805,13 +1460,14 @@ function postProcessCompletion(cleaned, document, position) {
             modelAnchorCols = refCols;
           }
         }
+        const extraFluentIndent = indentUnit.repeat(extraFluentUnits);
 
         for (let i = firstNonEmpty; i < lines.length; i++) {
           if (lines[i].trim().length === 0) continue;
           if (i === firstNonEmpty) {
             // 首行: 光标前已有 charIdx 个缩进字符, 只补剩下的(消灭双重缩进)
-            if (i === 0 && charIdx > 0) lines[0] = cursorIndent.slice(charIdx) + lines[0].trimStart();
-            else lines[i] = cursorIndent + lines[i].trimStart();
+            if (i === 0 && charIdx > 0) lines[0] = cursorIndent.slice(charIdx) + extraFluentIndent + lines[0].trimStart();
+            else lines[i] = cursorIndent + extraFluentIndent + lines[i].trimStart();
             continue;
           }
           // 后续行: 保留相对锚点的深浅, 按列宽换算成缩进单位后重定基到光标缩进
@@ -897,6 +1553,8 @@ function postProcessCompletion(cleaned, document, position) {
         // 是坏代码——宁可不显示
         if (isIndentedNextLine && !isInlineComment) return "";
       } else if (!cleaned.startsWith("\n")) {
+        const isCFamily = C_FAMILY_LANGS.has(document.languageId);
+        const isAnyInlineComment = !cleaned.includes("\n") && /^\s*(?:#|\/\/|\/\*|--)/.test(cleaned);
         if (isIndentedNextLine && !isInlineComment) {
           cleaned = "\n" + cleaned;
         } else if (RE_PY_BLOCK_LINE.test(beforeOnLine) && /^\S/.test(cleaned)) {
@@ -908,6 +1566,41 @@ function postProcessCompletion(cleaned, document, position) {
             .split("\n")
             .map((l) => (l.trim().length > 0 ? bodyIndent + l : l))
             .join("\n");
+        } else if (isCFamily && !isCommentLine(beforeOnLine) && /^\S/.test(cleaned) && !isAnyInlineComment) {
+          const trimmedBefore = beforeOnLine.trimEnd();
+          const lineIndent = curLine.match(/^[ \t]*/)[0];
+          const { indentUnit, unitCols } = detectIndentUnit(document, lineIndent, cleaned.split("\n"));
+          const prependLines = (baseIndent) => {
+            const baseCols = indentWidth(baseIndent, unitCols);
+            const ls = cleaned.split("\n");
+            const laterCols = ls
+              .slice(1)
+              .filter((l) => l.trim().length > 0)
+              .map((l) => indentWidth(l.match(/^[ \t]*/)[0], unitCols));
+            if (laterCols.length === 0 || Math.min(...laterCols) < baseCols) {
+              return "\n" + ls.map((l) => (l.trim().length > 0 ? baseIndent + l : l)).join("\n");
+            }
+            return "\n" + baseIndent + ls[0] + "\n" + ls.slice(1).join("\n");
+          };
+          if (RE_ANNOTATION_LINE.test(beforeOnLine)) {
+            cleaned = prependLines(lineIndent);
+          } else if (
+            document.languageId === "java" &&
+            trimmedBefore.endsWith('"""') &&
+            (beforeOnLine.match(/"""/g) || []).length % 2 === 1
+          ) {
+            cleaned = prependLines(lineIndent + indentUnit);
+          } else if (
+            trimmedBefore.endsWith("{") &&
+            !(!cleaned.includes("\n") && /\}\s*;?\s*$/.test(cleaned))
+          ) {
+            cleaned = prependLines(lineIndent + indentUnit);
+          } else if (
+            trimmedBefore.endsWith(";") &&
+            !/\bfor\s*\([^)]*$/.test(trimmedBefore)
+          ) {
+            cleaned = prependLines(lineIndent);
+          }
         } else if (
           isCommentLine(beforeOnLine) &&
           /\S$/.test(beforeOnLine) &&
@@ -998,12 +1691,17 @@ function requestTransport(urlStr) {
   return /^http:\/\//i.test(String(urlStr || "")) ? http : https;
 }
 
-function requestFIM(prompt, suffix, cancelToken) {
+function requestFIM(prompt, suffix, cancelToken, languageId = "") {
   const cfg = config();
   const key = cfg.get("apiKey");
   if (!key) return Promise.reject(new Error("No API key"));
 
   const multiLine = cfg.get("multiLine");
+  const rawMaxTokens = cfg.get("maxTokens");
+  const effectiveMaxTokens =
+    languageId === "java" && multiLine && (rawMaxTokens || 80) <= 80
+      ? Math.max(rawMaxTokens || 80, 180)
+      : rawMaxTokens;
   // Smart stop tokens: single-line stops at newline; multi-line stops at
   // 3-blank-line boundary (PEP 8: two blank lines between top-level defs).
   // Using \n\n was too aggressive — it cut off return statements that
@@ -1030,7 +1728,7 @@ function requestFIM(prompt, suffix, cancelToken) {
               content: prompt + "<CURSOR>" + suffix,
             },
           ],
-          max_tokens: cfg.get("maxTokens"),
+          max_tokens: effectiveMaxTokens,
           temperature: cfg.get("temperature"),
           stream: true,
           stop: [...stops, ...extraStops],
@@ -1040,7 +1738,7 @@ function requestFIM(prompt, suffix, cancelToken) {
           model: cfg.get("model"),
           prompt,
           suffix,
-          max_tokens: cfg.get("maxTokens"),
+          max_tokens: effectiveMaxTokens,
           temperature: cfg.get("temperature"),
           stream: true,
           stop: [...stops, ...extraStops],
@@ -1091,27 +1789,34 @@ function requestFIM(prompt, suffix, cancelToken) {
           // Early resolve — show ghost text as soon as we have
           // enough to be useful. Copilot/Cursor prioritize speed
           // over completion completeness. 5 tokens for single-line,
-          // 8 for multi-line.
+          // 8 for multi-line (skip for Java where generics/builders/signatures get cut).
           // 括号未闭合时不早停: 早停会把多行对象/代码块拦腰截断, 随后 P2b 配平会把整段丢光
-          const minTokens = multiLine ? 8 : 5;
-          if (tokenCount >= minTokens && accumulated.trim().length > 0) {
-            const unclosed =
-              (accumulated.match(/[([{]/g) || []).length > (accumulated.match(/[)\]}]/g) || []).length;
-            const trimmed = accumulated.trimEnd();
-            // Resolve at a word boundary for cleaner partial results
-            if (!unclosed && (RE_EARLY_BOUNDARY.test(trimmed) || trimmed.endsWith(":") || accumulated.endsWith(" "))) {
-              req.destroy();
-              finish(trimmed, false);
-              return true;
+          if (languageId !== "java") {
+            const minTokens = multiLine ? 8 : 5;
+            if (tokenCount >= minTokens && accumulated.trim().length > 0) {
+              const unclosed =
+                (accumulated.match(/[([{]/g) || []).length > (accumulated.match(/[)\]}]/g) || []).length;
+              const trimmed = accumulated.trimEnd();
+              // Resolve at a word boundary for cleaner partial results
+              if (!unclosed && (RE_EARLY_BOUNDARY.test(trimmed) || trimmed.endsWith(":") || accumulated.endsWith(" "))) {
+                req.destroy();
+                finish(trimmed, false);
+                return true;
+              }
             }
           }
 
           // Early exit: we have enough, kill the stream (saves server-side generation)
-          // 仅当已有实际内容时才按 \n\n 早停——流的首个 token 就是 "\n\n"(前导空行)时要继续读
-          if (multiLine && accumulated.endsWith("\n\n") && accumulated.trim().length > 0) {
-            req.destroy();
-            finish(accumulated.replace(RE_DOUBLENEWLINE_END, "\n"), false);
-            return true;
+          // 仅当已有实际内容且括号已闭合时才按 \n\n 早停——流的首个 token 就是 "\n\n" 或方法体内部空行时要继续读
+          // Java 类/Builder 中多个兄弟方法之间常以 \n\n 分隔且单个方法括号已闭合, 跳过客户端 \n\n 早停(依赖服务端 stop: ["\n\n\n"])
+          if (languageId !== "java" && multiLine && accumulated.endsWith("\n\n") && accumulated.trim().length > 0) {
+            const unclosed =
+              (accumulated.match(/[([{]/g) || []).length > (accumulated.match(/[)\]}]/g) || []).length;
+            if (!unclosed) {
+              req.destroy();
+              finish(accumulated.replace(RE_DOUBLENEWLINE_END, "\n"), false);
+              return true;
+            }
           }
           if (!multiLine && accumulated.includes("\n")) {
             req.destroy();
@@ -1209,29 +1914,64 @@ function requestCommentToCode(document, position, cancelToken) {
   const lines = full.slice(0, offset).replace(/\r\n?/g, "\n").split("\n");
   let end = lines.length - 1; // exclusive upper bound of the comment block
   while (end >= 0 && lines[end].trim() === "") end--;
-  let commentStart = end;
-  while (commentStart >= 0 && isCommentLine(lines[commentStart])) commentStart--;
-  commentStart++; // back to first comment line
-  let instruction = lines.slice(commentStart, end + 1).join("\n").trim();
+
+  let annStart = end;
+  const annotations = [];
+  while (annStart >= 0 && RE_ANNOTATION_LINE.test(lines[annStart])) {
+    annotations.unshift(lines[annStart].trim());
+    annStart--;
+  }
+
+  let commentStart = annStart + 1;
+  let commentParts = [];
+  if (annStart >= 0 && isCommentLine(lines[annStart])) {
+    let cs = annStart;
+    while (cs >= 0 && isCommentLine(lines[cs])) cs--;
+    cs++;
+    commentStart = cs;
+    commentParts = lines.slice(cs, annStart + 1);
+  } else if (annStart >= 0) {
+    const blockStart = findBlockCommentStart((k) => lines[k], annStart);
+    if (blockStart >= 0) {
+      commentStart = blockStart;
+      const rawBlock = lines.slice(blockStart, annStart + 1);
+      const cleanedBlock = rawBlock
+        .map((l) => l.trim().replace(/^\/\*\*?/, "").replace(/\*\/$/, "").replace(/^\*\s?/, "").trim())
+        .filter(Boolean);
+      commentParts = cleanedBlock.length > 0 ? cleanedBlock : rawBlock;
+    }
+  }
+
+  let instruction = commentParts.join("\n").trim();
+  if (annotations.length > 0) {
+    instruction = instruction ? `${instruction}\n${annotations.join("\n")}` : annotations.join("\n");
+  }
   // 注释块为空(比如上一行是 docstring 开头)→退而取光标前最后一行非空文本
   if (!instruction && end >= 0) {
     commentStart = end;
     instruction = lines[end].trim();
   }
-  const preceding = lines.slice(0, Math.max(0, commentStart)).join("\n").slice(-6000);
+  const rawAnnLines = annotations.length > 0 && commentStart <= annStart
+    ? lines.slice(annStart + 1, end + 1)
+    : [];
+  const preceding = lines
+    .slice(0, Math.max(0, commentStart))
+    .concat(rawAnnLines)
+    .join("\n")
+    .slice(-6000);
   const suffixBrief = full.slice(offset, offset + 600).replace(/\r\n?/g, "\n");
   const lang = document.languageId || "";
 
   const systemMsg =
     "你是一个代码生成器。根据注释描述的任务，直接输出在光标处插入的实现代码。" +
-    "严禁重复文件中已有的 import、函数/类定义或光标前后的周边代码；" +
+    "严禁重复文件中已有的 import、光标前已存在的注解(@Override/@Transactional等)、函数/类定义或光标前后的周边代码；" +
     "不要输出 markdown 代码块标记，不要解释——只要代码。";
   const userMsg =
     `语言: ${lang}\n` +
     `文件上下文(光标前):\n${preceding}\n\n` +
     `任务（根据注释）:\n${instruction}\n\n` +
     (suffixBrief.trim() ? `光标后的代码(仅供参考, 不要重复):\n${suffixBrief}\n\n` : "") +
-    `只输出要插入的新代码（不要重复已有 import/定义/周边代码）:`;
+    `只输出要插入的新代码（不要重复已有 import/注解/定义/周边代码）:`;
   return requestChat(systemMsg, userMsg, cancelToken);
 }
 
@@ -1544,11 +2284,11 @@ function cancellableSleep(ms, cancelToken) {
   });
 }
 
-async function evaluateFIM(prompt, suffix, cancelToken) {
+async function evaluateFIM(prompt, suffix, cancelToken, languageId = "") {
   const maxRetry = 1;
   for (let attempt = 0; attempt <= maxRetry; attempt++) {
     try {
-      return await requestFIM(prompt, suffix, cancelToken);
+      return await requestFIM(prompt, suffix, cancelToken, languageId);
     } catch (err) {
       const retryable =
         err.statusCode === 429 ||
@@ -1915,8 +2655,22 @@ class DeepSeekCompletionProvider {
             const result = await requestCommentToCode(document, position, token);
             if (token.isCancellationRequested || !result) { resolve([]); return; }
             const cleaned = cleanCompletion(result, true);
-            const final = postProcessCompletion(cleaned, document, position);
+            let final = postProcessCompletion(cleaned, document, position);
             if (!final) { resolve([]); return; }
+            const curLineText = safeLineAt(document, position.line).text;
+            const beforeOnLine = curLineText.slice(0, position.character);
+            if (beforeOnLine.trim().length > 0 && !final.startsWith("\n")) {
+              const curIndent = curLineText.match(/^[ \t]*/)[0];
+              const fLines = final.split("\n");
+              const hasLaterIndent = fLines.slice(1).some((l) => /^[ \t]+\S/.test(l));
+              if (/^[ \t]/.test(fLines[0])) {
+                final = "\n" + final;
+              } else if (hasLaterIndent || fLines.length === 1) {
+                final = "\n" + curIndent + final;
+              } else {
+                final = "\n" + fLines.map((l) => (l.trim().length > 0 ? curIndent + l : l)).join("\n");
+              }
+            }
             startRequest(final, document, position);
             dbg(`state SET (chat) → ${final.length}c`);
             _lastSuggestion = {
@@ -1962,7 +2716,7 @@ class DeepSeekCompletionProvider {
         showStatus("DS…", "$(sync~spin)");
 
         try {
-          const result = await evaluateFIM(prompt, suffix, token);
+          const result = await evaluateFIM(prompt, suffix, token, document.languageId);
           if (token.isCancellationRequested || !result) {
             updateStatusBarModel();
             resolve([]);
