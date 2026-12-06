@@ -62,10 +62,41 @@ const _availableModels = [
   { label: "DeepSeek Coder", description: "code-specialized · FIM-native", value: "deepseek-coder" },
 ];
 
+const _thinkingLevels = {
+  fast: { value: "fast", label: "Fast (极速)", shortLabel: "Fast", description: "关闭思考 · 0 推理延迟，最省 token（默认）", thinkingType: "disabled", effort: "none", defaultMaxTokens: 8000, minTimeoutMs: 12000 },
+  low: { value: "low", label: "Low (轻量)", shortLabel: "Low", description: "轻量思考 · 快速简短推理，兼顾速度与准确率", thinkingType: "enabled", effort: "low", defaultMaxTokens: 12000, minTimeoutMs: 20000 },
+  medium: { value: "medium", label: "Medium (中等)", shortLabel: "Med", description: "中等思考 · 均衡推理，适合常规修改与生成注释", thinkingType: "enabled", effort: "medium", defaultMaxTokens: 14000, minTimeoutMs: 25000 },
+  high: { value: "high", label: "High (深度)", shortLabel: "High", description: "深度思考 · 高强度推理，适合复杂重构与找 Bug", thinkingType: "enabled", effort: "high", defaultMaxTokens: 16000, minTimeoutMs: 35000 },
+  max: { value: "max", label: "Max (极限)", shortLabel: "Max", description: "极限思考 · 最高强度推理，适合疑难算法与多步逻辑", thinkingType: "enabled", effort: "max", defaultMaxTokens: 16000, minTimeoutMs: 45000 },
+};
+
+const _thinkingAliases = {
+  "": "fast",
+  fast: "fast",
+  none: "fast",
+  off: "fast",
+  disabled: "fast",
+  med: "fast",
+  minimal: "low",
+  low: "low",
+  medium: "medium",
+  high: "high",
+  xhigh: "high",
+  max: "max",
+};
+
+function resolveThinkingConfig(raw) {
+  const key = raw === undefined || raw === null ? "" : String(raw).trim().toLowerCase();
+  const tier = Object.prototype.hasOwnProperty.call(_thinkingAliases, key)
+    ? _thinkingAliases[key]
+    : "fast";
+  return _thinkingLevels[tier];
+}
+
 function initStatusBar() {
   _statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 99);
   _statusBar.command = "dsAutocomplete.switchModel";
-  _statusBar.tooltip = "Click to switch model";
+  _statusBar.tooltip = "Click to switch model or thinking level";
   updateStatusBarModel();
   _statusBar.show();
 }
@@ -73,8 +104,11 @@ function initStatusBar() {
 function updateStatusBarModel() {
   if (!_statusBar) return;
   const model = config().get("model");
-  const entry = _availableModels.find((m) => m.value === model);
+  const entry = _availableModels.find(
+    (m) => m.value === model || String(model || "").endsWith("/" + m.value)
+  );
   const label = entry ? entry.label.replace("DeepSeek ", "") : model;
+  const thinkCfg = resolveThinkingConfig(config().get("chatThinking"));
 
   // Check if the current language is disabled
   const editor = vscode.window.activeTextEditor;
@@ -82,10 +116,10 @@ function updateStatusBarModel() {
   const disabled = (config().get("disabledLanguages") || []).includes(lang);
   const langIcon = disabled ? "$(circle-slash)" : "$(symbol-text)";
 
-  _statusBar.text = `${langIcon} DS ${label}`;
+  _statusBar.text = `${langIcon} DS ${label} · ${thinkCfg.shortLabel}`;
   _statusBar.tooltip = disabled
-    ? `DeepSeek: ${label} (disabled for ${lang} — check dsAutocomplete.disabledLanguages)`
-    : `DeepSeek: ${label} · ${lang}`;
+    ? `DeepSeek: ${label} · 思考: ${thinkCfg.label} (disabled for ${lang} — check dsAutocomplete.disabledLanguages)`
+    : `DeepSeek: ${label} · 思考: ${thinkCfg.label}${lang ? ` (${lang})` : ""}`;
 }
 
 function showStatus(text, icon, ms) {
@@ -223,6 +257,17 @@ const C_FAMILY_LANGS = new Set([
   "go", "rust", "c", "cpp", "csharp", "kotlin", "scala", "swift", "dart",
   "php", "groovy",
 ]);
+const BRACE_LANGS = new Set([
+  ...C_FAMILY_LANGS,
+  "css", "scss", "less", "json", "jsonc", "proto", "solidity", "zig",
+]);
+const HASH_COMMENT_LANGS = new Set([
+  "python", "ruby", "shellscript", "bash", "sh", "zsh", "powershell",
+  "yaml", "toml", "perl", "r", "dockerfile", "makefile", "php",
+  "elixir", "nim", "julia", "coffeescript",
+]);
+const SLASH_LINE_EXTRA_LANGS = new Set(["scss", "less", "jsonc", "proto", "solidity", "zig"]);
+const SLASH_BLOCK_EXTRA_LANGS = new Set(["css", "scss", "less", "jsonc", "proto", "solidity", "zig"]);
 const DASH_COMMENT_LANGS = new Set(["sql", "lua", "haskell"]);
 
 function commentPrefix(languageId) {
@@ -232,7 +277,7 @@ function commentPrefix(languageId) {
 }
 
 // 缩进列宽: 每个 \t 记 tabCols 列, 每个空格记 1 列(tab/空格混用也能正确比较深浅)
-function indentWidth(ws, tabCols) {
+function indentWidth(ws, tabCols = 4) {
   let w = 0;
   for (const ch of String(ws || "")) w += ch === "\t" ? tabCols : 1;
   return w;
@@ -1205,9 +1250,213 @@ const RE_PY_BLOCK_LINE = /^\s*(?:(?:async\s+)?(?:def|for|with)|class|if|elif|els
 // 补全首行"像代码语句"(用于注释行尾: 模型直接吐下一行代码却没带换行)
 const RE_CODE_STATEMENT_START = /^(?:(?:return|import|from|def|class|const|let|var|function|if|for|while|async|await|print|func|fn|pub|package|try|with|raise|throw|yield|export|public|private|static|protected|final|switch)\b|[A-Za-z_$][\w$.<>\[\]?, ]*\s+[A-Za-z_$][\w$]*\s*(?:=|;)|[A-Za-z_$][\w$.]*\s*(?:[-+*/]?=(?!=)|\())/;
 
-function postProcessCompletion(cleaned, document, position) {
+function reconcileCompletionBraces(cleaned, document, position, braceCtx) {
+  if (!cleaned || !braceCtx || !braceCtx.isBraceLang || !braceCtx.inCodeContext) return cleaned;
+  const langId = String(document.languageId || "").toLowerCase();
+  const curLine = safeLineAt(document, position.line).text;
+  const charIdx = position.character;
+  const beforeOnLineCur = curLine.slice(0, charIdx);
+  const afterOnLineCur = curLine.slice(charIdx);
+  const initState = braceCtx.prefixEndState;
+
+  // A. Strip excess closing '}'
+  const allowedNetClose = braceCtx.localImmediateCloseMatchesPrefix
+    ? 0
+    : Math.max(0, braceCtx.docNetBefore);
+  let lines = cleaned.split("\n");
+  let compScan = scanCodeBrackets(lines.join("\n"), langId, initState);
+  let strippedSingleLineAfterOpenBrace = false;
+
+  const stripExcessCloses = () => {
+    while (compScan.braceDelta < -allowedNetClose) {
+      let lastIdx = lines.length - 1;
+      while (lastIdx >= 0 && lines[lastIdx].trim() === "") lastIdx--;
+      if (lastIdx < 0) return false;
+      const lastTrim = lines[lastIdx].trim();
+      if (
+        lastTrim === "}" ||
+        (/^\}\s*[;,\)]+$/.test(lastTrim) &&
+          braceCtx.sufLeadingCloses.some((sl) => sl.startsWith(lastTrim)))
+      ) {
+        lines.length = lastIdx;
+        while (lines.length > 0 && lines[lines.length - 1].trim() === "") lines.pop();
+        if (lines.length === 0) return false;
+        compScan = scanCodeBrackets(lines.join("\n"), langId, initState);
+        continue;
+      }
+      if (
+        (afterOnLineCur.trim() === "" || afterOnLineCur.trimStart().startsWith("}")) &&
+        braceCtx.immediateSuffixStartsClose &&
+        /[ \t]*\}[ \t]*$/.test(lines[lastIdx])
+      ) {
+        const candidateLine = lines[lastIdx].replace(/[ \t]*\}[ \t]*$/, "");
+        const candLines = lines.slice();
+        candLines[lastIdx] = candidateLine;
+        const nextScan = scanCodeBrackets(candLines.join("\n"), langId, initState);
+        if (
+          nextScan.closeBraces === compScan.closeBraces - 1 &&
+          nextScan.openBraceStack.length <= compScan.openBraceStack.length
+        ) {
+          if (
+            !cleaned.includes("\n") &&
+            beforeOnLineCur.trimEnd().endsWith("{") &&
+            afterOnLineCur.trim() === ""
+          ) {
+            strippedSingleLineAfterOpenBrace = true;
+          }
+          lines = candLines;
+          while (lines.length > 0 && lines[lines.length - 1].trim() === "") lines.pop();
+          if (lines.length === 0) return false;
+          compScan = nextScan;
+          continue;
+        }
+      }
+      break;
+    }
+    return true;
+  };
+  if (!stripExcessCloses()) return "";
+
+  cleaned = lines.join("\n").trimEnd();
+  if (!cleaned.trim()) return "";
+
+  if (
+    strippedSingleLineAfterOpenBrace &&
+    config().get("multiLine") === true &&
+    !cleaned.includes("\n") &&
+    !/^[ \t]/.test(cleaned)
+  ) {
+    const lineIndent = curLine.match(/^[ \t]*/)[0];
+    const { indentUnit } = detectIndentUnit(document, lineIndent, [cleaned]);
+    cleaned = "\n" + lineIndent + indentUnit + cleaned;
+    lines = cleaned.split("\n");
+    compScan = scanCodeBrackets(cleaned, langId, initState);
+  }
+
+  // B. Synthesize missing closing '}' (ONLY when multiLine === true)
+  if (config().get("multiLine") !== true) return cleaned;
+
+  const buildEffLines = (ls) => {
+    const eff = ls.slice();
+    if (!cleaned.startsWith("\n") && beforeOnLineCur.length > 0 && eff.length > 0) {
+      eff[0] = beforeOnLineCur + eff[0];
+    }
+    return eff;
+  };
+  const hasNonEmptyAfter = (ls, idx) => {
+    for (let j = idx + 1; j < ls.length; j++) {
+      if (ls[j].trim().length > 0) return true;
+    }
+    return false;
+  };
+  const nonEmptyCount = (ls) => ls.reduce((acc, l) => acc + (l.trim().length > 0 ? 1 : 0), 0);
+
+  const hasSubstantiveCodeBefore = (ls, idx) =>
+    ls.slice(0, idx).some((l) => {
+      const t = l.trim();
+      return t && !isCommentLine(l) && !t.startsWith("/*") && !t.startsWith("*") && !RE_ANNOTATION_LINE.test(l);
+    });
+
+  if (
+    compScan.openBraceStack.length > 0 &&
+    compScan.parenDelta === 0 &&
+    compScan.bracketDelta === 0 &&
+    !compScan.unterminatedString
+  ) {
+    lines = cleaned.split("\n");
+    let poppedOpenHeader = false;
+    while (nonEmptyCount(lines) >= 2) {
+      let lastIdx = lines.length - 1;
+      while (lastIdx >= 0 && lines[lastIdx].trim() === "") lastIdx--;
+      if (lastIdx < 0) break;
+      const lastInStack = compScan.openBraceStack.some((e) => e.line === lastIdx);
+      const endsOpen = compScan.lineMetrics[lastIdx] && compScan.lineMetrics[lastIdx].endsWithCodeOpenBrace;
+      if (lastInStack && endsOpen && !hasNonEmptyAfter(lines, lastIdx) && hasSubstantiveCodeBefore(lines, lastIdx)) {
+        lines.length = lastIdx;
+        while (lines.length > 0 && lines[lines.length - 1].trim() === "") lines.pop();
+        if (lines.length === 0) return "";
+        cleaned = lines.join("\n").trimEnd();
+        compScan = scanCodeBrackets(cleaned, langId, initState);
+        poppedOpenHeader = true;
+        continue;
+      }
+      break;
+    }
+    if (poppedOpenHeader) {
+      if (!stripExcessCloses()) return "";
+      cleaned = lines.join("\n").trimEnd();
+      if (!cleaned.trim()) return "";
+    }
+  }
+
+  if (
+    compScan.braceDelta > 0 &&
+    braceCtx.docNetBefore + compScan.braceDelta > Math.max(0, braceCtx.docNetBefore) &&
+    compScan.parenDelta === 0 &&
+    compScan.bracketDelta === 0 &&
+    !compScan.unterminatedString
+  ) {
+    lines = cleaned.split("\n");
+    const effLines = buildEffLines(lines);
+    const effIndentOf = (lineIdx) => (effLines[lineIdx] || "").match(/^[ \t]*/)[0];
+    const toClose = [];
+    for (const entry of compScan.openBraceStack) {
+      if (hasNonEmptyAfter(lines, entry.line)) {
+        toClose.push(entry);
+      }
+    }
+    if (toClose.length > 0) {
+      const closers = [];
+      for (let i = toClose.length - 1; i >= 0; i--) {
+        closers.push(`${effIndentOf(toClose[i].line)}}`);
+      }
+      cleaned = cleaned + "\n" + closers.join("\n");
+    }
+  } else if (
+    braceCtx.suffixHasOuterCloseOnly === true &&
+    compScan.braceDelta === 0 &&
+    compScan.parenDelta === 0 &&
+    compScan.bracketDelta === 0 &&
+    !compScan.unterminatedString
+  ) {
+    lines = cleaned.split("\n");
+    const effLines = buildEffLines(lines);
+    let lastEffIdx = effLines.length - 1;
+    while (lastEffIdx >= 0 && effLines[lastEffIdx].trim() === "") lastEffIdx--;
+    if (lastEffIdx >= 0) {
+      const lastEff = effLines[lastEffIdx];
+      const lastIndent = lastEff.match(/^[ \t]*/)[0];
+      const lastTrim = lastEff.trim();
+      const deeperIndent = indentWidth(lastIndent, 4) > indentWidth(braceCtx.innerUnclosedIndent, 4);
+      const isReturnOrThrowSemi =
+        /(?:return|throw)\b[^;{}]*;\s*$/.test(cleaned) ||
+        (deeperIndent && /^(?:return|throw)\b.*;\s*$/.test(lastTrim));
+      const isBareReturn =
+        deeperIndent &&
+        /^return(?:\s|$)/.test(lastTrim) &&
+        (langId === "go" ||
+          langId === "rust" ||
+          langId === "javascript" ||
+          langId === "typescript" ||
+          langId === "javascriptreact" ||
+          langId === "typescriptreact" ||
+          langId === "kotlin" ||
+          langId === "scala" ||
+          langId === "swift" ||
+          langId === "groovy");
+      if (isReturnOrThrowSemi || isBareReturn) {
+        cleaned = cleaned + "\n" + braceCtx.innerUnclosedIndent + "}";
+      }
+    }
+  }
+
+  return cleaned;
+}
+
+function postProcessCompletion(cleaned, document, position, braceCtx = null) {
   if (!cleaned) return cleaned;
   cleaned = String(cleaned).replace(/\r\n?/g, "\n");
+  const bCtx = braceCtx || analyzeCursorBraceContext(document, position);
 
   const curLine = safeLineAt(document, position.line).text;
   const charIdx = position.character;
@@ -1283,6 +1532,23 @@ function postProcessCompletion(cleaned, document, position) {
       const before = document
         .getText(new vscode.Range(new vscode.Position(0, 0), position))
         .replace(/\r\n?/g, "\n");
+      if (bCtx.isBraceLang && bCtx.inCodeContext) {
+        const beforeTrim = before.replace(/[ \t]+$/, "");
+        if (beforeTrim.endsWith("{")) {
+          const beforeBrace = beforeTrim.slice(0, -1).trimEnd();
+          const excludedBeforeBrace =
+            beforeBrace.endsWith("=>") ||
+            beforeBrace.endsWith("->") ||
+            ["(", "[", ",", ":"].includes(beforeBrace.slice(-1)) ||
+            /(?:^|[^=!<>])=$/.test(beforeBrace) ||
+            /\breturn$/.test(beforeBrace);
+          if (!excludedBeforeBrace && /^[ \t]*\{(?:\s*\n|\s*$)/.test(cleaned)) {
+            cleaned = cleaned.replace(/^[ \t]*\{[ \t]*/, "");
+            if (/^\n\S/.test(cleaned)) cleaned = cleaned.slice(1);
+            if (!cleaned.trim()) return "";
+          }
+        }
+      }
       if (before.endsWith(".") && !before.endsWith("..") && /^\.[A-Za-z_$]/.test(cleaned)) {
         cleaned = cleaned.slice(1);
         if (!cleaned.trim()) return "";
@@ -1350,21 +1616,15 @@ function postProcessCompletion(cleaned, document, position) {
     }
   }
 
-  // 1c. Multi-line trailing closing line dedup against immediate suffix start
-  if (cleaned.includes("\n") && afterOnLineCur.trim() === "") {
+  // 1c. Multi-line trailing Java text block """ dedup against immediate suffix start
+  if (document.languageId === "java" && cleaned.includes("\n") && afterOnLineCur.trim() === "") {
     const sufNl = suffix.indexOf("\n");
     if (sufNl >= 0) {
       const sufRestLines = suffix.slice(sufNl + 1).split("\n");
       const firstSufIdx = sufRestLines.findIndex((l) => l.trim().length > 0);
       const firstSufTrim = firstSufIdx >= 0 ? sufRestLines[firstSufIdx].trim() : "";
-      if (firstSufTrim === "}" || (document.languageId === "java" && /^"""\s*;?$/.test(firstSufTrim))) {
+      if (/^"""\s*;?$/.test(firstSufTrim)) {
         const compLines = cleaned.split("\n");
-        const countCodeBraces = (text) => {
-          const st = { inBlockComment: false, inTextBlock: false };
-          let d = 0;
-          for (const ln of text.split("\n")) d += scanJavaLineBraces(ln, st).braceDelta;
-          return d;
-        };
         const beforeDoc = document
           .getText(new vscode.Range(new vscode.Position(0, 0), position))
           .replace(/\r\n?/g, "\n");
@@ -1374,17 +1634,7 @@ function postProcessCompletion(cleaned, document, position) {
           while (lastIdx >= 0 && compLines[lastIdx].trim() === "") lastIdx--;
           if (lastIdx <= 0) break;
           const lastTrim = compLines[lastIdx].trim();
-          if (firstSufTrim === "}" && lastTrim === "}") {
-            if (countCodeBraces(compLines.slice(0, lastIdx + 1).join("\n")) < 0) {
-              compLines.length = lastIdx;
-              changed = true;
-              continue;
-            }
-          } else if (
-            document.languageId === "java" &&
-            /^"""\s*;?$/.test(firstSufTrim) &&
-            lastTrim === firstSufTrim
-          ) {
+          if (lastTrim === firstSufTrim) {
             const beforeTb = (beforeDoc.match(/"""/g) || []).length;
             const compTb = (compLines.slice(0, lastIdx + 1).join("\n").match(/"""/g) || []).length;
             if (beforeTb % 2 === 1 && compTb % 2 === 1) {
@@ -1450,9 +1700,35 @@ function postProcessCompletion(cleaned, document, position) {
             .slice(1)
             .filter((l) => l.trim().length > 0)
             .map((l) => indentWidth(indentOf(l), unitCols));
+          let hasRelativeZeroLater = laterCols.length === 0;
+          if (!hasRelativeZeroLater) {
+            if (bCtx && bCtx.isBraceLang && bCtx.inCodeContext) {
+              const langId = String(document.languageId || "").toLowerCase();
+              const indentScan = scanCodeBrackets(lines.join("\n"), langId, bCtx.prefixEndState);
+              let runningDepth = 0;
+              let crossedOuterClose = false;
+              for (let li = 0; li < lines.length; li++) {
+                const lm = indentScan.lineMetrics[li];
+                if (lm) runningDepth += lm.braceDelta;
+                if (li > 0 && runningDepth < 0) crossedOuterClose = true;
+                if (li === 0 || lines[li].trim().length === 0) continue;
+                const cols = indentWidth(indentOf(lines[li]), unitCols);
+                if (cols === 0) {
+                  const isOuterCloser =
+                    runningDepth < 0 &&
+                    /^\s*\}(?:\s*(?:else|catch|finally|while)\b|\s*[;,\)\]]*\s*$)/.test(lines[li]);
+                  if (!isOuterCloser && !crossedOuterClose) {
+                    hasRelativeZeroLater = true;
+                    break;
+                  }
+                }
+              }
+            } else {
+              hasRelativeZeroLater = Math.min(...laterCols) === 0;
+            }
+          }
           if (
-            laterCols.length === 0 ||
-            Math.min(...laterCols) === 0 ||
+            hasRelativeZeroLater ||
             (Math.max(...laterCols) <= refCols && /[:{([]\s*$/.test(lines[0].trimEnd()))
           ) {
             modelAnchorCols = 0;
@@ -1503,34 +1779,46 @@ function postProcessCompletion(cleaned, document, position) {
     if (!cleaned.trim()) return "";
   }
 
-  // P2b. 括号整体配平 — 模型被 maxTokens 截断时括号不收尾
-  // （Continue processSingleLineCompletion 的 bracket balance 思路）
-  // 开括号 > 闭括号 = 表达式没写完：从尾部丢行直到配平(完全配平的前缀优先)；
-  // 首行就开了块 { 导致永远配不平时, 退而保留"( [ 深度恰为 0"的最长行前缀(只剩块 { 未闭合);
-  // 连这样的前缀都没有(未闭合的 ( [ 表达式)才不显示
-  // （显示半个未闭合表达式会和编辑器自动闭括号打架）
+  // P2b. 括号整体配平 — 词法扫描, 忽略字符串/注释/正则/模板字面量中的虚假括号
   if (cleaned.includes("\n")) {
-    const countB = (s, re) => (s.match(re) || []).length;
-    let opens = countB(cleaned, /[([{]/g);
-    let closes = countB(cleaned, /[)\]}]/g);
-    if (opens > closes) {
+    const langId = document.languageId || "";
+    const initState = bCtx && bCtx.isBraceLang ? bCtx.prefixEndState : null;
+    const initTemplateDepth = initState ? initState.templateExprBraceStack.length : 0;
+    const isUnbalanced = (s) =>
+      s.parenDelta > 0 ||
+      s.bracketDelta > 0 ||
+      s.braceDelta > 0 ||
+      (bCtx &&
+        bCtx.isBraceLang &&
+        bCtx.inCodeContext &&
+        s.endState.templateExprBraceStack.length > initTemplateDepth);
+    let compScan = scanCodeBrackets(cleaned, langId, initState);
+    if (isUnbalanced(compScan)) {
       const allLines = cleaned.split("\n");
       const lines = allLines.slice();
-      while (lines.length > 1 && opens > closes) {
+      while (lines.length > 1 && isUnbalanced(compScan)) {
         lines.pop();
-        const t = lines.join("\n");
-        opens = countB(t, /[([{]/g);
-        closes = countB(t, /[)\]}]/g);
+        compScan = scanCodeBrackets(lines.join("\n"), langId, initState);
       }
-      if (opens <= closes) {
+      if (!isUnbalanced(compScan)) {
         cleaned = lines.join("\n").trimEnd();
       } else {
         // 回退: 最长的、末行结束时 ( [ 深度恰为 0 的行前缀
         let depth = 0;
         let keep = 0;
+        let lineState = initState;
         for (let i = 0; i < allLines.length; i++) {
-          depth += countB(allLines[i], /[([]/g) - countB(allLines[i], /[)\]]/g);
-          if (depth === 0 && allLines[i].trim().length > 0) keep = i + 1;
+          const ls = scanCodeBrackets(allLines[i], langId, lineState);
+          lineState = ls.endState;
+          depth += ls.parenDelta + ls.bracketDelta;
+          if (
+            depth === 0 &&
+            allLines[i].trim().length > 0 &&
+            !ls.unterminatedString &&
+            !lineState.inBlockComment
+          ) {
+            keep = i + 1;
+          }
         }
         cleaned = keep > 0 ? allLines.slice(0, keep).join("\n").trimEnd() : "";
       }
@@ -1614,6 +1902,12 @@ function postProcessCompletion(cleaned, document, position) {
     }
   }
 
+  // 4. Unified brace balance reconciliation (strip excess '}' / synthesize missing '}')
+  if (bCtx.isBraceLang && bCtx.inCodeContext) {
+    cleaned = reconcileCompletionBraces(cleaned, document, position, bCtx);
+    if (!cleaned) return "";
+  }
+
   return cleaned;
 }
 
@@ -1691,7 +1985,26 @@ function requestTransport(urlStr) {
   return /^http:\/\//i.test(String(urlStr || "")) ? http : https;
 }
 
-function requestFIM(prompt, suffix, cancelToken, languageId = "") {
+function isStreamBracketsUnclosed(accumulated, languageId, multiLine, braceCtx) {
+  const s = scanCodeBrackets(
+    accumulated,
+    languageId,
+    braceCtx && braceCtx.prefixEndState ? braceCtx.prefixEndState : null
+  );
+  if (s.parenDelta > 0 || s.bracketDelta > 0 || s.braceDelta > 0 || s.openBraceStack.length > 0) return true;
+  if (
+    braceCtx &&
+    braceCtx.isBraceLang &&
+    braceCtx.inCodeContext &&
+    (s.unterminatedString || s.endState.inBlockComment)
+  ) {
+    return true;
+  }
+  if (multiLine && braceCtx && s.braceDelta + (braceCtx.unclosedInnerBraces || 0) > 0) return true;
+  return false;
+}
+
+function requestFIM(prompt, suffix, cancelToken, languageId = "", braceCtx = null) {
   const cfg = config();
   const key = cfg.get("apiKey");
   if (!key) return Promise.reject(new Error("No API key"));
@@ -1713,6 +2026,20 @@ function requestFIM(prompt, suffix, cancelToken, languageId = "") {
   const isChatFim = isChatFimBase(apiBase);
   const targetUrl = isChatFim ? resolveChatUrl(apiBase) : (String(apiBase || "").trim() || DEFAULT_FIM_URL);
 
+  let chatFimSystemPrompt =
+    "You are a code completion engine. Given code with a <CURSOR> marker, output ONLY the exact code to insert at <CURSOR>. Preserve leading newlines and indentation if the completion starts on a new line. Do not repeat surrounding code, do not wrap in markdown fences, and do not add explanations.";
+  if (isChatFim && braceCtx && braceCtx.isBraceLang && braceCtx.inCodeContext) {
+    if (braceCtx.immediateSuffixStartsClose && braceCtx.docNetBefore <= 0) {
+      chatFimSystemPrompt +=
+        " Note: closing '}' already exists after <CURSOR>, so do NOT output a duplicate closing '}'.";
+    } else if (braceCtx.unclosedInnerBraces > 0) {
+      chatFimSystemPrompt +=
+        " Note: there are " +
+        braceCtx.unclosedInnerBraces +
+        " unclosed '{' block(s) before <CURSOR>; close every block you complete or open with matching '}'.";
+    }
+  }
+
   const body = JSON.stringify(
     isChatFim
       ? {
@@ -1720,8 +2047,7 @@ function requestFIM(prompt, suffix, cancelToken, languageId = "") {
           messages: [
             {
               role: "system",
-              content:
-                "You are a code completion engine. Given code with a <CURSOR> marker, output ONLY the exact code to insert at <CURSOR>. Preserve leading newlines and indentation if the completion starts on a new line. Do not repeat surrounding code, do not wrap in markdown fences, and do not add explanations.",
+              content: chatFimSystemPrompt,
             },
             {
               role: "user",
@@ -1733,6 +2059,7 @@ function requestFIM(prompt, suffix, cancelToken, languageId = "") {
           stream: true,
           stop: [...stops, ...extraStops],
           thinking: { type: "disabled" },
+          reasoning_effort: "none",
         }
       : {
           model: cfg.get("model"),
@@ -1794,8 +2121,7 @@ function requestFIM(prompt, suffix, cancelToken, languageId = "") {
           if (languageId !== "java") {
             const minTokens = multiLine ? 8 : 5;
             if (tokenCount >= minTokens && accumulated.trim().length > 0) {
-              const unclosed =
-                (accumulated.match(/[([{]/g) || []).length > (accumulated.match(/[)\]}]/g) || []).length;
+              const unclosed = isStreamBracketsUnclosed(accumulated, languageId, multiLine, braceCtx);
               const trimmed = accumulated.trimEnd();
               // Resolve at a word boundary for cleaner partial results
               if (!unclosed && (RE_EARLY_BOUNDARY.test(trimmed) || trimmed.endsWith(":") || accumulated.endsWith(" "))) {
@@ -1810,8 +2136,7 @@ function requestFIM(prompt, suffix, cancelToken, languageId = "") {
           // 仅当已有实际内容且括号已闭合时才按 \n\n 早停——流的首个 token 就是 "\n\n" 或方法体内部空行时要继续读
           // Java 类/Builder 中多个兄弟方法之间常以 \n\n 分隔且单个方法括号已闭合, 跳过客户端 \n\n 早停(依赖服务端 stop: ["\n\n\n"])
           if (languageId !== "java" && multiLine && accumulated.endsWith("\n\n") && accumulated.trim().length > 0) {
-            const unclosed =
-              (accumulated.match(/[([{]/g) || []).length > (accumulated.match(/[)\]}]/g) || []).length;
+            const unclosed = isStreamBracketsUnclosed(accumulated, languageId, multiLine, braceCtx);
             if (!unclosed) {
               req.destroy();
               finish(accumulated.replace(RE_DOUBLENEWLINE_END, "\n"), false);
@@ -1901,7 +2226,7 @@ function requestFIM(prompt, suffix, cancelToken, languageId = "") {
 // When the cursor follows a comment block, switch from FIM to chat/completions.
 // 模型把注释当指令执行
 
-function requestCommentToCode(document, position, cancelToken) {
+function requestCommentToCode(document, position, cancelToken, braceCtx = null) {
   const cfg = config();
   if (!cfg.get("apiKey")) return Promise.reject(new Error("No API key"));
 
@@ -1961,6 +2286,15 @@ function requestCommentToCode(document, position, cancelToken) {
     .slice(-6000);
   const suffixBrief = full.slice(offset, offset + 600).replace(/\r\n?/g, "\n");
   const lang = document.languageId || "";
+  const bCtx = braceCtx || analyzeCursorBraceContext(document, position);
+  let braceHint = "";
+  if (bCtx.isBraceLang && bCtx.inCodeContext) {
+    if (bCtx.immediateSuffixStartsClose && bCtx.docNetBefore <= 0) {
+      braceHint = "注意: 光标后已有匹配的闭合 '}'，不要重复输出外层 '}'。\n\n";
+    } else if (bCtx.suffixHasOuterCloseOnly || bCtx.unclosedInnerBraces > 0) {
+      braceHint = "注意: 光标前有未闭合的 '{' 块，请用匹配的 '}' 闭合所写代码块。\n\n";
+    }
+  }
 
   const systemMsg =
     "你是一个代码生成器。根据注释描述的任务，直接输出在光标处插入的实现代码。" +
@@ -1970,6 +2304,7 @@ function requestCommentToCode(document, position, cancelToken) {
     `语言: ${lang}\n` +
     `文件上下文(光标前):\n${preceding}\n\n` +
     `任务（根据注释）:\n${instruction}\n\n` +
+    braceHint +
     (suffixBrief.trim() ? `光标后的代码(仅供参考, 不要重复):\n${suffixBrief}\n\n` : "") +
     `只输出要插入的新代码（不要重复已有 import/注解/定义/周边代码）:`;
   return requestChat(systemMsg, userMsg, cancelToken);
@@ -1977,10 +2312,10 @@ function requestCommentToCode(document, position, cancelToken) {
 
 // ══════════════════════════════════════════════════════════════════════
 // chat 通用请求(SSE 流式) — comment-to-code 与全局编辑预测共用
-// 思考强度两档(2026-07 实测官方 API):
-//   - 不传 thinking = 默认开思考, reasoning 先流式输出且计入 max_tokens
-//   - med → 显式 disabled: 秒出, 实测 1 token vs 20+ token 推理开销
-//   - max → 显式 enabled + 更高预算补偿 reasoning 消耗
+// 思考强度五档(fast / low / medium / high / max):
+//   - fast → 显式 disabled + reasoning_effort="none": 0 推理延迟(默认 8000 max_tokens)
+//   - low / medium / high / max → 显式 enabled + 对应 reasoning_effort,
+//     并提升默认 max_tokens (12000/14000/16000/16000) 与思考超时下限
 // max_tokens 是上限不是消费——短回答只花几个 token, 实测 40000 也照收
 // FIM 裸补全端点免疫 thinking, 不走这里
 // opts.jsonMode: 加 response_format json_object(官方要求 prompt 含 "json")
@@ -1991,15 +2326,18 @@ function requestChat(systemMsg, userMsg, cancelToken, opts = {}) {
   const key = cfg.get("apiKey");
   if (!key) return Promise.reject(new Error("No API key"));
 
-  const thinkMax = cfg.get("chatThinking") === "max";
-  const chatBudget = cfg.get("chatMaxTokens") || (thinkMax ? 16000 : 8000);
+  const thinkCfg = resolveThinkingConfig(cfg.get("chatThinking"));
+  const chatBudget = cfg.get("chatMaxTokens") || thinkCfg.defaultMaxTokens;
   const maxTokens = (typeof opts.maxTokens === "number" && opts.maxTokens > 0)
     ? opts.maxTokens
     : chatBudget;
   const disableStop = !!opts.disableStop;
+  const rawTimeout = cfg.get("requestTimeoutMs");
   const timeoutMs = (typeof opts.timeoutMs === "number" && opts.timeoutMs > 0)
     ? opts.timeoutMs
-    : cfg.get("requestTimeoutMs");
+    : (thinkCfg.thinkingType === "enabled" && (rawTimeout || 0) >= 10000
+        ? Math.max(rawTimeout, thinkCfg.minTimeoutMs)
+        : rawTimeout);
 
   const bodyObj = {
     model: cfg.get("model"),
@@ -2010,7 +2348,8 @@ function requestChat(systemMsg, userMsg, cancelToken, opts = {}) {
     stream: true,
     max_tokens: maxTokens,
     temperature: 0,
-    thinking: { type: thinkMax ? "enabled" : "disabled" },
+    thinking: { type: thinkCfg.thinkingType },
+    reasoning_effort: thinkCfg.effort,
   };
   if (!disableStop) bodyObj.stop = ["\n\n\n"];
   if (opts.jsonMode) bodyObj.response_format = { type: "json_object" };
@@ -2392,14 +2731,30 @@ function clearSelectionHint(editor) {
 
 function buildSelectionActionMarkdown() {
   if (typeof vscode.MarkdownString !== "function") return null;
+  const thinkCfg = resolveThinkingConfig(config().get("chatThinking"));
   const md = new vscode.MarkdownString(
-    "[✨ 输入要求修改](command:dsAutocomplete.inlineEdit) · " +
-    "[⚡ 优化代码](command:dsAutocomplete.inlineEditOptimize) · " +
-    "[🐛 找Bug并修复](command:dsAutocomplete.inlineEditFixBugs) · " +
-    "[📝 生成注释](command:dsAutocomplete.generateComments)"
+    "[输入要求修改](command:dsAutocomplete.inlineEdit) · " +
+    "[优化代码](command:dsAutocomplete.inlineEditOptimize) · " +
+    "[找Bug并修复](command:dsAutocomplete.inlineEditFixBugs) · " +
+    "[生成注释](command:dsAutocomplete.generateComments) · " +
+    "[思考: " + thinkCfg.shortLabel + "](command:dsAutocomplete.switchThinking)"
   );
   md.isTrusted = true;
   return md;
+}
+
+function refreshSelectionHintIfActive(delayMs = 60) {
+  const active = vscode.window.activeTextEditor;
+  if (active && config().get("selectionHint") !== false && active.selection && !active.selection.isEmpty) {
+    scheduleSelectionHint(active, delayMs);
+  }
+}
+
+async function applyThinkingLevel(level) {
+  await config().update("chatThinking", level.value, true);
+  updateStatusBarModel();
+  refreshSelectionHintIfActive(60);
+  vscode.window.showInformationMessage(`DS 思考强度 → ${level.label}`);
 }
 
 function pickVisibleHintLine(editor, curNorm) {
@@ -2518,7 +2873,7 @@ function scheduleSelectionHint(editor, delayMs = 150) {
       range: new vscode.Range(eolPos, eolPos),
       renderOptions: {
         after: {
-          contentText: "  ✨ AI 修改 (Ctrl+Alt+K) · 右键生成注释",
+          contentText: "  AI 修改 (Ctrl+Alt+K) · 右键生成注释",
         },
       },
     };
@@ -2710,7 +3065,7 @@ async function promptInlineEditInstruction() {
       if (typeof qp.onDidChangeValue === "function") {
         qp.onDidChangeValue((val) => {
           if (val && val.trim()) {
-            const customItem = { label: "✨ 执行要求: " + val, _custom: val, alwaysShow: true };
+            const customItem = { label: "执行要求: " + val, _custom: val, alwaysShow: true };
             qp.items = [customItem, ...presetItems];
             qp.activeItems = [customItem];
           } else {
@@ -3347,6 +3702,744 @@ function scanJsRegexLiteral(text, start) {
   return -1;
 }
 
+function cloneBracketState(s) {
+  return {
+    inBlockComment: !!(s && s.inBlockComment),
+    blockCloseDelim: (s && s.blockCloseDelim) || "",
+    inLineComment: !!(s && s.inLineComment),
+    inTextBlock: !!(s && s.inTextBlock),
+    inTripleSingle: !!(s && s.inTripleSingle),
+    textBlockEscaped: !!(s && s.textBlockEscaped),
+    inQuote: (s && s.inQuote) || "",
+    quoteMultiLine: !!(s && s.quoteMultiLine),
+    quoteEscape: !!(s && s.quoteEscape),
+    rawCloseDelim: (s && s.rawCloseDelim) || "",
+    inCsharpVerbatim: !!(s && s.inCsharpVerbatim),
+    inTemplate: !!(s && s.inTemplate),
+    templateExprBraceStack:
+      s && Array.isArray(s.templateExprBraceStack) ? s.templateExprBraceStack.slice() : [],
+    inRegex: !!(s && s.inRegex),
+    regexInClass: !!(s && s.regexInClass),
+    regexHasBody: !!(s && s.regexHasBody),
+    escapeNext: !!(s && s.escapeNext),
+    lineHasNonWsBefore: !!(s && s.lineHasNonWsBefore),
+    lastTokens: s && Array.isArray(s.lastTokens) ? s.lastTokens.slice(-2) : [],
+  };
+}
+
+function scanCodeBrackets(src, languageId, initialState = null) {
+  const text = String(src || "").replace(/\r\n?/g, "\n");
+  const lang = String(languageId || "").toLowerCase();
+  const isPython = lang === "python";
+  const isRust = lang === "rust";
+  const isGo = lang === "go";
+  const isJava = lang === "java";
+  const isJson = lang === "json";
+  const isCpp = lang === "cpp" || lang === "c";
+  const isCsharp = lang === "csharp";
+  const isPhp = lang === "php";
+  const isJsTs =
+    lang === "javascript" ||
+    lang === "typescript" ||
+    lang === "javascriptreact" ||
+    lang === "typescriptreact";
+  const isTripleEscaped =
+    isJava || isPython || lang === "groovy" || lang === "swift" || lang === "dart";
+  const isTripleRaw = lang === "kotlin" || lang === "scala" || isCsharp;
+  const isHashLang = HASH_COMMENT_LANGS.has(lang);
+  const isSlashLine = C_FAMILY_LANGS.has(lang) || SLASH_LINE_EXTRA_LANGS.has(lang) || !lang;
+  const isSlashBlock = C_FAMILY_LANGS.has(lang) || SLASH_BLOCK_EXTRA_LANGS.has(lang) || !lang;
+  const isDashLang = DASH_COMMENT_LANGS.has(lang);
+
+  const state = cloneBracketState(initialState);
+  const initTemplateDepth = state.templateExprBraceStack.length;
+  const pushToken = (tok) => {
+    state.lastTokens.push(tok);
+    if (state.lastTokens.length > 2) state.lastTokens.shift();
+  };
+
+  const lines = text.split("\n");
+  const lineIndents = lines.map((l) => l.match(/^[ \t]*/)[0]);
+  const lineMetrics = [];
+  const openBraceStack = [];
+  const unmatchedCloses = [];
+
+  let openBraces = 0;
+  let closeBraces = 0;
+  let parenDelta = 0;
+  let bracketDelta = 0;
+  let braceDepth = 0;
+  let minBraceDepth = 0;
+
+  let line = 0;
+  let lineStartIdx = 0;
+  let lineBraceDelta = 0;
+  let lineMinDepth = 0;
+  let lastCodeChar = "";
+
+  const flushLine = () => {
+    lineMetrics.push({
+      braceDelta: lineBraceDelta,
+      minDepth: lineMinDepth,
+      endsWithCodeOpenBrace: lastCodeChar === "{",
+      indent: lineIndents[line] || "",
+    });
+    lineBraceDelta = 0;
+    lineMinDepth = 0;
+    lastCodeChar = "";
+    state.lineHasNonWsBefore = false;
+    line++;
+  };
+
+  const n = text.length;
+  let i = 0;
+  while (i < n) {
+    const c = text[i];
+
+    if (state.inLineComment) {
+      if (c === "\n") {
+        state.inLineComment = false;
+        flushLine();
+        lineStartIdx = i + 1;
+      }
+      i++;
+      continue;
+    }
+
+    if (state.inBlockComment) {
+      if (c === "\n") {
+        flushLine();
+        lineStartIdx = i + 1;
+        i++;
+        continue;
+      }
+      const closeDelim = state.blockCloseDelim || "*/";
+      if (text.startsWith(closeDelim, i)) {
+        state.inBlockComment = false;
+        state.blockCloseDelim = "";
+        i += closeDelim.length;
+        continue;
+      }
+      i++;
+      continue;
+    }
+
+    if (state.inTextBlock || state.inTripleSingle) {
+      const delim = state.inTextBlock ? '"""' : "'''";
+      if (c === "\n") {
+        state.escapeNext = false;
+        flushLine();
+        lineStartIdx = i + 1;
+        i++;
+        continue;
+      }
+      if (state.escapeNext) {
+        state.escapeNext = false;
+        i++;
+        continue;
+      }
+      if (state.textBlockEscaped && c === "\\") {
+        state.escapeNext = true;
+        i++;
+        continue;
+      }
+      if (text.startsWith(delim, i)) {
+        state.inTextBlock = false;
+        state.inTripleSingle = false;
+        state.textBlockEscaped = false;
+        lastCodeChar = '"';
+        state.lineHasNonWsBefore = true;
+        pushToken(delim);
+        i += 3;
+        continue;
+      }
+      i++;
+      continue;
+    }
+
+    if (state.rawCloseDelim) {
+      if (c === "\n") {
+        flushLine();
+        lineStartIdx = i + 1;
+        i++;
+        continue;
+      }
+      if (text.startsWith(state.rawCloseDelim, i)) {
+        const dlen = state.rawCloseDelim.length;
+        state.rawCloseDelim = "";
+        lastCodeChar = '"';
+        state.lineHasNonWsBefore = true;
+        pushToken('""');
+        i += dlen;
+        continue;
+      }
+      i++;
+      continue;
+    }
+
+    if (state.inCsharpVerbatim) {
+      if (c === "\n") {
+        flushLine();
+        lineStartIdx = i + 1;
+        i++;
+        continue;
+      }
+      if (c === '"') {
+        if (text[i + 1] === '"') {
+          i += 2;
+          continue;
+        }
+        state.inCsharpVerbatim = false;
+        lastCodeChar = '"';
+        state.lineHasNonWsBefore = true;
+        pushToken('""');
+        i++;
+        continue;
+      }
+      i++;
+      continue;
+    }
+
+    if (state.inTemplate) {
+      if (c === "\n") {
+        state.escapeNext = false;
+        flushLine();
+        lineStartIdx = i + 1;
+        i++;
+        continue;
+      }
+      if (state.escapeNext) {
+        state.escapeNext = false;
+        i++;
+        continue;
+      }
+      if (c === "\\") {
+        state.escapeNext = true;
+        i++;
+        continue;
+      }
+      if (c === "$" && text[i + 1] === "{") {
+        state.inTemplate = false;
+        state.templateExprBraceStack.push(0);
+        lastCodeChar = "${";
+        state.lineHasNonWsBefore = true;
+        pushToken("${");
+        i += 2;
+        continue;
+      }
+      if (c === "`") {
+        state.inTemplate = false;
+        lastCodeChar = "`";
+        state.lineHasNonWsBefore = true;
+        pushToken("`");
+        i++;
+        continue;
+      }
+      i++;
+      continue;
+    }
+
+    if (state.inQuote) {
+      if (c === "\n") {
+        const escapedNl = state.escapeNext;
+        state.escapeNext = false;
+        if (!state.quoteMultiLine && !escapedNl) {
+          state.inQuote = "";
+          state.quoteEscape = false;
+        }
+        flushLine();
+        lineStartIdx = i + 1;
+        i++;
+        continue;
+      }
+      if (state.escapeNext) {
+        state.escapeNext = false;
+        i++;
+        continue;
+      }
+      if (state.quoteEscape && c === "\\") {
+        state.escapeNext = true;
+        i++;
+        continue;
+      }
+      if (c === state.inQuote) {
+        const q = state.inQuote;
+        state.inQuote = "";
+        state.quoteMultiLine = false;
+        state.quoteEscape = false;
+        lastCodeChar = q;
+        state.lineHasNonWsBefore = true;
+        pushToken(q + q);
+        i++;
+        continue;
+      }
+      i++;
+      continue;
+    }
+
+    if (state.inRegex) {
+      if (c === "\n") {
+        state.inRegex = false;
+        state.regexInClass = false;
+        state.regexHasBody = false;
+        state.escapeNext = false;
+        flushLine();
+        lineStartIdx = i + 1;
+        i++;
+        continue;
+      }
+      if (state.escapeNext) {
+        state.escapeNext = false;
+        state.regexHasBody = true;
+        i++;
+        continue;
+      }
+      if (c === "\\") {
+        state.escapeNext = true;
+        state.regexHasBody = true;
+        i++;
+        continue;
+      }
+      if (c === "[") {
+        state.regexInClass = true;
+        state.regexHasBody = true;
+        i++;
+        continue;
+      }
+      if (c === "]" && state.regexInClass) {
+        state.regexInClass = false;
+        state.regexHasBody = true;
+        i++;
+        continue;
+      }
+      if (c === "/" && !state.regexInClass) {
+        state.inRegex = false;
+        state.regexHasBody = false;
+        i++;
+        while (i < n && /[a-zA-Z]/.test(text[i])) i++;
+        lastCodeChar = "/";
+        state.lineHasNonWsBefore = true;
+        pushToken("/re/");
+        continue;
+      }
+      state.regexHasBody = true;
+      i++;
+      continue;
+    }
+
+    // Code context
+    if (c === "\n") {
+      flushLine();
+      lineStartIdx = i + 1;
+      i++;
+      continue;
+    }
+    if (c === " " || c === "\t") {
+      i++;
+      continue;
+    }
+
+    if (isSlashLine && c === "/" && text[i + 1] === "/") {
+      state.inLineComment = true;
+      i += 2;
+      continue;
+    }
+    if (isSlashBlock && c === "/" && text[i + 1] === "*") {
+      state.inBlockComment = true;
+      state.blockCloseDelim = "*/";
+      i += 2;
+      continue;
+    }
+    if (isHashLang && c === "#") {
+      state.inLineComment = true;
+      i++;
+      continue;
+    }
+    if (isDashLang && c === "-" && text[i + 1] === "-") {
+      if (lang === "lua" && text.startsWith("--[[", i)) {
+        state.inBlockComment = true;
+        state.blockCloseDelim = "]]";
+        i += 4;
+      } else {
+        state.inLineComment = true;
+        i += 2;
+      }
+      continue;
+    }
+
+    if (
+      isJsTs &&
+      c === "/" &&
+      text[i + 1] !== "/" &&
+      text[i + 1] !== "*" &&
+      text[i - 1] !== "<" &&
+      state.lastTokens[state.lastTokens.length - 1] !== "<" &&
+      canStartJsRegex(state.lastTokens, state.lineHasNonWsBefore)
+    ) {
+      const regexEnd = scanJsRegexLiteral(text, i);
+      if (regexEnd > i) {
+        lastCodeChar = "/";
+        state.lineHasNonWsBefore = true;
+        pushToken(text.slice(i, regexEnd));
+        i = regexEnd;
+        continue;
+      }
+      if (text.indexOf("\n", i + 1) < 0) {
+        state.inRegex = true;
+        state.regexInClass = false;
+        state.regexHasBody = false;
+        i++;
+        continue;
+      }
+    }
+
+    if (
+      isPython &&
+      (c === "r" || c === "R") &&
+      (text.startsWith('"""', i + 1) || text.startsWith("'''", i + 1)) &&
+      (i === 0 || !/[A-Za-z0-9_$]/.test(text[i - 1]))
+    ) {
+      if (text.startsWith('"""', i + 1)) state.inTextBlock = true;
+      else state.inTripleSingle = true;
+      state.textBlockEscaped = false;
+      lastCodeChar = text[i + 1];
+      state.lineHasNonWsBefore = true;
+      i += 4;
+      continue;
+    }
+
+    if ((isTripleEscaped || isTripleRaw) && text.startsWith('"""', i)) {
+      state.inTextBlock = true;
+      state.textBlockEscaped = isTripleEscaped;
+      lastCodeChar = '"';
+      state.lineHasNonWsBefore = true;
+      i += 3;
+      continue;
+    }
+    if ((isPython || lang === "dart") && text.startsWith("'''", i)) {
+      state.inTripleSingle = true;
+      state.textBlockEscaped = true;
+      lastCodeChar = "'";
+      state.lineHasNonWsBefore = true;
+      i += 3;
+      continue;
+    }
+
+    if (
+      isRust &&
+      (c === "r" || ((c === "b" || c === "c") && text[i + 1] === "r")) &&
+      (i === 0 || !/[A-Za-z0-9_$]/.test(text[i - 1]))
+    ) {
+      let j = c === "r" ? i + 1 : i + 2;
+      let hashes = 0;
+      while (j < n && text[j] === "#") { hashes++; j++; }
+      if (text[j] === '"') {
+        state.rawCloseDelim = '"' + "#".repeat(hashes);
+        lastCodeChar = '"';
+        state.lineHasNonWsBefore = true;
+        i = j + 1;
+        continue;
+      }
+    }
+
+    if (isCpp && c === "R" && text[i + 1] === '"' && (i === 0 || !/[A-Za-z0-9_$]/.test(text[i - 1]))) {
+      const m = text.slice(i, i + 32).match(/^R"([^()\s\\]{0,16})\(/);
+      if (m) {
+        state.rawCloseDelim = ")" + m[1] + '"';
+        lastCodeChar = '"';
+        state.lineHasNonWsBefore = true;
+        i += m[0].length;
+        continue;
+      }
+    }
+
+    if (
+      isCsharp &&
+      ((c === "@" && text[i + 1] === '"') ||
+        ((c === "$" || c === "@") &&
+          (text[i + 1] === "@" || text[i + 1] === "$") &&
+          text[i + 2] === '"'))
+    ) {
+      state.inCsharpVerbatim = true;
+      lastCodeChar = '"';
+      state.lineHasNonWsBefore = true;
+      i += c === "@" && text[i + 1] === '"' ? 2 : 3;
+      continue;
+    }
+
+    if (isJsTs && c === "`") {
+      state.inTemplate = true;
+      lastCodeChar = "`";
+      state.lineHasNonWsBefore = true;
+      i++;
+      continue;
+    }
+
+    if (isGo && c === "`") {
+      state.inQuote = "`";
+      state.quoteMultiLine = true;
+      state.quoteEscape = false;
+      lastCodeChar = "`";
+      state.lineHasNonWsBefore = true;
+      i++;
+      continue;
+    }
+
+    if (c === '"') {
+      state.inQuote = '"';
+      state.quoteMultiLine = isPhp;
+      state.quoteEscape = true;
+      lastCodeChar = '"';
+      state.lineHasNonWsBefore = true;
+      i++;
+      continue;
+    }
+
+    if (c === "'" && !isJson) {
+      if (isCpp && i > 0 && /\d/.test(text[i - 1]) && i + 1 < n && /[\da-fA-FxXbB]/.test(text[i + 1])) {
+        i++;
+        continue;
+      }
+      if (isRust) {
+        const isCharLiteral =
+          text[i + 1] === "\\" ||
+          (i + 2 < n && text[i + 2] === "'" && text[i + 1] !== "'" && text[i + 1] !== "\n");
+        if (!isCharLiteral) {
+          let j = i + 1;
+          while (j < n && /[A-Za-z0-9_$]/.test(text[j])) j++;
+          const tok = text.slice(i, j);
+          lastCodeChar = tok.slice(-1);
+          state.lineHasNonWsBefore = true;
+          pushToken(tok);
+          i = j;
+          continue;
+        }
+      }
+      state.inQuote = "'";
+      state.quoteMultiLine = isPhp;
+      state.quoteEscape = true;
+      lastCodeChar = "'";
+      state.lineHasNonWsBefore = true;
+      i++;
+      continue;
+    }
+
+    if (/[A-Za-z_$\d]/.test(c)) {
+      const start = i;
+      i++;
+      while (i < n && /[A-Za-z_$\d]/.test(text[i])) i++;
+      lastCodeChar = text[i - 1];
+      state.lineHasNonWsBefore = true;
+      pushToken(text.slice(start, i));
+      continue;
+    }
+
+    if (c === "{") {
+      if (isJsTs && state.templateExprBraceStack.length > 0) {
+        state.templateExprBraceStack[state.templateExprBraceStack.length - 1]++;
+      }
+      openBraces++;
+      braceDepth++;
+      lineBraceDelta++;
+      openBraceStack.push({ line, col: i - lineStartIdx, indent: lineIndents[line] || "" });
+      lastCodeChar = "{";
+      state.lineHasNonWsBefore = true;
+      pushToken("{");
+      i++;
+      continue;
+    }
+
+    if (c === "}") {
+      if (isJsTs && state.templateExprBraceStack.length > 0) {
+        const topIdx = state.templateExprBraceStack.length - 1;
+        if (state.templateExprBraceStack[topIdx] === 0) {
+          state.templateExprBraceStack.pop();
+          state.inTemplate = true;
+          lastCodeChar = "}";
+          state.lineHasNonWsBefore = true;
+          pushToken("}");
+          i++;
+          continue;
+        }
+        state.templateExprBraceStack[topIdx]--;
+      }
+      closeBraces++;
+      braceDepth--;
+      lineBraceDelta--;
+      if (braceDepth < minBraceDepth) minBraceDepth = braceDepth;
+      if (lineBraceDelta < lineMinDepth) lineMinDepth = lineBraceDelta;
+      if (openBraceStack.length > 0) {
+        openBraceStack.pop();
+      } else {
+        unmatchedCloses.push({
+          line,
+          col: i - lineStartIdx,
+          indent: lineIndents[line] || "",
+          text: lines[line] || "",
+        });
+      }
+      lastCodeChar = "}";
+      state.lineHasNonWsBefore = true;
+      pushToken("}");
+      i++;
+      continue;
+    }
+
+    if (c === "(") parenDelta++;
+    else if (c === ")") parenDelta--;
+    else if (c === "[") bracketDelta++;
+    else if (c === "]") bracketDelta--;
+
+    lastCodeChar = c;
+    state.lineHasNonWsBefore = true;
+    pushToken(c);
+    i++;
+  }
+
+  flushLine();
+
+  const unterminatedString = !!(
+    state.inQuote ||
+    state.inTextBlock ||
+    state.inTripleSingle ||
+    state.rawCloseDelim ||
+    state.inCsharpVerbatim ||
+    state.inTemplate ||
+    state.templateExprBraceStack.length > initTemplateDepth ||
+    state.inRegex
+  );
+
+  return {
+    openBraces,
+    closeBraces,
+    braceDelta: openBraces - closeBraces,
+    parenDelta,
+    bracketDelta,
+    minBraceDepth,
+    unterminatedString,
+    lineMetrics,
+    openBraceStack,
+    unmatchedCloses,
+    endState: cloneBracketState(state),
+  };
+}
+
+function analyzeCursorBraceContext(document, position) {
+  const langId = String((document && document.languageId) || "").toLowerCase();
+  if (!BRACE_LANGS.has(langId)) {
+    return {
+      isBraceLang: false,
+      inCodeContext: false,
+      prefixEndState: null,
+      docPreDelta: 0,
+      docSufDelta: 0,
+      docNetBefore: 0,
+      immediateSuffixTrim: "",
+      immediateSuffixStartsClose: false,
+      sufLeadingCloses: [],
+      innerUnclosedIndent: "",
+      localImmediateCloseMatchesPrefix: false,
+      suffixHasOuterCloseOnly: false,
+      unclosedInnerBraces: 0,
+      scanPrefix: null,
+      scanSuffix: null,
+    };
+  }
+  const fullText = document.getText();
+  const endPos = document.positionAt(fullText.length);
+  const prefixFull = document.getText(new vscode.Range(new vscode.Position(0, 0), position));
+  const suffixFull = document.getText(new vscode.Range(position, endPos));
+  const scanPrefix = scanCodeBrackets(prefixFull, langId);
+  const st = scanPrefix.endState;
+  const inCodeContext = !(
+    st.inBlockComment ||
+    st.inLineComment ||
+    st.inTextBlock ||
+    st.inTripleSingle ||
+    st.inQuote ||
+    st.rawCloseDelim ||
+    st.inCsharpVerbatim ||
+    st.inTemplate ||
+    st.inRegex
+  );
+  const scanSuffix = scanCodeBrackets(suffixFull, langId, st);
+  const docPreDelta = scanPrefix.braceDelta;
+  const docSufDelta = scanSuffix.braceDelta;
+  const docNetBefore = docPreDelta + docSufDelta;
+
+  const curLineText = safeLineAt(document, position.line).text;
+  const curLineIndent = curLineText.match(/^[ \t]*/)[0];
+  const afterOnLineCur = curLineText.slice(position.character);
+
+  const sufLines = suffixFull.replace(/\r\n?/g, "\n").split("\n");
+  const firstSufIdx = sufLines.findIndex((l) => l.trim().length > 0);
+  const immediateSuffixTrim = firstSufIdx >= 0 ? sufLines[firstSufIdx].trim() : "";
+  const immediateSuffixStartsClose = /^\}/.test(immediateSuffixTrim);
+  const firstSufLineIndent =
+    firstSufIdx >= 0
+      ? firstSufIdx === 0
+        ? curLineIndent
+        : sufLines[firstSufIdx].match(/^[ \t]*/)[0]
+      : "";
+
+  const sufLeadingCloses = [];
+  if (firstSufIdx >= 0) {
+    for (let idx = firstSufIdx; idx < sufLines.length; idx++) {
+      const t = sufLines[idx].trim();
+      if (!t) continue;
+      if (!/^\}/.test(t)) break;
+      sufLeadingCloses.push(t);
+      if (sufLeadingCloses.length >= 6) break;
+    }
+  }
+
+  const innerUnclosedIndent =
+    scanPrefix.openBraceStack.length > 0
+      ? scanPrefix.openBraceStack[scanPrefix.openBraceStack.length - 1].indent
+      : "";
+
+  const localImmediateCloseMatchesPrefix =
+    (scanPrefix.openBraceStack.length > 0 && afterOnLineCur.trimStart().startsWith("}")) ||
+    (scanPrefix.openBraceStack.length > 0 &&
+      immediateSuffixStartsClose &&
+      indentWidth(firstSufLineIndent, 4) >= indentWidth(innerUnclosedIndent, 4));
+
+  const firstUnmatchedCloseIndent =
+    scanSuffix.unmatchedCloses.length > 0
+      ? scanSuffix.unmatchedCloses[0].line === 0
+        ? curLineIndent
+        : scanSuffix.unmatchedCloses[0].indent
+      : "";
+
+  const suffixHasOuterCloseOnly =
+    docNetBefore > 0 &&
+    scanPrefix.openBraceStack.length >= 2 &&
+    scanSuffix.unmatchedCloses.length > 0 &&
+    indentWidth(firstUnmatchedCloseIndent, 4) < indentWidth(innerUnclosedIndent, 4);
+
+  const unclosedInnerBraces = localImmediateCloseMatchesPrefix
+    ? 0
+    : Math.max(0, Math.min(scanPrefix.openBraceStack.length, docNetBefore));
+
+  return {
+    isBraceLang: true,
+    inCodeContext,
+    prefixEndState: st,
+    docPreDelta,
+    docSufDelta,
+    docNetBefore,
+    immediateSuffixTrim,
+    immediateSuffixStartsClose,
+    sufLeadingCloses,
+    innerUnclosedIndent,
+    localImmediateCloseMatchesPrefix,
+    suffixHasOuterCloseOnly,
+    unclosedInnerBraces,
+    scanPrefix,
+    scanSuffix,
+  };
+}
+
 function scanCodeLexemes(src, languageId, opts = {}) {
   const text = String(src || "").replace(/\r\n?/g, "\n");
   const lang = String(languageId || "").toLowerCase();
@@ -3360,13 +4453,9 @@ function scanCodeLexemes(src, languageId, opts = {}) {
     lang === "javascriptreact" ||
     lang === "typescriptreact";
   const isSingleLineStringLang = isJava || isJsTs || isPython || isGo || isRust || lang === "c" || lang === "cpp" || lang === "csharp" || lang === "kotlin";
-  const isHashLang = new Set([
-    "python", "ruby", "shellscript", "bash", "sh", "zsh", "powershell",
-    "yaml", "toml", "perl", "r", "dockerfile", "makefile", "php",
-    "elixir", "nim", "julia", "coffeescript",
-  ]).has(lang);
-  const isSlashLine = C_FAMILY_LANGS.has(lang) || new Set(["scss", "less", "jsonc", "proto", "solidity", "zig"]).has(lang) || !lang;
-  const isSlashBlock = C_FAMILY_LANGS.has(lang) || new Set(["css", "scss", "less", "jsonc", "proto", "solidity", "zig"]).has(lang) || !lang;
+  const isHashLang = HASH_COMMENT_LANGS.has(lang);
+  const isSlashLine = C_FAMILY_LANGS.has(lang) || SLASH_LINE_EXTRA_LANGS.has(lang) || !lang;
+  const isSlashBlock = C_FAMILY_LANGS.has(lang) || SLASH_BLOCK_EXTRA_LANGS.has(lang) || !lang;
   const isDashLang = DASH_COMMENT_LANGS.has(lang);
   const isHtmlLang = lang === "html" || lang === "xml" || lang === "svg" || lang === "vue" || lang === "svelte";
   const stopOnLineComment = !!opts.stopOnLineComment;
@@ -3701,11 +4790,11 @@ function cancellableSleep(ms, cancelToken) {
   });
 }
 
-async function evaluateFIM(prompt, suffix, cancelToken, languageId = "") {
+async function evaluateFIM(prompt, suffix, cancelToken, languageId = "", braceCtx = null) {
   const maxRetry = 1;
   for (let attempt = 0; attempt <= maxRetry; attempt++) {
     try {
-      return await requestFIM(prompt, suffix, cancelToken, languageId);
+      return await requestFIM(prompt, suffix, cancelToken, languageId, braceCtx);
     } catch (err) {
       const retryable =
         err.statusCode === 429 ||
@@ -4064,15 +5153,16 @@ class DeepSeekCompletionProvider {
         }
 
         const { prompt, suffix } = buildFIM(document, position);
+        const braceCtx = analyzeCursorBraceContext(document, position);
 
         // Comment-to-code mode: cursor follows a comment → use chat API
         if (isCommentBlock(document, position)) {
           dbg("comment-to-code mode → using chat API");
           try {
-            const result = await requestCommentToCode(document, position, token);
+            const result = await requestCommentToCode(document, position, token, braceCtx);
             if (token.isCancellationRequested || !result) { resolve([]); return; }
             const cleaned = cleanCompletion(result, true);
-            let final = postProcessCompletion(cleaned, document, position);
+            let final = postProcessCompletion(cleaned, document, position, braceCtx);
             if (!final) { resolve([]); return; }
             const curLineText = safeLineAt(document, position.line).text;
             const beforeOnLine = curLineText.slice(0, position.character);
@@ -4112,7 +5202,7 @@ class DeepSeekCompletionProvider {
         const cached = cacheGet(cKey);
         if (cached) {
           const cleaned = cleanCompletion(cached, cfg.get("multiLine"));
-          const final = postProcessCompletion(cleaned, document, position);
+          const final = postProcessCompletion(cleaned, document, position, braceCtx);
           if (final) {
             startRequest(final, document, position);
           const itext = final.length > 30 ? final.slice(0, 30) + "…" : final;
@@ -4133,7 +5223,7 @@ class DeepSeekCompletionProvider {
         showStatus("DS…", "$(sync~spin)");
 
         try {
-          const result = await evaluateFIM(prompt, suffix, token, document.languageId);
+          const result = await evaluateFIM(prompt, suffix, token, document.languageId, braceCtx);
           if (token.isCancellationRequested || !result) {
             updateStatusBarModel();
             resolve([]);
@@ -4144,7 +5234,7 @@ class DeepSeekCompletionProvider {
           statBump("tokensUsed", Math.ceil(result.length / 4));
 
           const cleaned = cleanCompletion(result, cfg.get("multiLine"));
-          const final = postProcessCompletion(cleaned, document, position);
+          const final = postProcessCompletion(cleaned, document, position, braceCtx);
           updateStatusBarModel();
           if (!final) {
             resolve([]);
@@ -4258,6 +5348,10 @@ function activate(context) {
         } else {
           scheduleSelectionHint(active);
         }
+      } else if (e.affectsConfiguration("dsAutocomplete.chatThinking") ||
+                 e.affectsConfiguration("dsAutocomplete.model")) {
+        updateStatusBarModel();
+        refreshSelectionHintIfActive(60);
       }
     })
   );
@@ -4295,10 +5389,10 @@ function activate(context) {
         const refactorKind = vscode.CodeActionKind && (vscode.CodeActionKind.RefactorRewrite || vscode.CodeActionKind.Refactor);
         const quickFixKind = vscode.CodeActionKind && vscode.CodeActionKind.QuickFix;
         const defs = [
-          { title: "DS: ✨ AI 修改选中代码…", command: "dsAutocomplete.inlineEdit", kind: refactorKind },
-          { title: "DS: ⚡ 优化选中代码", command: "dsAutocomplete.inlineEditOptimize", kind: refactorKind },
-          { title: "DS: 🐛 找出并修复选中代码 Bug", command: "dsAutocomplete.inlineEditFixBugs", kind: quickFixKind },
-          { title: "DS: 📝 为选中代码生成注释", command: "dsAutocomplete.generateComments", kind: refactorKind },
+          { title: "DS: AI 修改选中代码…", command: "dsAutocomplete.inlineEdit", kind: refactorKind },
+          { title: "DS: 优化选中代码", command: "dsAutocomplete.inlineEditOptimize", kind: refactorKind },
+          { title: "DS: 找出并修复选中代码 Bug", command: "dsAutocomplete.inlineEditFixBugs", kind: quickFixKind },
+          { title: "DS: 为选中代码生成注释", command: "dsAutocomplete.generateComments", kind: refactorKind },
         ];
         return defs.map((d) => {
           if (typeof vscode.CodeAction === "function") {
@@ -4498,15 +5592,76 @@ function activate(context) {
     })
   );
 
-  // Model switcher
+  // Thinking level switcher
+  context.subscriptions.push(
+    vscode.commands.registerCommand("dsAutocomplete.switchThinking", async () => {
+      const cur = resolveThinkingConfig(config().get("chatThinking"));
+      const items = Object.values(_thinkingLevels).map((lvl) => ({
+        label: lvl.label,
+        description: lvl.value === cur.value ? "当前 · " + lvl.description : lvl.description,
+        value: lvl.value,
+        _level: lvl,
+      }));
+      const picked = await vscode.window.showQuickPick(items, {
+        placeHolder: `选择 AI 思考强度 (当前: ${cur.label})`,
+      });
+      if (picked && picked._level) {
+        await applyThinkingLevel(picked._level);
+      }
+    })
+  );
+
+  // Model & thinking switcher
   context.subscriptions.push(
     vscode.commands.registerCommand("dsAutocomplete.switchModel", async () => {
-      const picked = await vscode.window.showQuickPick(_availableModels, {
-        placeHolder: "Select autocomplete model…",
+      const curThink = resolveThinkingConfig(config().get("chatThinking"));
+      const curModel = String(config().get("model") || "");
+      const sep = vscode.QuickPickItemKind && vscode.QuickPickItemKind.Separator;
+
+      const thinkItems = Object.values(_thinkingLevels).map((lvl) => ({
+        label: lvl.label,
+        description: lvl.value === curThink.value ? "当前 · " + lvl.description : lvl.description,
+        value: lvl.value,
+        kind: "thinking",
+        _level: lvl,
+      }));
+
+      let matchedModel = false;
+      const modelItems = _availableModels.map((m) => {
+        const isCur = m.value === curModel || curModel.endsWith("/" + m.value);
+        if (isCur) matchedModel = true;
+        return {
+          label: m.label,
+          description: isCur ? "当前 · " + m.description : m.description,
+          value: m.value,
+          kind: "model",
+        };
       });
-      if (picked) {
+      if (curModel && !matchedModel) {
+        modelItems.unshift({
+          label: curModel,
+          description: "当前自定义模型",
+          value: curModel,
+          kind: "model",
+        });
+      }
+
+      const items = [];
+      if (sep !== undefined) items.push({ label: "思考强度 (AI 修改 / 生成注释 / 注释转代码)", kind: sep });
+      items.push(...thinkItems);
+      if (sep !== undefined) items.push({ label: "补全模型", kind: sep });
+      items.push(...modelItems);
+
+      const picked = await vscode.window.showQuickPick(items, {
+        placeHolder: `选择思考强度或补全模型 (当前: ${curThink.shortLabel} · ${curModel || "未配置"})`,
+      });
+      if (!picked || !picked.value) return;
+      if (picked.kind === "thinking") {
+        await applyThinkingLevel(picked._level || resolveThinkingConfig(picked.value));
+      } else {
         await config().update("model", picked.value, true);
         updateStatusBarModel();
+        refreshSelectionHintIfActive(60);
         vscode.window.showInformationMessage(`DS Autocomplete → ${picked.label}`);
       }
     })

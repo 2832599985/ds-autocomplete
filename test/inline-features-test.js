@@ -12,6 +12,7 @@
 //   4. Feature 2 — Context Menu Comment Generation & Code-Preservation Guard
 //   5. Batch JDK 21 javac Compilation Verification
 //   6. Viewport-Centered Hint, Hover & Clean Javadoc Tag Stripping
+//   7. Plain-Text UI, 5 Thinking Tiers & Switchers
 
 const assert = require("assert");
 const http = require("http");
@@ -46,7 +47,7 @@ const defaultSettings = {
   stopTokens: [],
   enabledLanguages: ["*"],
   commentToCode: false,
-  chatThinking: "med",
+  chatThinking: "fast",
   chatMaxTokens: 0,
   chainedTab: false,
   wholeFileMaxChars: 24000,
@@ -265,6 +266,7 @@ let docChangeListeners = [];
 
 let createdDecorations = [];
 let statusBarText = "";
+let statusBarTooltip = "";
 let statusBarInstances = [];
 let infoMessages = [];
 let warningMessages = [];
@@ -276,6 +278,8 @@ let writableSchemes = { file: true, untitled: true };
 let quickPickHandler = null;
 let quickPickCreatedCount = 0;
 let lastQuickPick = null;
+let showQuickPickHandler = null;
+let showQuickPickCalls = [];
 let inputBoxHandler = null;
 let inputBoxCalls = [];
 let progressCalls = [];
@@ -348,6 +352,7 @@ const mockVscode = {
   Hover,
   CodeAction,
   CodeActionKind,
+  QuickPickItemKind: { Separator: -1, Default: 0 },
   EndOfLine: { LF: 1, CRLF: 2 },
   ProgressLocation: { Notification: 15, Window: 10, SourceControl: 1 },
   InlineCompletionTriggerKind: { Automatic: 0, Explicit: 1 },
@@ -398,7 +403,8 @@ const mockVscode = {
         set text(v) { statusBarText = v; },
         get text() { return statusBarText; },
         set command(v) {},
-        set tooltip(v) {},
+        set tooltip(v) { statusBarTooltip = v; },
+        get tooltip() { return statusBarTooltip; },
       };
       statusBarInstances.push(sb);
       return sb;
@@ -428,7 +434,10 @@ const mockVscode = {
       }
       return task({ report() {} }, token);
     },
-    showQuickPick: async () => null,
+    showQuickPick: async (items, opts) => {
+      showQuickPickCalls.push({ items, opts });
+      return showQuickPickHandler ? showQuickPickHandler(items, opts) : null;
+    },
     showInformationMessage: async (msg, ...items) => {
       infoMessages.push({ msg, items });
       const res = typeof queuedInfoResponse === "function" ? queuedInfoResponse(msg, items) : queuedInfoResponse;
@@ -577,6 +586,8 @@ function resetUiState() {
   quickPickHandler = null;
   quickPickCreatedCount = 0;
   lastQuickPick = null;
+  showQuickPickHandler = null;
+  showQuickPickCalls = [];
   inputBoxHandler = null;
   inputBoxCalls = [];
   progressCalls = [];
@@ -711,6 +722,24 @@ test(S1, "S1-14", "every keybinding and context menu command exists in contribut
   for (const m of pkg.contributes.menus["editor/context"]) {
     assert(cmdSet.has(m.command), `menu references unknown command ${m.command}`);
   }
+});
+
+test(S1, "S1-15", "menus['editor/context'] groups all items contiguously in dedicated 1_dsAutocomplete group", () => {
+  const menu = loadPkg().contributes.menus["editor/context"];
+  assert(menu.length >= 3);
+  for (const item of menu) {
+    assert(
+      typeof item.group === "string" && item.group.startsWith("1_dsAutocomplete@"),
+      `expected dedicated group 1_dsAutocomplete@*, got ${item.command}: ${item.group}`
+    );
+    assert(!item.group.startsWith("1_modification"), `must not share built-in 1_modification group: ${item.command}`);
+  }
+  const inlineItem = menu.find((m) => m.command === "dsAutocomplete.inlineEdit");
+  const commentItem = menu.find((m) => m.command === "dsAutocomplete.generateComments");
+  const fileCommentItem = menu.find((m) => m.command === "dsAutocomplete.generateFileComments");
+  assert.strictEqual(inlineItem.group, "1_dsAutocomplete@1");
+  assert.strictEqual(commentItem.group, "1_dsAutocomplete@2");
+  assert.strictEqual(fileCommentItem.group, "1_dsAutocomplete@1");
 });
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -2337,7 +2366,7 @@ function getInternalFns() {
   probeMod.filename = extPath;
   probeMod.paths = Module._nodeModulePaths(ROOT);
   probeMod._compile(
-    src + "\n;module.exports.__internal = { stripDocCommentTags, cleanDocCommentBlock, verifyCodePreserved, pickVisibleHintLine };",
+    src + "\n;module.exports.__internal = { stripDocCommentTags, cleanDocCommentBlock, verifyCodePreserved, pickVisibleHintLine, scanCodeLexemes };",
     extPath
   );
   _internalFns = probeMod.exports.__internal;
@@ -3248,6 +3277,359 @@ test(S6, "S6-25", "regression: single hover bar at hint EOL inside multi-line se
   ed2.selection = new Selection(new Position(0, 0), new Position(0, 0));
   fireSelectionChange(ed2);
   assert.strictEqual(hoverProv.provideHover(doc2, new Position(0, eolCol)), null);
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// SUITE 7: Plain-Text UI, 5 Thinking Tiers & Switchers (8 cases)
+// ════════════════════════════════════════════════════════════════════════════
+const S7 = "7. Plain-Text UI, 5 Thinking Tiers & Switchers";
+const UI_EMOJI_RE = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u;
+
+test(S7, "S7-01", "package.json contributes.commands, menus, and configuration contain ZERO emojis", () => {
+  const pkg = loadPkg();
+  const sections = {
+    commands: pkg.contributes.commands,
+    menus: pkg.contributes.menus,
+    configuration: pkg.contributes.configuration,
+  };
+  for (const [label, section] of Object.entries(sections)) {
+    const serialized = JSON.stringify(section);
+    assert(!UI_EMOJI_RE.test(serialized), `unexpected emoji in package.json contributes.${label}`);
+  }
+  const expectedTitles = {
+    "dsAutocomplete.inlineEdit": "DS: AI 修改选中代码…",
+    "dsAutocomplete.inlineEditOptimize": "DS: 优化选中代码",
+    "dsAutocomplete.inlineEditFixBugs": "DS: 找出并修复选中代码 Bug",
+    "dsAutocomplete.generateComments": "DS: 为选中代码生成注释",
+    "dsAutocomplete.generateFileComments": "DS: 为当前文件生成注释",
+    "dsAutocomplete.switchThinking": "DS: 切换思考强度",
+  };
+  for (const cmd of pkg.contributes.commands) {
+    assert(!UI_EMOJI_RE.test(cmd.title), `command title contains emoji: ${cmd.command} -> ${cmd.title}`);
+    if (Object.prototype.hasOwnProperty.call(expectedTitles, cmd.command)) {
+      assert.strictEqual(cmd.title, expectedTitles[cmd.command], `unexpected title for ${cmd.command}`);
+    }
+  }
+});
+
+test(S7, "S7-02", "extension.js non-comment code & runtime UI strings (CodeActions, hint, hover, QuickPick) contain ZERO emojis", async () => {
+  resetUiState();
+  const extPath = path.join(ROOT, "extension.js");
+  const extSrc = fs.readFileSync(extPath, "utf8");
+  const { scanCodeLexemes } = getInternalFns();
+  const tokens = scanCodeLexemes(extSrc, "javascript").tokens;
+  const emojiToken = tokens.find((t) => UI_EMOJI_RE.test(t));
+  assert.strictEqual(emojiToken, undefined, `unexpected emoji in extension.js non-comment token: ${emojiToken}`);
+  const lines = extSrc.split(/\r?\n/);
+  lines.forEach((line, idx) => {
+    if (UI_EMOJI_RE.test(line)) {
+      assert(/^\s*\/\//.test(line), `unexpected emoji on non-comment extension.js line ${idx + 1}: ${line}`);
+    }
+  });
+
+  // CodeActionProvider titles
+  const doc = new FakeDocument("int x = 1 + 2;\n", "java");
+  const ed = new FakeEditor(doc, new Selection(new Position(0, 0), new Position(0, 14)));
+  setActiveEditor(ed);
+  const actions = capturedCodeActionRegs[0].provider.provideCodeActions(
+    doc,
+    new Range(new Position(0, 0), new Position(0, 14))
+  );
+  assert.deepStrictEqual(
+    actions.map((a) => a.title),
+    [
+      "DS: AI 修改选中代码…",
+      "DS: 优化选中代码",
+      "DS: 找出并修复选中代码 Bug",
+      "DS: 为选中代码生成注释",
+    ]
+  );
+  for (const a of actions) {
+    assert(!UI_EMOJI_RE.test(a.title), `CodeAction title has emoji: ${a.title}`);
+    assert(!UI_EMOJI_RE.test(a.command.title), `CodeAction command.title has emoji: ${a.command.title}`);
+  }
+
+  // scheduleSelectionHint + buildSelectionActionMarkdown (HoverProvider)
+  fireSelectionChange(ed);
+  await sleep(190);
+  const deco = getSelectionHintDeco();
+  const hintText = ed._decorations.get(deco)[0].renderOptions.after.contentText;
+  assert.strictEqual(hintText, "  AI 修改 (Ctrl+Alt+K) · 右键生成注释");
+  assert(!UI_EMOJI_RE.test(hintText));
+
+  const hover = capturedHoverRegs[0].provider.provideHover(doc, new Position(0, 4));
+  const hoverMd = hover.contents[0].value;
+  assert(!UI_EMOJI_RE.test(hoverMd), `Hover MarkdownString has emoji: ${hoverMd}`);
+  for (const part of [
+    "[输入要求修改](command:dsAutocomplete.inlineEdit)",
+    "[优化代码](command:dsAutocomplete.inlineEditOptimize)",
+    "[找Bug并修复](command:dsAutocomplete.inlineEditFixBugs)",
+    "[生成注释](command:dsAutocomplete.generateComments)",
+    "[思考: Fast](command:dsAutocomplete.switchThinking)",
+  ]) {
+    assert(hoverMd.includes(part), `Hover MarkdownString missing ${part}`);
+  }
+
+  // promptInlineEditInstruction QuickPick & custom item "执行要求: ..."
+  quickPickHandler = (qp) => {
+    assert(!UI_EMOJI_RE.test(qp.title || ""));
+    assert(!UI_EMOJI_RE.test(qp.placeholder || ""));
+    for (const item of qp.items) {
+      assert(!UI_EMOJI_RE.test(item.label || ""), `preset QuickPick label has emoji: ${item.label}`);
+      assert(!UI_EMOJI_RE.test(item.description || ""), `preset QuickPick desc has emoji: ${item.description}`);
+    }
+    qp._type("提取公共方法");
+    assert.strictEqual(qp.items[0].label, "执行要求: 提取公共方法");
+    assert(!UI_EMOJI_RE.test(qp.items[0].label));
+    qp._cancel();
+  };
+  await commandHandlers["dsAutocomplete.inlineEdit"]();
+  assert.strictEqual(quickPickCreatedCount, 1);
+});
+
+test(S7, "S7-03", "package.json schema defines 5 chatThinking tiers (default 'fast') and editor/context switchThinking menu", () => {
+  const pkg = loadPkg();
+  const thinkProp = pkg.contributes.configuration.properties["dsAutocomplete.chatThinking"];
+  assert(thinkProp, "missing dsAutocomplete.chatThinking");
+  assert.deepStrictEqual(thinkProp.enum, ["fast", "low", "medium", "high", "max"]);
+  assert.strictEqual(thinkProp.default, "fast");
+  assert(Array.isArray(thinkProp.enumDescriptions) && thinkProp.enumDescriptions.length === 5);
+
+  const switchCmd = pkg.contributes.commands.find((c) => c.command === "dsAutocomplete.switchThinking");
+  assert(switchCmd, "missing dsAutocomplete.switchThinking command");
+  assert.strictEqual(switchCmd.title, "DS: 切换思考强度");
+
+  const ctxMenu = pkg.contributes.menus["editor/context"];
+  const switchMenu = ctxMenu.find((m) => m.command === "dsAutocomplete.switchThinking");
+  assert(switchMenu, "missing editor/context entry for dsAutocomplete.switchThinking");
+  assert.strictEqual(switchMenu.group, "1_dsAutocomplete@3");
+  assert.strictEqual(switchMenu.when, "!editorReadonly");
+});
+
+test(S7, "S7-04", "5 thinking tiers (fast/low/medium/high/max) send exact thinking, reasoning_effort & max_tokens via commentToCode & inlineEdit", async () => {
+  const tiers = [
+    { value: "fast", type: "disabled", effort: "none", maxTokens: 8000 },
+    { value: "low", type: "enabled", effort: "low", maxTokens: 12000 },
+    { value: "medium", type: "enabled", effort: "medium", maxTokens: 14000 },
+    { value: "high", type: "enabled", effort: "high", maxTokens: 16000 },
+    { value: "max", type: "enabled", effort: "max", maxTokens: 16000 },
+  ];
+
+  for (const t of tiers) {
+    // commentToCode path (uses thinkCfg.defaultMaxTokens when chatMaxTokens === 0)
+    resetUiState();
+    settings.commentToCode = true;
+    settings.multiLine = true;
+    settings.debounceMs = 10;
+    settings.chatMaxTokens = 0;
+    settings.chatThinking = t.value;
+    const cDoc = new FakeDocument(`// compute ${t.value} result\n    `, "java");
+    enqueueHandlers(makeChatSSE(["return 42;"]));
+    const items = await capturedInlineProvider.provideInlineCompletionItems(
+      cDoc,
+      new Position(1, 4),
+      { triggerKind: mockVscode.InlineCompletionTriggerKind.Automatic },
+      makeCancelToken()
+    );
+    assert(items && items.length === 1, `commentToCode produced no item for tier ${t.value}`);
+    assert.strictEqual(serverRequests.length, 1, `expected 1 request for commentToCode ${t.value}`);
+    assert.strictEqual(serverRequests[0].url, "/v1/chat/completions");
+    assert.deepStrictEqual(serverRequests[0].jsonBody.thinking, { type: t.type });
+    assert.strictEqual(serverRequests[0].jsonBody.reasoning_effort, t.effort);
+    assert.strictEqual(serverRequests[0].jsonBody.max_tokens, t.maxTokens);
+    await commandHandlers["dsAutocomplete.onAccept"]();
+
+    // inlineEdit path
+    resetUiState();
+    settings.chatThinking = t.value;
+    const eDoc = new FakeDocument("int v = 1;\n", "java");
+    const eEd = new FakeEditor(eDoc, new Selection(new Position(0, 0), new Position(0, 10)));
+    setActiveEditor(eEd);
+    enqueueHandlers(makeChatSSE(["int v = 2;"]));
+    await commandHandlers["dsAutocomplete.inlineEdit"]("set 2");
+    assert.strictEqual(serverRequests.length, 1, `expected 1 request for inlineEdit ${t.value}`);
+    assert.strictEqual(serverRequests[0].url, "/v1/chat/completions");
+    assert.deepStrictEqual(serverRequests[0].jsonBody.thinking, { type: t.type });
+    assert.strictEqual(serverRequests[0].jsonBody.reasoning_effort, t.effort);
+    assert.strictEqual(eDoc.text, "int v = 2;\n");
+  }
+});
+
+test(S7, "S7-05", "backward-compat aliases (undefined/'med'/'none'/'minimal'/'xhigh') map cleanly in commentToCode & inlineEdit", async () => {
+  const aliases = [
+    { raw: undefined, type: "disabled", effort: "none", maxTokens: 8000 },
+    { raw: "med", type: "disabled", effort: "none", maxTokens: 8000 },
+    { raw: "none", type: "disabled", effort: "none", maxTokens: 8000 },
+    { raw: "minimal", type: "enabled", effort: "low", maxTokens: 12000 },
+    { raw: "xhigh", type: "enabled", effort: "high", maxTokens: 16000 },
+  ];
+
+  for (const a of aliases) {
+    resetUiState();
+    settings.commentToCode = true;
+    settings.multiLine = true;
+    settings.debounceMs = 10;
+    settings.chatMaxTokens = 0;
+    settings.chatThinking = a.raw;
+    const label = a.raw === undefined ? "undef" : a.raw;
+    const cDoc = new FakeDocument(`// alias ${label} impl\n    `, "java");
+    enqueueHandlers(makeChatSSE(["return 7;"]));
+    const items = await capturedInlineProvider.provideInlineCompletionItems(
+      cDoc,
+      new Position(1, 4),
+      { triggerKind: mockVscode.InlineCompletionTriggerKind.Automatic },
+      makeCancelToken()
+    );
+    assert(items && items.length === 1, `commentToCode failed for alias ${label}`);
+    assert.strictEqual(serverRequests.length, 1);
+    assert.deepStrictEqual(serverRequests[0].jsonBody.thinking, { type: a.type });
+    assert.strictEqual(serverRequests[0].jsonBody.reasoning_effort, a.effort);
+    assert.strictEqual(serverRequests[0].jsonBody.max_tokens, a.maxTokens);
+    await commandHandlers["dsAutocomplete.onAccept"]();
+
+    resetUiState();
+    settings.chatThinking = a.raw;
+    const eDoc = new FakeDocument("int x = 1;\n", "java");
+    const eEd = new FakeEditor(eDoc, new Selection(new Position(0, 0), new Position(0, 10)));
+    setActiveEditor(eEd);
+    enqueueHandlers(makeChatSSE(["int x = 9;"]));
+    await commandHandlers["dsAutocomplete.inlineEdit"]("set 9");
+    assert.strictEqual(serverRequests.length, 1);
+    assert.deepStrictEqual(serverRequests[0].jsonBody.thinking, { type: a.type });
+    assert.strictEqual(serverRequests[0].jsonBody.reasoning_effort, a.effort);
+  }
+});
+
+test(S7, "S7-06", "Chat-FIM (/v1 inline completion) ALWAYS sends thinking: disabled & reasoning_effort: 'none' even when chatThinking is 'high' or 'max'", async () => {
+  for (const tier of ["high", "max"]) {
+    resetUiState();
+    settings.apiBase = serverBaseUrl + "/v1";
+    settings.commentToCode = false;
+    settings.debounceMs = 10;
+    settings.chatThinking = tier;
+    const doc = new FakeDocument(`public class Demo_${tier} {\n    int v_${tier} = `, "java");
+    enqueueHandlers(makeChatSSE(["123;\n}"]));
+    const items = await capturedInlineProvider.provideInlineCompletionItems(
+      doc,
+      new Position(1, `    int v_${tier} = `.length),
+      { triggerKind: mockVscode.InlineCompletionTriggerKind.Automatic },
+      makeCancelToken()
+    );
+    assert(items && items.length === 1, `Chat-FIM returned no item when chatThinking=${tier}`);
+    assert.strictEqual(serverRequests.length, 1);
+    assert.strictEqual(serverRequests[0].url, "/v1/chat/completions");
+    assert(serverRequests[0].jsonBody.messages[1].content.includes("<CURSOR>"), "expected Chat-FIM <CURSOR> prompt");
+    assert.deepStrictEqual(serverRequests[0].jsonBody.thinking, { type: "disabled" });
+    assert.strictEqual(serverRequests[0].jsonBody.reasoning_effort, "none");
+    await commandHandlers["dsAutocomplete.onAccept"]();
+  }
+});
+
+test(S7, "S7-07", "switchThinking updates settings.chatThinking, statusBarText, refreshes active selection hint, and updates HoverProvider", async () => {
+  resetUiState();
+  settings.model = "deepseek-v4.1-flash";
+  settings.chatThinking = "fast";
+  fireConfigChange("dsAutocomplete.model", "dsAutocomplete.chatThinking");
+  assert.strictEqual(statusBarText, "$(symbol-text) DS V4.1 Flash · Fast");
+
+  const doc = new FakeDocument("int sum(int a, int b) {\n    return a + b;\n}\n", "java");
+  const ed = new FakeEditor(doc, new Selection(new Position(0, 0), new Position(2, 1)));
+  setActiveEditor(ed);
+  fireSelectionChange(ed);
+  await sleep(190);
+  const deco = getSelectionHintDeco();
+  assert(deco && ed._decorations.get(deco).length === 1);
+  const hoverProvider = capturedHoverRegs[0].provider;
+  assert(hoverProvider.provideHover(doc, new Position(1, 6)).contents[0].value.includes("[思考: Fast](command:dsAutocomplete.switchThinking)"));
+
+  const logsBefore = ed.decorationLog.length;
+  showQuickPickHandler = (items, opts) => {
+    assert.deepStrictEqual(items.map((i) => i.value), ["fast", "low", "medium", "high", "max"]);
+    assert(items[0].description.startsWith("当前 · "));
+    assert(opts && opts.placeHolder && opts.placeHolder.includes("Fast (极速)"));
+    for (const item of items) {
+      assert(!UI_EMOJI_RE.test(item.label) && !UI_EMOJI_RE.test(item.description));
+    }
+    return items.find((i) => i.value === "high");
+  };
+  await commandHandlers["dsAutocomplete.switchThinking"]();
+
+  assert.strictEqual(settings.chatThinking, "high");
+  assert.strictEqual(statusBarText, "$(symbol-text) DS V4.1 Flash · High");
+  assert(statusBarTooltip.includes("High (深度)"));
+  assert(!UI_EMOJI_RE.test(statusBarText) && !UI_EMOJI_RE.test(statusBarTooltip));
+  assert(infoMessages.some((m) => m.msg.includes("High (深度)") && !UI_EMOJI_RE.test(m.msg)));
+
+  await sleep(100);
+  assert(ed.decorationLog.length > logsBefore, "active selection hint must refresh after switching thinking level");
+  const updatedHover = hoverProvider.provideHover(doc, new Position(1, 6)).contents[0].value;
+  assert(updatedHover.includes("[思考: High](command:dsAutocomplete.switchThinking)"), `expected updated hover link, got: ${updatedHover}`);
+
+  // Cancelling switchThinking keeps settings untouched
+  showQuickPickHandler = () => null;
+  await commandHandlers["dsAutocomplete.switchThinking"]();
+  assert.strictEqual(settings.chatThinking, "high");
+});
+
+test(S7, "S7-08", "switchModel handles thinking items, model items, and vendor-prefixed models (workbuddy-ai/deepseek-v4.1-flash) cleanly", async () => {
+  resetUiState();
+  settings.model = "workbuddy-ai/deepseek-v4.1-flash";
+  settings.chatThinking = "fast";
+  fireConfigChange("dsAutocomplete.model", "dsAutocomplete.chatThinking");
+  assert.strictEqual(statusBarText, "$(symbol-text) DS V4.1 Flash · Fast");
+
+  const doc = new FakeDocument("int x = 1;\n", "java");
+  const ed = new FakeEditor(doc, new Selection(new Position(0, 0), new Position(0, 10)));
+  setActiveEditor(ed);
+  fireSelectionChange(ed);
+  await sleep(190);
+  const logsBefore = ed.decorationLog.length;
+
+  // 1) Pick a thinking item inside switchModel
+  showQuickPickHandler = (items) => {
+    const seps = items.filter((i) => i.kind === mockVscode.QuickPickItemKind.Separator);
+    assert.strictEqual(seps.length, 2, "expected 2 QuickPickItemKind.Separator items");
+    const thinkItems = items.filter((i) => i.kind === "thinking");
+    const modelItems = items.filter((i) => i.kind === "model");
+    assert.deepStrictEqual(thinkItems.map((i) => i.value), ["fast", "low", "medium", "high", "max"]);
+    assert.strictEqual(modelItems.length, 4, "vendor-prefixed known model should match built-in without duplicate custom entry");
+    assert(modelItems[0].description.startsWith("当前 · "), "vendor-prefixed model should be marked current");
+    for (const it of items) {
+      assert(!UI_EMOJI_RE.test(it.label || "") && !UI_EMOJI_RE.test(it.description || ""));
+    }
+    return thinkItems.find((i) => i.value === "max");
+  };
+  await commandHandlers["dsAutocomplete.switchModel"]();
+  assert.strictEqual(settings.chatThinking, "max");
+  assert.strictEqual(settings.model, "workbuddy-ai/deepseek-v4.1-flash");
+  assert.strictEqual(statusBarText, "$(symbol-text) DS V4.1 Flash · Max");
+  await sleep(100);
+  assert(ed.decorationLog.length > logsBefore, "selection hint should refresh when switching thinking via switchModel");
+  assert(
+    capturedHoverRegs[0].provider.provideHover(doc, new Position(0, 3)).contents[0].value.includes("[思考: Max](command:dsAutocomplete.switchThinking)")
+  );
+
+  // 2) Pick a model item inside switchModel
+  showQuickPickHandler = (items) => items.find((i) => i.kind === "model" && i.value === "deepseek-v4-pro");
+  await commandHandlers["dsAutocomplete.switchModel"]();
+  assert.strictEqual(settings.model, "deepseek-v4-pro");
+  assert.strictEqual(statusBarText, "$(symbol-text) DS V4 Pro · Max");
+  assert(infoMessages.some((m) => m.msg === "DS Autocomplete → DeepSeek V4 Pro"));
+
+  // 3) Unlisted vendor-prefixed custom model appears cleanly in switchModel and can switch back
+  settings.model = "custom-proxy/my-model";
+  fireConfigChange("dsAutocomplete.model");
+  assert.strictEqual(statusBarText, "$(symbol-text) DS custom-proxy/my-model · Max");
+  showQuickPickHandler = (items) => {
+    const modelItems = items.filter((i) => i.kind === "model");
+    assert.strictEqual(modelItems.length, 5);
+    assert.strictEqual(modelItems[0].value, "custom-proxy/my-model");
+    assert.strictEqual(modelItems[0].description, "当前自定义模型");
+    return modelItems.find((i) => i.value === "deepseek-v4.1-flash");
+  };
+  await commandHandlers["dsAutocomplete.switchModel"]();
+  assert.strictEqual(settings.model, "deepseek-v4.1-flash");
+  assert.strictEqual(statusBarText, "$(symbol-text) DS V4.1 Flash · Max");
 });
 
 // ── Main Runner ─────────────────────────────────────────────────────────────

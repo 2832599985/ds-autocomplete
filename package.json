@@ -180,22 +180,28 @@
         "dsAutocomplete.chatThinking": {
           "type": "string",
           "enum": [
-            "med",
+            "fast",
+            "low",
+            "medium",
+            "high",
             "max"
           ],
           "enumDescriptions": [
-            "关闭思考 — comment-to-code 秒出, 不为看不见的推理烧 token (默认 8000 max_tokens)",
-            "开启思考 — 复杂注释生成质量更高, 慢几秒 (默认 16000 max_tokens 补偿推理消耗)"
+            "Fast (极速) — 关闭思考，0 推理延迟，最省 token（默认）",
+            "Low (轻量) — 简短快速思考，兼顾速度与准确率",
+            "Medium (中等) — 均衡思考强度，适合常规代码修改与生成注释",
+            "High (深度) — 高强度深度推理，适合复杂重构与排查隐蔽 Bug",
+            "Max (极限) — 最高强度推理，适合疑难算法与复杂多步逻辑"
           ],
-          "default": "med",
-          "description": "思考强度(仅作用于 comment-to-code chat 路径; FIM 补全端点实测免疫 thinking 参数)"
+          "default": "fast",
+          "description": "AI 思考强度（作用于 AI 修改选中代码、生成注释、注释转代码、全局编辑预测；行内打字 FIM 补全始终保持极速不思考）"
         },
         "dsAutocomplete.chatMaxTokens": {
           "type": "number",
           "default": 0,
           "minimum": 0,
           "maximum": 128000,
-          "description": "comment-to-code 输出上限覆盖。0=自动(med 8000 / max 16000)。max_tokens 是上限不是消费,短回答只花几个 token;实测官方 API 接受 40000"
+          "description": "comment-to-code / Chat 输出上限覆盖。0=自动(fast 8000 / low 12000 / medium 14000 / high 16000 / max 16000)。max_tokens 是上限不是消费，短回答只花几个 token；实测官方 API 接受 40000"
         },
         "dsAutocomplete.chainedTab": {
           "type": "boolean",
@@ -238,23 +244,27 @@
       },
       {
         "command": "dsAutocomplete.inlineEdit",
-        "title": "DS: ✨ AI 修改选中代码…"
+        "title": "DS: AI 修改选中代码…"
       },
       {
         "command": "dsAutocomplete.inlineEditOptimize",
-        "title": "DS: ⚡ 优化选中代码"
+        "title": "DS: 优化选中代码"
       },
       {
         "command": "dsAutocomplete.inlineEditFixBugs",
-        "title": "DS: 🐛 找出并修复选中代码 Bug"
+        "title": "DS: 找出并修复选中代码 Bug"
       },
       {
         "command": "dsAutocomplete.generateComments",
-        "title": "DS: 📝 为选中代码生成注释"
+        "title": "DS: 为选中代码生成注释"
       },
       {
         "command": "dsAutocomplete.generateFileComments",
-        "title": "DS: 📝 为当前文件生成注释"
+        "title": "DS: 为当前文件生成注释"
+      },
+      {
+        "command": "dsAutocomplete.switchThinking",
+        "title": "DS: 切换思考强度"
       }
     ],
     "keybindings": [
@@ -288,17 +298,22 @@
         {
           "command": "dsAutocomplete.inlineEdit",
           "when": "editorHasSelection && !editorReadonly",
-          "group": "1_modification@1"
+          "group": "1_dsAutocomplete@1"
         },
         {
           "command": "dsAutocomplete.generateComments",
           "when": "editorHasSelection && !editorReadonly",
-          "group": "1_modification@2"
+          "group": "1_dsAutocomplete@2"
         },
         {
           "command": "dsAutocomplete.generateFileComments",
           "when": "!editorHasSelection && !editorReadonly",
-          "group": "1_modification@1"
+          "group": "1_dsAutocomplete@1"
+        },
+        {
+          "command": "dsAutocomplete.switchThinking",
+          "when": "!editorReadonly",
+          "group": "1_dsAutocomplete@3"
         }
       ]
     }
