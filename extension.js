@@ -1986,12 +1986,21 @@ function requestCommentToCode(document, position, cancelToken) {
 // opts.jsonMode: 加 response_format json_object(官方要求 prompt 含 "json")
 // ══════════════════════════════════════════════════════════════════════
 function requestChat(systemMsg, userMsg, cancelToken, opts = {}) {
+  if (cancelToken && cancelToken.isCancellationRequested) return Promise.resolve(null);
   const cfg = config();
   const key = cfg.get("apiKey");
   if (!key) return Promise.reject(new Error("No API key"));
 
   const thinkMax = cfg.get("chatThinking") === "max";
   const chatBudget = cfg.get("chatMaxTokens") || (thinkMax ? 16000 : 8000);
+  const maxTokens = (typeof opts.maxTokens === "number" && opts.maxTokens > 0)
+    ? opts.maxTokens
+    : chatBudget;
+  const disableStop = !!opts.disableStop;
+  const timeoutMs = (typeof opts.timeoutMs === "number" && opts.timeoutMs > 0)
+    ? opts.timeoutMs
+    : cfg.get("requestTimeoutMs");
+
   const bodyObj = {
     model: cfg.get("model"),
     messages: [
@@ -1999,11 +2008,11 @@ function requestChat(systemMsg, userMsg, cancelToken, opts = {}) {
       { role: "user", content: userMsg },
     ],
     stream: true,
-    max_tokens: chatBudget,
+    max_tokens: maxTokens,
     temperature: 0,
-    stop: ["\n\n\n"],
     thinking: { type: thinkMax ? "enabled" : "disabled" },
   };
+  if (!disableStop) bodyObj.stop = ["\n\n\n"];
   if (opts.jsonMode) bodyObj.response_format = { type: "json_object" };
   const body = JSON.stringify(bodyObj);
 
@@ -2039,7 +2048,7 @@ function requestChat(systemMsg, userMsg, cancelToken, opts = {}) {
         const delta = j.choices?.[0]?.delta?.content ?? "";
         accumulated += delta;
         // Stop at a natural break — 并掐断流, 不让服务端白白继续生成
-        if (accumulated.includes("\n\n\n")) {
+        if (!disableStop && accumulated.includes("\n\n\n")) {
           req.destroy();
           finish(accumulated.replace(/\n\n\n.*$/s, ""), false);
           return true;
@@ -2060,7 +2069,7 @@ function requestChat(systemMsg, userMsg, cancelToken, opts = {}) {
           "Content-Length": Buffer.byteLength(body),
           Accept: "text/event-stream",
         },
-        timeout: cfg.get("requestTimeoutMs"),
+        timeout: timeoutMs,
       },
       (res) => {
         const ctype = String((res.headers && res.headers["content-type"]) || "").toLowerCase();
@@ -2264,6 +2273,1414 @@ old 必须逐字存在于文件(含缩进),可以跨行;没有值得预测的修
     log(`失败: ${e.message}`);
     showStatus("DS: 预测失败 " + String(e.message).slice(0, 40), "$(error)", 6000);
   }
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// 选中代码行尾提示 + AI 行内编辑 (Cursor Cmd+K 同款) + 右键生成注释
+// ══════════════════════════════════════════════════════════════════════
+
+let _selectionHintDecoration = null;
+let _appliedFlashDecoration = null;
+let _selectionHintTimer = null;
+let _appliedFlashTimer = null;
+let _hoverProviderActive = false;
+let _activeHintTarget = null;
+
+function comparePos(a, b) {
+  if (a.line !== b.line) return a.line - b.line;
+  return a.character - b.character;
+}
+
+function getSelectionBounds(selection) {
+  if (!selection) return null;
+  if (selection.isEmpty === true) return null;
+  let start = selection.start;
+  let end = selection.end;
+  if (!start || !end) {
+    if (selection.anchor && selection.active) {
+      if (comparePos(selection.anchor, selection.active) <= 0) {
+        start = selection.anchor;
+        end = selection.active;
+      } else {
+        start = selection.active;
+        end = selection.anchor;
+      }
+    } else {
+      return null;
+    }
+  }
+  if (comparePos(start, end) === 0) return null;
+  return { start, end };
+}
+
+function normalizeTrimmedSelection(document, selection) {
+  const bounds = getSelectionBounds(selection);
+  if (!bounds) return null;
+  let { start, end } = bounds;
+  if (end.character === 0 && end.line > start.line) {
+    const prevLine = end.line - 1;
+    end = new vscode.Position(prevLine, safeLineAt(document, prevLine).text.length);
+  }
+  return { start, end };
+}
+
+function isEditorReadonly(editor) {
+  if (!editor || !editor.document) return true;
+  const doc = editor.document;
+  if (doc.isReadonly === true || editor.readOnly === true) return true;
+  const scheme = doc.uri && doc.uri.scheme;
+  if (scheme) {
+    if (scheme === "output" || scheme === "git" || scheme === "debug" || scheme === "vscode-scm") return true;
+    try {
+      if (vscode.workspace && vscode.workspace.fs && typeof vscode.workspace.fs.isWritableFileSystem === "function") {
+        if (vscode.workspace.fs.isWritableFileSystem(scheme) === false) return true;
+      }
+    } catch {}
+  }
+  return false;
+}
+
+function getSelectionHintDecoration() {
+  if (_selectionHintDecoration) return _selectionHintDecoration;
+  if (typeof vscode.window.createTextEditorDecorationType !== "function") return null;
+  const color = typeof vscode.ThemeColor === "function"
+    ? new vscode.ThemeColor("editorCodeLens.foreground")
+    : "#88888888";
+  _selectionHintDecoration = vscode.window.createTextEditorDecorationType({
+    isWholeLine: false,
+    after: {
+      color,
+      fontStyle: "italic",
+      margin: "0 0 0 12px",
+    },
+  });
+  return _selectionHintDecoration;
+}
+
+function getAppliedFlashDecoration() {
+  if (_appliedFlashDecoration) return _appliedFlashDecoration;
+  if (typeof vscode.window.createTextEditorDecorationType !== "function") return null;
+  _appliedFlashDecoration = vscode.window.createTextEditorDecorationType({
+    backgroundColor: "rgba(46, 160, 67, 0.16)",
+    isWholeLine: true,
+  });
+  return _appliedFlashDecoration;
+}
+
+function clearSelectionHint(editor) {
+  if (_selectionHintTimer) {
+    clearTimeout(_selectionHintTimer);
+    _selectionHintTimer = null;
+  }
+  if (_activeHintTarget &&
+      (!editor || !editor.document || !editor.document.uri ||
+       editor.document.uri.toString() === _activeHintTarget.docUri)) {
+    _activeHintTarget = null;
+  }
+  if (!_selectionHintDecoration) return;
+  const targets = editor
+    ? [editor]
+    : (Array.isArray(vscode.window.visibleTextEditors)
+        ? vscode.window.visibleTextEditors
+        : (vscode.window.activeTextEditor ? [vscode.window.activeTextEditor] : []));
+  for (const ed of targets) {
+    if (ed && typeof ed.setDecorations === "function") {
+      try { ed.setDecorations(_selectionHintDecoration, []); } catch {}
+    }
+  }
+}
+
+function buildSelectionActionMarkdown() {
+  if (typeof vscode.MarkdownString !== "function") return null;
+  const md = new vscode.MarkdownString(
+    "[✨ 输入要求修改](command:dsAutocomplete.inlineEdit) · " +
+    "[⚡ 优化代码](command:dsAutocomplete.inlineEditOptimize) · " +
+    "[🐛 找Bug并修复](command:dsAutocomplete.inlineEditFixBugs) · " +
+    "[📝 生成注释](command:dsAutocomplete.generateComments)"
+  );
+  md.isTrusted = true;
+  return md;
+}
+
+function pickVisibleHintLine(editor, curNorm) {
+  const selStart = curNorm.start.line;
+  const selEnd = curNorm.end.line;
+  const activeLine = editor && editor.selection && editor.selection.active
+    ? editor.selection.active.line
+    : selStart;
+  const clampedActive = Math.max(selStart, Math.min(selEnd, activeLine));
+
+  const rawVis = editor && Array.isArray(editor.visibleRanges) && editor.visibleRanges.length > 0
+    ? editor.visibleRanges
+    : null;
+  const visRanges = rawVis
+    ? rawVis.filter((vr) => vr && vr.start && vr.end && typeof vr.start.line === "number" && typeof vr.end.line === "number")
+    : null;
+  if (!visRanges || visRanges.length === 0) return clampedActive;
+
+  let bestVr = null;
+  let bestOverlap = 0;
+  for (const vr of visRanges) {
+    const overlapLines = Math.min(selEnd, vr.end.line) - Math.max(selStart, vr.start.line) + 1;
+    if (overlapLines > bestOverlap) {
+      bestOverlap = overlapLines;
+      bestVr = vr;
+    }
+  }
+  if (!bestVr) {
+    let bestDist = Infinity;
+    for (const vr of visRanges) {
+      const dist = selEnd < vr.start.line
+        ? vr.start.line - selEnd
+        : (selStart > vr.end.line ? selStart - vr.end.line : 0);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestVr = vr;
+      }
+    }
+  }
+
+  const pad = (bestVr.end.line - bestVr.start.line >= 4) ? 1 : 0;
+  const innerStart = bestVr.start.line + pad;
+  const innerEnd = bestVr.end.line - pad;
+  const ovStart = Math.max(selStart, innerStart);
+  const ovEnd = Math.min(selEnd, innerEnd);
+
+  if (ovStart > ovEnd) {
+    return selEnd < bestVr.start.line ? selEnd : selStart;
+  }
+
+  if (selEnd - selStart <= 4 && clampedActive >= ovStart && clampedActive <= ovEnd) {
+    return clampedActive;
+  }
+
+  const center = Math.floor((ovStart + ovEnd) / 2);
+  const offsets = [0, -1, 1, -2, 2, -3, 3, -4, 4];
+  let firstNonEmpty = null;
+  for (const d of offsets) {
+    const cand = Math.max(ovStart, Math.min(ovEnd, center + d));
+    const txt = safeLineAt(editor.document, cand).text;
+    if (txt.trim().length > 0) {
+      if (txt.length <= 100) return cand;
+      if (firstNonEmpty === null) firstNonEmpty = cand;
+    }
+  }
+  return firstNonEmpty !== null ? firstNonEmpty : center;
+}
+
+function scheduleSelectionHint(editor, delayMs = 150) {
+  if (_selectionHintTimer) {
+    clearTimeout(_selectionHintTimer);
+    _selectionHintTimer = null;
+  }
+  const cfg = config();
+  if (cfg.get("selectionHint") === false) { clearSelectionHint(editor); return; }
+  if (!editor || !editor.document || isEditorReadonly(editor)) { clearSelectionHint(editor); return; }
+  const disabled = cfg.get("disabledLanguages") || [];
+  if (disabled.includes(editor.document.languageId)) { clearSelectionHint(editor); return; }
+  const norm = normalizeTrimmedSelection(editor.document, editor.selection);
+  if (!norm) { clearSelectionHint(editor); return; }
+  if (typeof vscode.window.createTextEditorDecorationType !== "function" ||
+      typeof editor.setDecorations !== "function") {
+    return;
+  }
+  const waitMs = (typeof delayMs === "number" && Number.isFinite(delayMs) && delayMs >= 0) ? delayMs : 150;
+  const docUri = editor.document.uri ? editor.document.uri.toString() : "";
+  const docVersion = editor.document.version;
+  _selectionHintTimer = setTimeout(() => {
+    _selectionHintTimer = null;
+    const curEditor = vscode.window.activeTextEditor || editor;
+    if (!curEditor || !curEditor.document) { clearSelectionHint(editor); return; }
+    if (docUri && curEditor.document.uri && curEditor.document.uri.toString() !== docUri) {
+      clearSelectionHint(editor);
+      return;
+    }
+    if (curEditor.document.version !== docVersion) return;
+    const curCfg = config();
+    if (curCfg.get("selectionHint") === false || isEditorReadonly(curEditor)) {
+      clearSelectionHint(curEditor);
+      return;
+    }
+    const curDisabled = curCfg.get("disabledLanguages") || [];
+    if (curDisabled.includes(curEditor.document.languageId)) {
+      clearSelectionHint(curEditor);
+      return;
+    }
+    const curNorm = normalizeTrimmedSelection(curEditor.document, curEditor.selection);
+    if (!curNorm) { clearSelectionHint(curEditor); return; }
+    const deco = getSelectionHintDecoration();
+    if (!deco || typeof curEditor.setDecorations !== "function") return;
+
+    const hintLine = pickVisibleHintLine(curEditor, curNorm);
+    const lineLen = safeLineAt(curEditor.document, hintLine).text.length;
+    const eolPos = new vscode.Position(hintLine, lineLen);
+    const decOpt = {
+      range: new vscode.Range(eolPos, eolPos),
+      renderOptions: {
+        after: {
+          contentText: "  ✨ AI 修改 (Ctrl+Alt+K) · 右键生成注释",
+        },
+      },
+    };
+    if (!_hoverProviderActive) {
+      const md = buildSelectionActionMarkdown();
+      if (md) decOpt.hoverMessage = md;
+    }
+    try {
+      curEditor.setDecorations(deco, [decOpt]);
+      _activeHintTarget = {
+        docUri: curEditor.document.uri ? curEditor.document.uri.toString() : "",
+        line: hintLine,
+        character: lineLen,
+      };
+    } catch {}
+  }, waitMs);
+}
+
+function flashAppliedRange(editor, range) {
+  if (_appliedFlashTimer) {
+    clearTimeout(_appliedFlashTimer);
+    _appliedFlashTimer = null;
+  }
+  const deco = getAppliedFlashDecoration();
+  if (!deco || !editor || typeof editor.setDecorations !== "function") return;
+  try {
+    editor.setDecorations(deco, [range]);
+    _appliedFlashTimer = setTimeout(() => {
+      _appliedFlashTimer = null;
+      try { editor.setDecorations(deco, []); } catch {}
+    }, 900);
+  } catch {}
+}
+
+async function withProgressHelper(title, task) {
+  if (typeof vscode.window.withProgress === "function") {
+    const location = (vscode.ProgressLocation && vscode.ProgressLocation.Notification) || 15;
+    return vscode.window.withProgress(
+      { location, title, cancellable: true },
+      (_progress, token) => task(token)
+    );
+  }
+  return task(null);
+}
+
+function isTransformCommentLine(trimmed) {
+  return (
+    trimmed.startsWith("//") ||
+    trimmed.startsWith("/*") ||
+    trimmed.startsWith("*") ||
+    trimmed.startsWith("#") ||
+    trimmed.startsWith("--") ||
+    trimmed.startsWith('"""') ||
+    trimmed.startsWith("'''")
+  );
+}
+
+function cleanTransformOutput(raw, document, editRange, selectedText, isBlockSelection) {
+  let out = String(raw || "")
+    .replace(/\r\n?/g, "\n")
+    .replace(RE_DSML_TAIL, "")
+    .replace(RE_CURSOR_TAG, "")
+    .replace(RE_FIM_END, "")
+    .replace(RE_FIM_BEGIN, "")
+    .replace(RE_FIM_HOLE, "")
+    .replace(RE_EOS, "")
+    .replace(RE_EOF, "");
+
+  const stripWrapperTags = (s) =>
+    s
+      .replace(/^\s*<\/?(?:SELECTED_CODE|TARGET_CODE)>\s*\n?/i, "")
+      .replace(/\n?\s*<\/(?:SELECTED_CODE|TARGET_CODE)>\s*$/i, "");
+
+  out = stripWrapperTags(out);
+
+  const trimmedForFence = out.trim();
+  const singleFence = trimmedForFence.match(/^```[^\n]*\n([\s\S]*?)\n?```$/);
+  if (singleFence) {
+    out = singleFence[1];
+  } else {
+    const lines = out.split("\n");
+    while (lines.length && /^\s*```[A-Za-z0-9_+-]*\s*$/.test(lines[0])) lines.shift();
+    while (lines.length && /^\s*```\s*$/.test(lines[lines.length - 1])) lines.pop();
+    if (!document || document.languageId !== "markdown") {
+      out = lines.filter((l) => !/^\s*```[A-Za-z0-9_+-]*\s*$/.test(l)).join("\n");
+    } else {
+      out = lines.join("\n");
+    }
+  }
+
+  out = stripWrapperTags(out);
+
+  const selNorm = String(selectedText || "").replace(/\r\n?/g, "\n");
+  if (!selNorm.startsWith("\n")) out = out.replace(/^\n+/, "");
+  if (!selNorm.endsWith("\n")) out = out.replace(/\n+$/, "");
+
+  if (!isBlockSelection && document && editRange && editRange.end) {
+    const afterOnLine = safeLineAt(document, editRange.end.line).text.slice(editRange.end.character);
+    if (afterOnLine.trim().length > 0 && out.trim()) {
+      const outLines = out.split("\n");
+      const lastIdx = outLines.length - 1;
+      outLines[lastIdx] = stripTrailingLineComment(outLines[lastIdx], document.languageId);
+      out = outLines.join("\n").trimEnd();
+    }
+  }
+
+  if (isBlockSelection && out.trim()) {
+    const selLines = selNorm.split("\n");
+    const origFirstLine = selLines.find((l) => l.trim().length > 0) || "";
+    const origIndent = (origFirstLine.match(/^[ \t]*/) || [""])[0];
+    const origFirstTrim = origFirstLine.trim();
+
+    const outLines = out.split("\n");
+    const outFirstIdx = outLines.findIndex((l) => l.trim().length > 0);
+    if (origIndent && outFirstIdx >= 0) {
+      const outIndent = (outLines[outFirstIdx].match(/^[ \t]*/) || [""])[0];
+      const nonEmptyIdxs = [];
+      for (let k = 0; k < outLines.length; k++) {
+        if (outLines[k].trim().length > 0) nonEmptyIdxs.push(k);
+      }
+      if (outIndent === "") {
+        const matchIdx = origFirstTrim
+          ? nonEmptyIdxs.find((idx) => idx > outFirstIdx && outLines[idx].trim() === origFirstTrim && outLines[idx].startsWith(origIndent))
+          : -1;
+        const onlyLeadingCommentsBeforeMatch =
+          matchIdx !== undefined &&
+          matchIdx > outFirstIdx &&
+          nonEmptyIdxs.filter((idx) => idx < matchIdx).every((idx) => isTransformCommentLine(outLines[idx].trim()));
+
+        if (onlyLeadingCommentsBeforeMatch) {
+          for (const idx of nonEmptyIdxs) {
+            if (idx < matchIdx && !outLines[idx].startsWith(origIndent)) {
+              outLines[idx] = origIndent + outLines[idx];
+            }
+          }
+        } else {
+          for (const idx of nonEmptyIdxs) {
+            outLines[idx] = origIndent + outLines[idx];
+          }
+        }
+        out = outLines.join("\n");
+      } else if (
+        outIndent.startsWith(origIndent + origIndent) &&
+        nonEmptyIdxs.every((idx) => outLines[idx].startsWith(origIndent))
+      ) {
+        for (const idx of nonEmptyIdxs) {
+          outLines[idx] = outLines[idx].slice(origIndent.length);
+        }
+        out = outLines.join("\n");
+      }
+    }
+  }
+
+  const isCrlf =
+    document && (
+      document.eol === "\r\n" ||
+      (vscode.EndOfLine && document.eol === vscode.EndOfLine.CRLF) ||
+      (typeof document.getText === "function" && document.getText().includes("\r\n"))
+    );
+  if (isCrlf) {
+    out = out.replace(/\n/g, "\r\n");
+  }
+  return out;
+}
+
+async function promptInlineEditInstruction() {
+  const placeholder = "输入修改要求（例如：优化这段代码 / 找出并修复 bug / 补充边界检查）";
+  if (typeof vscode.window.createQuickPick === "function") {
+    const presetItems = [
+      { label: "优化这段代码", description: "提升可读性与性能，保持行为不变" },
+      { label: "找出这段代码里的 Bug 并修复", description: "定位潜在缺陷并直接修复" },
+      { label: "重构并简化逻辑", description: "减少冗余与嵌套，保持接口兼容" },
+      { label: "补充边界校验与异常处理", description: "防御空值、越界与异常情况" },
+    ];
+    return new Promise((resolve) => {
+      const qp = vscode.window.createQuickPick();
+      let settled = false;
+      const done = (val) => {
+        if (settled) return;
+        settled = true;
+        try { qp.hide(); } catch {}
+        try { qp.dispose(); } catch {}
+        resolve(val && String(val).trim() ? String(val).trim() : null);
+      };
+      qp.title = "DS: AI 修改选中代码";
+      qp.placeholder = placeholder;
+      qp.ignoreFocusOut = true;
+      qp.items = presetItems;
+      if (typeof qp.onDidChangeValue === "function") {
+        qp.onDidChangeValue((val) => {
+          if (val && val.trim()) {
+            const customItem = { label: "✨ 执行要求: " + val, _custom: val, alwaysShow: true };
+            qp.items = [customItem, ...presetItems];
+            qp.activeItems = [customItem];
+          } else {
+            qp.items = presetItems;
+          }
+        });
+      }
+      if (typeof qp.onDidAccept === "function") {
+        qp.onDidAccept(() => {
+          const picked = (qp.selectedItems && qp.selectedItems[0]) || (qp.activeItems && qp.activeItems[0]);
+          if (picked && picked._custom !== undefined) done(picked._custom);
+          else if (qp.value && qp.value.trim()) done(qp.value);
+          else if (picked) done(picked.label);
+          else done(null);
+        });
+      }
+      if (typeof qp.onDidHide === "function") {
+        qp.onDidHide(() => done(null));
+      }
+      qp.show();
+    });
+  }
+  if (typeof vscode.window.showInputBox === "function") {
+    const val = await vscode.window.showInputBox({
+      prompt: "DS: AI 修改选中代码",
+      placeHolder: placeholder,
+      ignoreFocusOut: true,
+    });
+    return val && val.trim() ? val.trim() : null;
+  }
+  return null;
+}
+
+async function applyTransformEdit(editor, targetRange, originalText, finalCode, successStatus, conflictMsg) {
+  const document = editor.document;
+  if (document.getText(targetRange) !== originalText) {
+    updateStatusBarModel();
+    vscode.window.showWarningMessage(conflictMsg);
+    return false;
+  }
+
+  _lastSuggestion = null;
+  _ghostAnchor = null;
+  _pendingNextEdit = null;
+  _pendingRemainder = null;
+
+  _partialAcceptInFlight = true;
+  let applied = false;
+  try {
+    applied = await editor.edit((eb) => eb.replace(targetRange, finalCode));
+  } finally {
+    _partialAcceptInFlight = false;
+  }
+
+  if (applied) {
+    const lineCount = finalCode.replace(/\r\n?/g, "\n").split("\n").length;
+    const flashEndLine = targetRange.start.line + lineCount - 1;
+    const flashRange = new vscode.Range(
+      new vscode.Position(targetRange.start.line, 0),
+      new vscode.Position(flashEndLine, safeLineAt(document, flashEndLine).text.length)
+    );
+    flashAppliedRange(editor, flashRange);
+    clearSelectionHint(editor);
+    showStatus(successStatus, "$(check)", 4000);
+    return true;
+  }
+  updateStatusBarModel();
+  return false;
+}
+
+async function inlineEditCommand(presetInstruction) {
+  const editor = vscode.window.activeTextEditor;
+  if (!editor || !editor.document) {
+    vscode.window.showInformationMessage("DS: 请先选中需要修改的代码片段");
+    return;
+  }
+  if (isEditorReadonly(editor)) {
+    vscode.window.showInformationMessage("DS: 当前文档为只读，无法修改");
+    return;
+  }
+  const document = editor.document;
+  const norm = normalizeTrimmedSelection(document, editor.selection);
+  if (!norm) {
+    vscode.window.showInformationMessage("DS: 请先选中需要修改的代码片段");
+    return;
+  }
+
+  const { start, end } = norm;
+  const startLineBefore = safeLineAt(document, start.line).text.slice(0, start.character);
+  const endLineAfter = safeLineAt(document, end.line).text.slice(end.character);
+  const isBlockSelection =
+    start.line !== end.line ||
+    (startLineBefore.trim() === "" && endLineAfter.trim() === "");
+
+  const editRange = isBlockSelection
+    ? new vscode.Range(
+        new vscode.Position(start.line, 0),
+        new vscode.Position(end.line, safeLineAt(document, end.line).text.length)
+      )
+    : new vscode.Range(start, end);
+
+  const selectedText = document.getText(editRange);
+  if (!selectedText || !selectedText.trim()) {
+    vscode.window.showInformationMessage("DS: 请先选中需要修改的代码片段");
+    return;
+  }
+
+  const rawInstruction = (typeof presetInstruction === "string" && presetInstruction.trim())
+    ? presetInstruction.trim()
+    : await promptInlineEditInstruction();
+  if (!rawInstruction) return;
+  const instruction = !isBlockSelection
+    ? rawInstruction.replace(/[，,]?\s*在关键修复处添加简明行内注释说明/g, "")
+    : rawInstruction;
+
+  const cfg = config();
+  if (!cfg.get("apiKey")) {
+    flashError("DS: 未配置 API key");
+    vscode.window.showWarningMessage("DS Autocomplete: 请先配置 dsAutocomplete.apiKey");
+    return;
+  }
+
+  const fullText = document.getText();
+  const startOff = document.offsetAt(editRange.start);
+  const endOff = document.offsetAt(editRange.end);
+  const prefixCtx = fullText.slice(Math.max(0, startOff - 6000), startOff).replace(/\r\n?/g, "\n");
+  const suffixCtx = fullText.slice(endOff, endOff + 3000).replace(/\r\n?/g, "\n");
+  const selectedNorm = selectedText.replace(/\r\n?/g, "\n");
+  const fileName = document.uri && document.uri.fsPath
+    ? path.basename(document.uri.fsPath)
+    : (document.uri ? document.uri.toString().split("/").pop() : "untitled");
+  const lang = document.languageId || "";
+  const hasTrailingCodeOnLine = !isBlockSelection && endLineAfter.trim().length > 0;
+
+  const systemMsg =
+    "You are an in-place code editor (NOT a chat assistant). " +
+    "Replace ONLY the code inside <SELECTED_CODE>...</SELECTED_CODE> according to the user's instruction.\n" +
+    "Rules:\n" +
+    "1. Output ONLY the replacement code for <SELECTED_CODE> — NO markdown code fences (```), NO explanations, NO preamble or trailing chatter, NO XML tags.\n" +
+    "2. Preserve the original outer/base indentation and surrounding code conventions.\n" +
+    "3. Do NOT repeat prefix or suffix code outside <SELECTED_CODE>.\n" +
+    (isBlockSelection
+      ? "4. If asked to optimize or fix bugs, apply all fixes directly in code and add concise inline comments explaining key fixes.\n"
+      : "4. SUB-LINE / EXPRESSION MODE: Output ONLY a valid inline expression/fragment matching the selection boundaries. STRICTLY FORBID adding any `//`, `/*`, or `#` comments (even if asked to explain/comment)" +
+        (hasTrailingCodeOnLine ? " — there is code after the selection on the same line, so any line comment would comment out the rest of the line!" : ".") + "\n") +
+    "5. If <SELECTED_CODE> does not include the file's import section, do NOT introduce unqualified external types, classes, or symbols (such as Java Set/HashSet/Collectors) that are not already imported in the preceding context — either reuse existing imported types or use fully-qualified names (e.g. java.util.HashSet).";
+
+  const userMsg =
+    `语言: ${lang}\n` +
+    `文件: ${fileName}\n` +
+    `模式: ${isBlockSelection ? "代码块替换（保持原有外层缩进）" : "行内片段替换（只输出替换该片段的表达式/文本）"}\n\n` +
+    (prefixCtx ? `上文代码(仅供参考，不要重复输出):\n${prefixCtx}\n\n` : "") +
+    `<SELECTED_CODE>\n${selectedNorm}\n</SELECTED_CODE>\n\n` +
+    (suffixCtx ? `下文代码(仅供参考，不要重复输出):\n${suffixCtx}\n\n` : "") +
+    `修改要求:\n${instruction}\n\n` +
+    `只输出替换 <SELECTED_CODE> 的最终代码:`;
+
+  const reqOpts = {
+    disableStop: true,
+    maxTokens: Math.min(32000, Math.max(8000, Math.ceil(selectedText.length / 2) + 4000)),
+    timeoutMs: Math.max(cfg.get("requestTimeoutMs") || 12000, 45000),
+  };
+
+  showStatus("DS: AI 修改中…", "$(sync~spin)");
+  try {
+    const raw = await withProgressHelper("DS: AI 正在修改选中代码…", (token) =>
+      requestChat(systemMsg, userMsg, token, reqOpts)
+    );
+    if (raw === null) {
+      updateStatusBarModel();
+      return;
+    }
+    if (!raw || !raw.trim()) {
+      showStatus("DS: 空响应", "$(warning)", 4000);
+      return;
+    }
+
+    const finalCode = cleanTransformOutput(raw, document, editRange, selectedText, isBlockSelection);
+    if (!finalCode || !finalCode.trim()) {
+      showStatus("DS: 模型返回为空，未修改", "$(warning)", 4000);
+      return;
+    }
+
+    await applyTransformEdit(
+      editor,
+      editRange,
+      selectedText,
+      finalCode,
+      "DS: 已完成代码修改 (Ctrl+Z 可撤销)",
+      "DS: 选中代码在生成期间已发生修改，已取消替换以免覆盖新编辑"
+    );
+  } catch (e) {
+    updateStatusBarModel();
+    flashError("DS: 修改失败 " + String(e.message).slice(0, 40));
+  }
+}
+
+function commentStyleFor(languageId) {
+  const lang = String(languageId || "").toLowerCase();
+  const plainDocRule =
+    "使用简洁自然的纯文本中文说明(简单类/方法 1-3 行即可; 仅在确实存在参数、非 void 返回值或抛出异常时才写 @param / @return / @throws)。" +
+    "严禁使用任何 HTML 标签(<p>、</p>、<br>、<ul>、<li>、<code>)或 Javadoc 内联标签({@link}、{@code}、{@literal}), 直接在中文叙述中写出类型或方法名(如“Fly 接口”、“fly()”, 不要写“{@link Fly}”、“{@code fly()}”)。" +
+    "若方法/字段/类型上方紧邻已有简短 // 注释(如“// 抽象方法”), 请将其语义合并进单个 /** ... */ 文档注释中, 不要保留冗余的 // + /** ... */ 堆叠注释。";
+  if (lang === "java") {
+    return "Java 规范: 类/接口/枚举/方法/构造器/关键字段使用 /** ... */ 中文 Javadoc, 复杂分支内使用简明 // 中文行内注释。" + plainDocRule;
+  }
+  if (lang === "javascript" || lang === "typescript" || lang === "javascriptreact" || lang === "typescriptreact") {
+    return "JS/TS 规范: 函数/类/方法/导出接口使用 /** ... */ 中文 JSDoc, 关键逻辑处使用简明 // 中文行内注释。" + plainDocRule;
+  }
+  if (lang === "python") {
+    return 'Python 规范: 全文件注释时将模块 """...""" docstring 放在文件最顶部 import 语句之前(如有 shebang/编码声明则紧跟其后，符合 PEP 257); 类/函数/方法使用 """...""" 中文 docstring(写清参数与返回值), 复杂分支内使用简明 # 中文行内注释';
+  }
+  if (lang === "go") {
+    return "Go 规范: 类型/函数/方法上方使用标准 // 标识符名称 ... 中文文档注释, 关键逻辑处使用简明 // 中文行内注释";
+  }
+  if (lang === "rust") {
+    return "Rust 规范: 结构体/枚举/Trait/函数/方法上方使用 /// 中文文档注释, 关键逻辑处使用简明 // 中文行内注释";
+  }
+  if (lang === "csharp") {
+    return "C# 规范: 类型/方法上方使用 /// <summary>...</summary> 中文 XML 文档注释, 关键逻辑处使用简明 // 中文行内注释";
+  }
+  if (C_FAMILY_LANGS.has(lang)) {
+    return "规范: 类型/函数/方法上方使用 /** ... */ 或 /// 中文文档注释, 复杂分支内使用简明 // 中文行内注释。" + plainDocRule;
+  }
+  if (DASH_COMMENT_LANGS.has(lang)) {
+    return "规范: 使用 -- 中文注释说明模块、函数与关键逻辑";
+  }
+  if (lang === "html" || lang === "xml" || lang === "svg" || lang === "vue") {
+    return "规范: 使用 <!-- ... --> 中文注释说明主要结构与模块";
+  }
+  return `规范: 使用 ${commentPrefix(lang)} 中文注释说明主要定义与关键逻辑`;
+}
+
+const RE_JAVADOC_INLINE_CODE = /\{@(?:code|literal)(\s+)((?:[^{}]|\{[^{}]*\})*)\}/g;
+const RE_JAVADOC_LINK = /\{@link(?:plain)?\s+(?:[^#}\s(<]*#)?([^}\s(<]+(?:<[^>\n]*>)?(?:\([^)\n]*\))?)(?:\s+([^}]*?))?\s*\}/g;
+const RE_JAVADOC_HTML_TAG = /<\/?(?:p|br|ul|ol|li|pre|code|em|strong|b|i)\s*\/?>/gi;
+
+function cleanDocCommentBlock(block) {
+  const eol = block.includes("\r\n") ? "\r\n" : "\n";
+  const normBlock = block.replace(/\r\n?/g, "\n");
+  const rawInner = normBlock.slice(3, -2);
+  const origLines = rawInner.split("\n");
+
+  const stripTags = (s) =>
+    s
+      .replace(RE_JAVADOC_INLINE_CODE, (_m, ws, body) =>
+        ws.includes("\n") ? body.replace(/^[ \t]*\*[ \t]?/, "") : body
+      )
+      .replace(RE_JAVADOC_LINK, (_m, target, label) => {
+        const cleanTarget = target.replace(/\r?\n[ \t]*\*[ \t]?/g, "").trim();
+        const cleanLabel = (label || "")
+          .replace(/\r?\n[ \t]*\*[ \t]?/g, " ")
+          .replace(/^[ \t]*\*[ \t]?/, "")
+          .trim();
+        return cleanLabel || cleanTarget;
+      })
+      .replace(RE_JAVADOC_HTML_TAG, "");
+
+  if (origLines.length === 1) {
+    const cleaned = stripTags(rawInner);
+    if (cleaned === rawInner) return block;
+    const trimmed = cleaned.trim();
+    return trimmed ? `/** ${trimmed} */` : "";
+  }
+
+  const text = stripTags(rawInner);
+  if (text === rawInner) return block;
+
+  const cleanedLines = text.split("\n");
+  const headLine = cleanedLines[0].replace(/[ \t]+$/, "");
+  const rawTail = cleanedLines[cleanedLines.length - 1];
+  const tailIsOnlyClose = /^[ \t]*(?:\*[ \t]*)?$/.test(rawTail);
+  const closeIndent = (rawTail.match(/^([ \t]*)/) || [""])[0];
+  const tailContent = tailIsOnlyClose ? "" : rawTail.replace(/[ \t]+$/, "");
+
+  const origMiddle = origLines.slice(1, -1);
+  const middleLines = cleanedLines.slice(1, -1);
+  const sameLineCount = cleanedLines.length === origLines.length;
+  const keptMiddle = [];
+
+  for (let k = 0; k < middleLines.length; k++) {
+    const line = middleLines[k].replace(/[ \t]+$/, "");
+    const isNowBlank = /^\s*\*?\s*$/.test(line);
+    if (isNowBlank) {
+      const wasOrigBlank = sameLineCount && /^\s*\*?\s*$/.test(origMiddle[k]);
+      if (!wasOrigBlank) continue;
+      if (keptMiddle.length > 0 && /^\s*\*?\s*$/.test(keptMiddle[keptMiddle.length - 1])) continue;
+      keptMiddle.push(line);
+    } else {
+      keptMiddle.push(line);
+    }
+  }
+
+  while (keptMiddle.length > 0 && /^\s*\*?\s*$/.test(keptMiddle[0])) keptMiddle.shift();
+  while (keptMiddle.length > 0 && /^\s*\*?\s*$/.test(keptMiddle[keptMiddle.length - 1])) keptMiddle.pop();
+
+  const headTrim = headLine.trim();
+  if (keptMiddle.length === 0) {
+    if (!headTrim && tailIsOnlyClose) return "";
+    if (headTrim && tailIsOnlyClose) return `/** ${headTrim} */`;
+    if (!headTrim && !tailIsOnlyClose) {
+      const single = tailContent.replace(/^\s*\*?\s*/, "").trim();
+      return single ? `/** ${single} */` : "";
+    }
+  }
+
+  const first = headTrim ? `/** ${headTrim}` : "/**";
+  const last = tailIsOnlyClose ? `${closeIndent}*/` : `${tailContent} */`;
+  return [first, ...keptMiddle, last].join(eol);
+}
+
+function stripDocCommentTags(code, languageId) {
+  const src = String(code || "");
+  if (!src) return src;
+  const lang = String(languageId || "").toLowerCase();
+  if (lang && !C_FAMILY_LANGS.has(lang)) return src;
+
+  const isJava = lang === "java";
+  const isJsTs =
+    lang === "javascript" ||
+    lang === "typescript" ||
+    lang === "javascriptreact" ||
+    lang === "typescriptreact";
+  const isGo = lang === "go";
+  const isRust = lang === "rust";
+  const isCsharp = lang === "csharp";
+  const isCpp = lang === "cpp" || lang === "c";
+  const isPhp = lang === "php";
+  const isTripleRaw = lang === "kotlin" || lang === "scala";
+  const isTripleEscaped = isJava || lang === "groovy";
+
+  const n = src.length;
+  let i = 0;
+  let lastEmit = 0;
+  let out = "";
+  const tokens = [];
+  let lineHasNonWsBefore = false;
+  const templateBraceStack = [];
+
+  const scanTemplateString = () => {
+    while (i < n) {
+      const ch = src[i];
+      if (ch === "\\") { i += 2; continue; }
+      if (ch === "$" && src[i + 1] === "{") {
+        i += 2;
+        templateBraceStack.push(0);
+        tokens.push("${");
+        lineHasNonWsBefore = true;
+        return;
+      }
+      if (ch === "`") {
+        i++;
+        tokens.push("`");
+        lineHasNonWsBefore = true;
+        return;
+      }
+      if (ch === "\n") lineHasNonWsBefore = false;
+      i++;
+    }
+  };
+
+  while (i < n) {
+    const c = src[i];
+    if (c === "\n") {
+      lineHasNonWsBefore = false;
+      i++;
+      continue;
+    }
+    if (c === " " || c === "\t" || c === "\r") {
+      i++;
+      continue;
+    }
+
+    if (c === "/" && src[i + 1] === "/") {
+      while (i < n && src[i] !== "\n") i++;
+      continue;
+    }
+
+    if (isPhp && c === "#") {
+      while (i < n && src[i] !== "\n") i++;
+      continue;
+    }
+
+    if (c === "/" && src[i + 1] === "*") {
+      const start = i;
+      const isDoc = src[i + 2] === "*" && src[i + 3] !== "/";
+      const closeIdx = src.indexOf("*/", i + 2);
+      if (closeIdx < 0) {
+        i = n;
+        break;
+      }
+      const end = closeIdx + 2;
+      if (isDoc) {
+        const block = src.slice(start, end);
+        const cleaned = cleanDocCommentBlock(block);
+        if (cleaned !== block) {
+          if (cleaned === "") {
+            let b = start - 1;
+            while (b >= 0 && (src[b] === " " || src[b] === "\t")) b--;
+            const onlyWsBefore = b < 0 || src[b] === "\n" || src[b] === "\r";
+            const leadingWsStart = Math.max(lastEmit, b + 1);
+            let f = end;
+            while (f < n && (src[f] === " " || src[f] === "\t")) f++;
+            const onlyWsAfter = f >= n || src[f] === "\r" || src[f] === "\n";
+
+            if (onlyWsBefore && onlyWsAfter) {
+              if (f < n && src[f] === "\r" && src[f + 1] === "\n") f += 2;
+              else if (f < n && (src[f] === "\r" || src[f] === "\n")) f += 1;
+              out += src.slice(lastEmit, leadingWsStart);
+              lastEmit = f;
+              i = f;
+              lineHasNonWsBefore = false;
+              continue;
+            }
+            if (!onlyWsBefore && onlyWsAfter) {
+              out += src.slice(lastEmit, leadingWsStart);
+              lastEmit = f;
+              i = f;
+              continue;
+            }
+            out += src.slice(lastEmit, start);
+            lastEmit = f;
+            i = f;
+            continue;
+          }
+          out += src.slice(lastEmit, start) + cleaned;
+          lastEmit = end;
+        }
+      }
+      if (src.slice(start, end).includes("\n")) lineHasNonWsBefore = false;
+      i = end;
+      continue;
+    }
+
+    if (isJsTs && c === "/" && src[i + 1] !== "/" && src[i + 1] !== "*" && src[i - 1] !== "<" && canStartJsRegex(tokens, lineHasNonWsBefore)) {
+      const regexEnd = scanJsRegexLiteral(src, i);
+      if (regexEnd > i) {
+        tokens.push(src.slice(i, regexEnd));
+        lineHasNonWsBefore = true;
+        i = regexEnd;
+        continue;
+      }
+    }
+
+    if ((isTripleEscaped || isTripleRaw) && src.startsWith('"""', i)) {
+      const start = i;
+      i += 3;
+      while (i < n) {
+        if (isTripleEscaped && src[i] === "\\") { i += 2; continue; }
+        if (src.startsWith('"""', i)) { i += 3; break; }
+        i++;
+      }
+      tokens.push(src.slice(start, i));
+      lineHasNonWsBefore = true;
+      continue;
+    }
+
+    if (isRust && (c === "r" || ((c === "b" || c === "c") && src[i + 1] === "r")) && (i === 0 || !/[A-Za-z0-9_$]/.test(src[i - 1]))) {
+      let j = c === "r" ? i + 1 : i + 2;
+      let hashes = 0;
+      while (j < n && src[j] === "#") { hashes++; j++; }
+      if (src[j] === '"') {
+        const start = i;
+        i = j + 1;
+        const closing = '"' + "#".repeat(hashes);
+        const endIdx = src.indexOf(closing, i);
+        i = endIdx >= 0 ? endIdx + closing.length : n;
+        tokens.push(src.slice(start, i));
+        lineHasNonWsBefore = true;
+        continue;
+      }
+    }
+
+    if (isCpp && c === "R" && src[i + 1] === '"' && (i === 0 || !/[A-Za-z0-9_$]/.test(src[i - 1]))) {
+      const m = src.slice(i, i + 32).match(/^R"([^()\s\\]{0,16})\(/);
+      if (m) {
+        const start = i;
+        const closing = ")" + m[1] + '"';
+        const endIdx = src.indexOf(closing, i + m[0].length);
+        i = endIdx >= 0 ? endIdx + closing.length : n;
+        tokens.push(src.slice(start, i));
+        lineHasNonWsBefore = true;
+        continue;
+      }
+    }
+
+    if (isCsharp && ((c === "@" && src[i + 1] === '"') || ((c === "$" || c === "@") && (src[i + 1] === "@" || src[i + 1] === "$") && src[i + 2] === '"'))) {
+      const start = i;
+      i += (c === "@" && src[i + 1] === '"') ? 2 : 3;
+      while (i < n) {
+        if (src[i] === '"') {
+          if (src[i + 1] === '"') { i += 2; continue; }
+          i++;
+          break;
+        }
+        i++;
+      }
+      tokens.push(src.slice(start, i));
+      lineHasNonWsBefore = true;
+      continue;
+    }
+
+    if (isJsTs && c === "`") {
+      i++;
+      scanTemplateString();
+      continue;
+    }
+
+    if (isGo && c === "`") {
+      const start = i;
+      i++;
+      while (i < n && src[i] !== "`") i++;
+      if (i < n) i++;
+      tokens.push(src.slice(start, i));
+      lineHasNonWsBefore = true;
+      continue;
+    }
+
+    if (c === '"' || (c === "'" && (!isRust || src[i + 1] === "\\" || src[i + 2] === "'"))) {
+      const quote = c;
+      const start = i;
+      i++;
+      while (i < n) {
+        if (src[i] === "\\") { i += 2; continue; }
+        if (src[i] === "\n" && !isPhp) break;
+        if (src[i] === quote) { i++; break; }
+        i++;
+      }
+      tokens.push(src.slice(start, i));
+      lineHasNonWsBefore = true;
+      continue;
+    }
+
+    if (/[A-Za-z_$\d]/.test(c)) {
+      const start = i;
+      i++;
+      while (i < n && /[A-Za-z_$\d]/.test(src[i])) i++;
+      tokens.push(src.slice(start, i));
+      lineHasNonWsBefore = true;
+      continue;
+    }
+
+    if (isJsTs && templateBraceStack.length > 0) {
+      if (c === "{") {
+        templateBraceStack[templateBraceStack.length - 1]++;
+      } else if (c === "}") {
+        if (templateBraceStack[templateBraceStack.length - 1] === 0) {
+          templateBraceStack.pop();
+          i++;
+          scanTemplateString();
+          continue;
+        }
+        templateBraceStack[templateBraceStack.length - 1]--;
+      }
+    }
+
+    tokens.push(c);
+    lineHasNonWsBefore = true;
+    i++;
+  }
+
+  if (lastEmit === 0) return src;
+  return out + src.slice(lastEmit);
+}
+
+function hasOmissionPlaceholder(originalText, candidateText) {
+  const origLines = new Set(
+    String(originalText || "")
+      .replace(/\r\n?/g, "\n")
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean)
+  );
+  const candLines = String(candidateText || "").replace(/\r\n?/g, "\n").split("\n");
+  const rePlaceholder = /^(?:(?:\/\/|#|--|\/\*+|\*)\s*(?:\.\.\.|…)|(?:\.\.\.|…)\s*$|(?:\/\/|#|--|\/\*|\*).*?(?:其余代码|其余部分|此处省略|代码略|代码同上|existing code|rest of (?:the )?(?:file|code)|unchanged code|omitted))/i;
+  const reBlockEllipsis = /^\/\*\s*(?:\.\.\.|…)\s*\*\/$/;
+  for (const raw of candLines) {
+    const t = raw.trim();
+    if (!t || origLines.has(t)) continue;
+    if (rePlaceholder.test(t) || reBlockEllipsis.test(t)) return true;
+  }
+  return false;
+}
+
+const REGEX_PREFIX_TOKENS = new Set([
+  "=", "(", "[", "{", ",", ":", ";", "!", "&", "|", "?", "+", "-", "*", "%", "~", "^", "<", ">",
+  "return", "case", "throw", "typeof", "yield", "await", "delete", "void", "in", "instanceof", "new",
+  "else", "do", "export", "default", "of",
+]);
+
+function canStartJsRegex(tokens, lineHasNonWsBefore) {
+  if (tokens.length === 0 || !lineHasNonWsBefore) return true;
+  const prev = tokens[tokens.length - 1];
+  const prev2 = tokens.length >= 2 ? tokens[tokens.length - 2] : "";
+  if ((prev === "+" && prev2 === "+") || (prev === "-" && prev2 === "-")) return false;
+  return REGEX_PREFIX_TOKENS.has(prev);
+}
+
+function scanJsRegexLiteral(text, start) {
+  const n = text.length;
+  let i = start + 1;
+  let inClass = false;
+  let hasBody = false;
+  while (i < n) {
+    const ch = text[i];
+    if (ch === "\n" || ch === "\r") return -1;
+    if (ch === "\\") {
+      if (i + 1 >= n || text[i + 1] === "\n" || text[i + 1] === "\r") return -1;
+      hasBody = true;
+      i += 2;
+      continue;
+    }
+    if (ch === "[") {
+      inClass = true;
+      hasBody = true;
+      i++;
+      continue;
+    }
+    if (ch === "]" && inClass) {
+      inClass = false;
+      hasBody = true;
+      i++;
+      continue;
+    }
+    if (ch === "/" && !inClass) {
+      if (!hasBody) return -1;
+      i++;
+      while (i < n && /[a-zA-Z]/.test(text[i])) i++;
+      return i;
+    }
+    hasBody = true;
+    i++;
+  }
+  return -1;
+}
+
+function scanCodeLexemes(src, languageId, opts = {}) {
+  const text = String(src || "").replace(/\r\n?/g, "\n");
+  const lang = String(languageId || "").toLowerCase();
+  const isPython = lang === "python";
+  const isRust = lang === "rust";
+  const isGo = lang === "go";
+  const isJava = lang === "java";
+  const isJsTs =
+    lang === "javascript" ||
+    lang === "typescript" ||
+    lang === "javascriptreact" ||
+    lang === "typescriptreact";
+  const isSingleLineStringLang = isJava || isJsTs || isPython || isGo || isRust || lang === "c" || lang === "cpp" || lang === "csharp" || lang === "kotlin";
+  const isHashLang = new Set([
+    "python", "ruby", "shellscript", "bash", "sh", "zsh", "powershell",
+    "yaml", "toml", "perl", "r", "dockerfile", "makefile", "php",
+    "elixir", "nim", "julia", "coffeescript",
+  ]).has(lang);
+  const isSlashLine = C_FAMILY_LANGS.has(lang) || new Set(["scss", "less", "jsonc", "proto", "solidity", "zig"]).has(lang) || !lang;
+  const isSlashBlock = C_FAMILY_LANGS.has(lang) || new Set(["css", "scss", "less", "jsonc", "proto", "solidity", "zig"]).has(lang) || !lang;
+  const isDashLang = DASH_COMMENT_LANGS.has(lang);
+  const isHtmlLang = lang === "html" || lang === "xml" || lang === "svg" || lang === "vue" || lang === "svelte";
+  const stopOnLineComment = !!opts.stopOnLineComment;
+
+  const tokens = [];
+  const n = text.length;
+  let i = 0;
+  let parenDepth = 0;
+  let lineHasNonWsBefore = false;
+
+  while (i < n) {
+    const c = text[i];
+    if (c === "\n") {
+      lineHasNonWsBefore = false;
+      i++;
+      continue;
+    }
+    if (c === " " || c === "\t") {
+      i++;
+      continue;
+    }
+
+    if (isSlashLine && c === "/" && text[i + 1] === "/") {
+      if (stopOnLineComment) return { tokens, lineCommentIndex: i };
+      while (i < n && text[i] !== "\n") i++;
+      continue;
+    }
+    if (isSlashBlock && c === "/" && text[i + 1] === "*") {
+      i += 2;
+      while (i < n && !(text[i] === "*" && text[i + 1] === "/")) i++;
+      if (i < n) i += 2;
+      continue;
+    }
+    if (isHashLang && c === "#") {
+      if (stopOnLineComment) return { tokens, lineCommentIndex: i };
+      while (i < n && text[i] !== "\n") i++;
+      continue;
+    }
+    if (isDashLang && c === "-" && text[i + 1] === "-") {
+      if (lang === "lua" && text.startsWith("--[[", i)) {
+        i += 4;
+        const endIdx = text.indexOf("]]", i);
+        i = endIdx >= 0 ? endIdx + 2 : n;
+        continue;
+      }
+      if (stopOnLineComment) return { tokens, lineCommentIndex: i };
+      while (i < n && text[i] !== "\n") i++;
+      continue;
+    }
+    if (isHtmlLang && c === "<" && text.startsWith("<!--", i)) {
+      const endIdx = text.indexOf("-->", i + 4);
+      i = endIdx >= 0 ? endIdx + 3 : n;
+      continue;
+    }
+
+    if (isJsTs && c === "/" && text[i + 1] !== "/" && text[i + 1] !== "*" && canStartJsRegex(tokens, lineHasNonWsBefore)) {
+      const regexEnd = scanJsRegexLiteral(text, i);
+      if (regexEnd > i) {
+        tokens.push(text.slice(i, regexEnd));
+        lineHasNonWsBefore = true;
+        i = regexEnd;
+        continue;
+      }
+    }
+
+    if (isPython && parenDepth === 0 && !lineHasNonWsBefore) {
+      let qStart = i;
+      if ((c === "r" || c === "R" || c === "u" || c === "U") &&
+          (text.startsWith('"""', i + 1) || text.startsWith("'''", i + 1))) {
+        qStart = i + 1;
+      }
+      const delim = text.startsWith('"""', qStart) ? '"""' : (text.startsWith("'''", qStart) ? "'''" : "");
+      if (delim) {
+        let j = qStart + 3;
+        while (j < n) {
+          if (text[j] === "\\") { j += 2; continue; }
+          if (text.startsWith(delim, j)) { j += 3; break; }
+          j++;
+        }
+        let k = j;
+        while (k < n && (text[k] === " " || text[k] === "\t")) k++;
+        if (k >= n || text[k] === "\n" || text[k] === "#") {
+          while (k < n && text[k] !== "\n") k++;
+          i = k;
+          continue;
+        }
+      }
+    }
+
+    if ((isPython || isJava) && (text.startsWith('"""', i) || (isPython && text.startsWith("'''", i)))) {
+      const delim = text.slice(i, i + 3);
+      const start = i;
+      i += 3;
+      while (i < n) {
+        if (text[i] === "\\") { i += 2; continue; }
+        if (text.startsWith(delim, i)) { i += 3; break; }
+        i++;
+      }
+      tokens.push(text.slice(start, i));
+      lineHasNonWsBefore = true;
+      continue;
+    }
+
+    if (c === '"' || (c === "`" && (isJsTs || isGo)) || (c === "'" && (!isRust || text[i + 1] === "\\" || text[i + 2] === "'"))) {
+      const quote = c;
+      const start = i;
+      i++;
+      const allowEscape = !(isGo && quote === "`");
+      while (i < n) {
+        if (allowEscape && text[i] === "\\") { i += 2; continue; }
+        if (text[i] === "\n" && quote !== "`" && isSingleLineStringLang) break;
+        if (text[i] === quote) { i++; break; }
+        i++;
+      }
+      tokens.push(text.slice(start, i));
+      lineHasNonWsBefore = true;
+      continue;
+    }
+
+    if (/[A-Za-z_$\d]/.test(c)) {
+      const start = i;
+      i++;
+      while (i < n && /[A-Za-z_$\d]/.test(text[i])) i++;
+      tokens.push(text.slice(start, i));
+      lineHasNonWsBefore = true;
+      continue;
+    }
+
+    if (c === "(" || c === "[" || c === "{") parenDepth++;
+    else if (c === ")" || c === "]" || c === "}") parenDepth = Math.max(0, parenDepth - 1);
+    tokens.push(c);
+    lineHasNonWsBefore = true;
+    i++;
+  }
+  return { tokens, lineCommentIndex: -1 };
+}
+
+function stripTrailingLineComment(line, languageId) {
+  const { lineCommentIndex } = scanCodeLexemes(line, languageId, { stopOnLineComment: true });
+  return lineCommentIndex >= 0 ? line.slice(0, lineCommentIndex).trimEnd() : line;
+}
+
+function tokenizeWithoutComments(src, languageId) {
+  return scanCodeLexemes(src, languageId).tokens;
+}
+
+function verifyCodePreserved(originalText, candidateText, languageId) {
+  const orig = String(originalText || "").replace(/\r\n?/g, "\n");
+  const cand = String(candidateText || "").replace(/\r\n?/g, "\n");
+  if (!cand.trim()) return { ok: false, reason: "empty" };
+  if (hasOmissionPlaceholder(orig, cand)) return { ok: false, reason: "placeholder" };
+
+  const origTokens = tokenizeWithoutComments(orig, languageId);
+  const candTokens = tokenizeWithoutComments(cand, languageId);
+
+  if (origTokens.length === 0) {
+    return candTokens.length === 0 ? { ok: true } : { ok: false, reason: "code_added" };
+  }
+  if (candTokens.length === origTokens.length && origTokens.every((t, i) => t === candTokens[i])) {
+    return { ok: true };
+  }
+  return { ok: false, reason: "code_modified" };
+}
+
+async function runCommentGeneration(editor, targetRange, isWholeFile) {
+  const document = editor.document;
+  const targetText = document.getText(targetRange);
+  if (!targetText || !targetText.trim()) {
+    vscode.window.showInformationMessage(
+      isWholeFile ? "DS: 当前文件为空，无需生成注释" : "DS: 请先选中需要生成注释的代码"
+    );
+    return;
+  }
+
+  const cfg = config();
+  if (!cfg.get("apiKey")) {
+    flashError("DS: 未配置 API key");
+    vscode.window.showWarningMessage("DS Autocomplete: 请先配置 dsAutocomplete.apiKey");
+    return;
+  }
+
+  const lang = document.languageId || "";
+  const fileName = document.uri && document.uri.fsPath
+    ? path.basename(document.uri.fsPath)
+    : (document.uri ? document.uri.toString().split("/").pop() : "untitled");
+  const styleDesc = commentStyleFor(lang);
+  const fullText = document.getText();
+  const startOff = document.offsetAt(targetRange.start);
+  const endOff = document.offsetAt(targetRange.end);
+  const prefixCtx = !isWholeFile
+    ? fullText.slice(Math.max(0, startOff - 4000), startOff).replace(/\r\n?/g, "\n")
+    : "";
+  const suffixCtx = !isWholeFile
+    ? fullText.slice(endOff, endOff + 2000).replace(/\r\n?/g, "\n")
+    : "";
+  const targetNorm = targetText.replace(/\r\n?/g, "\n");
+
+  const systemMsg =
+    "You are an automated code documentation & commenting tool (NOT a chat assistant or refactorer).\n" +
+    "Your ONLY job is to add clear, concise Chinese doc comments and inline comments to <TARGET_CODE>.\n" +
+    "STRICT INVARIANTS:\n" +
+    "1. ONLY add, enrich, or consolidate comments (you may merge a brief redundant `//` comment immediately above a declaration into a single clean doc comment rather than leaving stacked `//` + `/** ... */` clutter). NEVER delete, modify, rename, reorder, simplify, or abbreviate ANY existing executable code, imports, packages, annotations/decorators, signatures, literals, or statements.\n" +
+    "2. NEVER output omission placeholders such as `...`, `// ... 其余代码`, `// ... existing code`, `/* ... */`, `# ... 省略`. Output the COMPLETE <TARGET_CODE> with comments added.\n" +
+    "3. Output ONLY the resulting code — NO markdown code fences (```), NO explanations, NO XML tags.\n" +
+    "4. Write concise plain-Chinese `/** ... */` doc comments (1-3 lines for simple types/methods; include @param/@return/@throws ONLY when applicable). STRICTLY FORBID HTML tags (`<p>`, `</p>`, `<br>`, `<ul>`, `<li>`, `<code>`) and Javadoc inline tags (`{@link}`, `{@code}`, `{@literal}`) inside `/** ... */` doc comments — write plain type/method names directly in prose.\n" +
+    "5. Preserve the original indentation and code lines faithfully.";
+
+  const userMsg =
+    `语言: ${lang}\n` +
+    `文件: ${fileName}\n` +
+    `范围: ${isWholeFile ? "整个文件" : "选中代码块"}\n` +
+    `注释风格: ${styleDesc}\n\n` +
+    (prefixCtx ? `上文代码(仅供参考，不要重复输出):\n${prefixCtx}\n\n` : "") +
+    `<TARGET_CODE>\n${targetNorm}\n</TARGET_CODE>\n\n` +
+    (suffixCtx ? `下文代码(仅供参考，不要重复输出):\n${suffixCtx}\n\n` : "") +
+    `请为 <TARGET_CODE> 添加符合语言规范的中文文档注释与关键逻辑行内注释，完整输出所有原有代码并保留全部可执行语句:`;
+
+  const reqOpts = {
+    disableStop: true,
+    maxTokens: Math.min(32000, Math.max(8000, Math.ceil(targetText.length * 0.8) + 4000)),
+    timeoutMs: Math.max(cfg.get("requestTimeoutMs") || 12000, 60000),
+  };
+
+  showStatus("DS: AI 生成注释中…", "$(sync~spin)");
+  try {
+    const raw = await withProgressHelper(
+      isWholeFile ? "DS: 正在为当前文件生成注释…" : "DS: 正在为选中代码生成注释…",
+      (token) => requestChat(systemMsg, userMsg, token, reqOpts)
+    );
+    if (raw === null) {
+      updateStatusBarModel();
+      return;
+    }
+    if (!raw || !raw.trim()) {
+      showStatus("DS: 空响应", "$(warning)", 4000);
+      return;
+    }
+
+    let finalCode = cleanTransformOutput(raw, document, targetRange, targetText, true);
+    if (C_FAMILY_LANGS.has(lang.toLowerCase())) {
+      finalCode = stripDocCommentTags(finalCode, lang);
+    }
+    const check = verifyCodePreserved(targetText, finalCode, lang);
+    if (!check.ok) {
+      showStatus("DS: 已取消替换（疑似删改原代码）", "$(warning)", 5000);
+      vscode.window.showWarningMessage(
+        "DS: 为保护代码安全已取消替换（模型输出疑似删改或截断了原有代码）"
+      );
+      return;
+    }
+
+    await applyTransformEdit(
+      editor,
+      targetRange,
+      targetText,
+      finalCode,
+      "DS: 已生成注释 (Ctrl+Z 可撤销)",
+      "DS: 文档在生成注释期间已修改，已取消替换以免覆盖新编辑"
+    );
+  } catch (e) {
+    updateStatusBarModel();
+    flashError("DS: 生成注释失败 " + String(e.message).slice(0, 40));
+  }
+}
+
+async function generateCommentsCommand() {
+  const editor = vscode.window.activeTextEditor;
+  if (!editor || !editor.document) {
+    vscode.window.showInformationMessage("DS: 请先打开需要生成注释的代码文件");
+    return;
+  }
+  if (isEditorReadonly(editor)) {
+    vscode.window.showInformationMessage("DS: 当前文档为只读，无法生成注释");
+    return;
+  }
+  const document = editor.document;
+  const norm = normalizeTrimmedSelection(document, editor.selection);
+  if (!norm) {
+    await generateFileCommentsCommand();
+    return;
+  }
+  const targetRange = new vscode.Range(
+    new vscode.Position(norm.start.line, 0),
+    new vscode.Position(norm.end.line, safeLineAt(document, norm.end.line).text.length)
+  );
+  await runCommentGeneration(editor, targetRange, false);
+}
+
+async function generateFileCommentsCommand() {
+  const editor = vscode.window.activeTextEditor;
+  if (!editor || !editor.document) {
+    vscode.window.showInformationMessage("DS: 请先打开需要生成注释的代码文件");
+    return;
+  }
+  if (isEditorReadonly(editor)) {
+    vscode.window.showInformationMessage("DS: 当前文档为只读，无法生成注释");
+    return;
+  }
+  const document = editor.document;
+  const full = document.getText();
+  if (!full || !full.trim()) {
+    vscode.window.showInformationMessage("DS: 当前文件为空，无需生成注释");
+    return;
+  }
+  if (full.length > 30000) {
+    const choice = await vscode.window.showWarningMessage(
+      `DS: 当前文件较大（${full.length} 字符），生成全文件注释耗时较长且消耗较多 token，是否继续？`,
+      "继续生成",
+      "取消"
+    );
+    if (choice !== "继续生成") return;
+  }
+  const targetRange = new vscode.Range(new vscode.Position(0, 0), document.positionAt(full.length));
+  await runCommentGeneration(editor, targetRange, true);
 }
 
 function isRetryableNetworkError(err) {
@@ -2832,11 +4249,22 @@ function activate(context) {
           outputChannel().appendLine("[debug] logging DISABLED via settings change");
         }
       }
+      if (e.affectsConfiguration("dsAutocomplete.selectionHint") ||
+          e.affectsConfiguration("dsAutocomplete.disabledLanguages")) {
+        updateStatusBarModel();
+        const active = vscode.window.activeTextEditor;
+        if (config().get("selectionHint") === false || !active) {
+          clearSelectionHint();
+        } else {
+          scheduleSelectionHint(active);
+        }
+      }
     })
   );
 
   const provider = new DeepSeekCompletionProvider();
-  const langs = config().get("enabledLanguages");
+  const rawLangs = config().get("enabledLanguages");
+  const langs = Array.isArray(rawLangs) ? [...new Set(rawLangs)] : ["*"];
   const selectors = langs.includes("*")
     ? [{ scheme: "file" }, { scheme: "untitled" }]
     : langs.map((l) => ({ language: l }));
@@ -2847,8 +4275,117 @@ function activate(context) {
     );
   }
 
+  if (typeof vscode.languages.registerCodeActionsProvider === "function") {
+    const codeActionProvider = {
+      provideCodeActions(document, range) {
+        const rangeEmpty =
+          !range ||
+          range.isEmpty === true ||
+          (range.start && range.end && comparePos(range.start, range.end) === 0);
+        if (rangeEmpty) return [];
+        const editor = vscode.window.activeTextEditor;
+        if (editor && editor.document && isEditorReadonly(editor) &&
+            editor.document.uri && document.uri &&
+            editor.document.uri.toString() === document.uri.toString()) {
+          return [];
+        }
+        const disabled = config().get("disabledLanguages") || [];
+        if (disabled.includes(document.languageId)) return [];
+
+        const refactorKind = vscode.CodeActionKind && (vscode.CodeActionKind.RefactorRewrite || vscode.CodeActionKind.Refactor);
+        const quickFixKind = vscode.CodeActionKind && vscode.CodeActionKind.QuickFix;
+        const defs = [
+          { title: "DS: ✨ AI 修改选中代码…", command: "dsAutocomplete.inlineEdit", kind: refactorKind },
+          { title: "DS: ⚡ 优化选中代码", command: "dsAutocomplete.inlineEditOptimize", kind: refactorKind },
+          { title: "DS: 🐛 找出并修复选中代码 Bug", command: "dsAutocomplete.inlineEditFixBugs", kind: quickFixKind },
+          { title: "DS: 📝 为选中代码生成注释", command: "dsAutocomplete.generateComments", kind: refactorKind },
+        ];
+        return defs.map((d) => {
+          if (typeof vscode.CodeAction === "function") {
+            const action = new vscode.CodeAction(d.title, d.kind);
+            action.command = { command: d.command, title: d.title };
+            return action;
+          }
+          return {
+            title: d.title,
+            kind: d.kind,
+            command: { command: d.command, title: d.title },
+          };
+        });
+      },
+    };
+    const actionMeta = vscode.CodeActionKind
+      ? { providedCodeActionKinds: [vscode.CodeActionKind.RefactorRewrite || vscode.CodeActionKind.Refactor, vscode.CodeActionKind.QuickFix].filter(Boolean) }
+      : undefined;
+    for (const sel of selectors) {
+      context.subscriptions.push(
+        actionMeta
+          ? vscode.languages.registerCodeActionsProvider(sel, codeActionProvider, actionMeta)
+          : vscode.languages.registerCodeActionsProvider(sel, codeActionProvider)
+      );
+    }
+  }
+
+  if (typeof vscode.languages.registerHoverProvider === "function" &&
+      typeof vscode.Hover === "function") {
+    _hoverProviderActive = true;
+    const hoverProvider = {
+      provideHover(document, position) {
+        const activeEditor = vscode.window.activeTextEditor;
+        if (!activeEditor || activeEditor.document !== document) return null;
+        const curCfg = config();
+        if (curCfg.get("selectionHint") === false || isEditorReadonly(activeEditor)) return null;
+        const disabled = curCfg.get("disabledLanguages") || [];
+        if (disabled.includes(document.languageId)) return null;
+        if (!position) return null;
+        const norm = normalizeTrimmedSelection(document, activeEditor.selection);
+        if (!norm) return null;
+        const inSelection =
+          comparePos(norm.start, position) <= 0 &&
+          comparePos(position, norm.end) <= 0;
+        const docUri = document.uri ? document.uri.toString() : "";
+        const atHintPill =
+          _activeHintTarget !== null &&
+          _activeHintTarget.docUri === docUri &&
+          position.line === _activeHintTarget.line &&
+          _activeHintTarget.line >= norm.start.line &&
+          _activeHintTarget.line <= norm.end.line &&
+          position.character >= _activeHintTarget.character;
+        if (!inSelection && !atHintPill) return null;
+        const md = buildSelectionActionMarkdown();
+        return md ? new vscode.Hover(md) : null;
+      },
+    };
+    for (const sel of selectors) {
+      context.subscriptions.push(
+        vscode.languages.registerHoverProvider(sel, hoverProvider)
+      );
+    }
+  } else {
+    _hoverProviderActive = false;
+  }
+
   context.subscriptions.push(
     vscode.commands.registerCommand("dsAutocomplete.nextEdit", nextEditCommand)
+  );
+  context.subscriptions.push(
+    vscode.commands.registerCommand("dsAutocomplete.inlineEdit", (preset) => inlineEditCommand(preset))
+  );
+  context.subscriptions.push(
+    vscode.commands.registerCommand("dsAutocomplete.inlineEditOptimize", () =>
+      inlineEditCommand("优化这段代码，提升可读性与性能，保持原有外部行为和签名不变")
+    )
+  );
+  context.subscriptions.push(
+    vscode.commands.registerCommand("dsAutocomplete.inlineEditFixBugs", () =>
+      inlineEditCommand("找出这段代码中的所有潜在 Bug 并直接修复，在关键修复处添加简明行内注释说明")
+    )
+  );
+  context.subscriptions.push(
+    vscode.commands.registerCommand("dsAutocomplete.generateComments", generateCommentsCommand)
+  );
+  context.subscriptions.push(
+    vscode.commands.registerCommand("dsAutocomplete.generateFileComments", generateFileCommentsCommand)
   );
 
   context.subscriptions.push(
@@ -2876,10 +4413,26 @@ function activate(context) {
 
   watchAcceptance(context);
 
-  // 切换编辑器时更新状态栏语言指示
+  // 切换编辑器时更新状态栏语言指示与选区提示
   context.subscriptions.push(
-    vscode.window.onDidChangeActiveTextEditor(() => updateStatusBarModel())
+    vscode.window.onDidChangeActiveTextEditor((ed) => {
+      updateStatusBarModel();
+      clearSelectionHint();
+      if (ed) scheduleSelectionHint(ed);
+    })
   );
+
+  // 滚动长选区时动态保持提示锚定在可见视口中央
+  if (typeof vscode.window.onDidChangeTextEditorVisibleRanges === "function") {
+    context.subscriptions.push(
+      vscode.window.onDidChangeTextEditorVisibleRanges((e) => {
+        if (e && e.textEditor && e.textEditor === vscode.window.activeTextEditor &&
+            e.textEditor.selection && !e.textEditor.selection.isEmpty) {
+          scheduleSelectionHint(e.textEditor, 60);
+        }
+      })
+    );
+  }
 
   // 空括号自动触发: 用户打了 () 后光标在中间
   // VSCode 不重新触发 → 手动检测并触发
@@ -2893,8 +4446,11 @@ function activate(context) {
       // 光标移动 → 检查是否在幽灵文末尾
       // 末尾+文本匹配 → 接受
       // 不在末尾 → 拒绝
-      const editor = e.textEditor;
+      const editor = e && e.textEditor;
+      if (!editor || !editor.document || !editor.selection) return;
+      scheduleSelectionHint(editor);
       const pos = editor.selection.active;
+      if (!pos) return;
       if (checkGhostAccepted(editor.document, pos)) {
         endRequest("accepted");
         dbg("ghost accepted (cursor at ghost end + text match)");
@@ -3088,10 +4644,20 @@ function deactivate() {
   supersedeActiveRequest();
   if (_statusTimer) { clearTimeout(_statusTimer); _statusTimer = null; }
   if (_cursorTriggerTimer) { clearTimeout(_cursorTriggerTimer); _cursorTriggerTimer = null; }
+  if (_selectionHintTimer) { clearTimeout(_selectionHintTimer); _selectionHintTimer = null; }
+  if (_appliedFlashTimer) { clearTimeout(_appliedFlashTimer); _appliedFlashTimer = null; }
   if (_statsSaveTimer) {
     clearTimeout(_statsSaveTimer);
     _statsSaveTimer = null;
     try { _context?.globalState.update("dsAutocomplete.stats", _stats); } catch {} // 落盘未保存的统计
+  }
+  if (_selectionHintDecoration) {
+    try { _selectionHintDecoration.dispose(); } catch {}
+    _selectionHintDecoration = null;
+  }
+  if (_appliedFlashDecoration) {
+    try { _appliedFlashDecoration.dispose(); } catch {}
+    _appliedFlashDecoration = null;
   }
   if (_statusBar) {
     _statusBar.dispose();
@@ -3101,6 +4667,8 @@ function deactivate() {
     try { _output.dispose(); } catch {}
     _output = null;
   }
+  _hoverProviderActive = false;
+  _activeHintTarget = null;
   _pendingNextEdit = null;
   _pendingRemainder = null;
   _lastSuggestion = null;

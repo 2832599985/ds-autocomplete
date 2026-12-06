@@ -207,6 +207,11 @@
           "default": 24000,
           "minimum": 0,
           "description": "全文件模式阈值(字符): 文件小于此值时整篇喂给模型不截断。DeepSeek V4 上下文 1M + prompt 缓存命中价 2%, 小文件全量上下文接近免费。0=关闭。单行模式不参与(保持 800/200 快优先)"
+        },
+        "dsAutocomplete.selectionHint": {
+          "type": "boolean",
+          "default": true,
+          "description": "选中代码片段时在行尾显示 Cursor 风格提示(AI修改 / 右键生成注释)"
         }
       }
     },
@@ -230,6 +235,26 @@
       {
         "command": "dsAutocomplete.nextEdit",
         "title": "DS Autocomplete: 预测下一处编辑(全局)"
+      },
+      {
+        "command": "dsAutocomplete.inlineEdit",
+        "title": "DS: ✨ AI 修改选中代码…"
+      },
+      {
+        "command": "dsAutocomplete.inlineEditOptimize",
+        "title": "DS: ⚡ 优化选中代码"
+      },
+      {
+        "command": "dsAutocomplete.inlineEditFixBugs",
+        "title": "DS: 🐛 找出并修复选中代码 Bug"
+      },
+      {
+        "command": "dsAutocomplete.generateComments",
+        "title": "DS: 📝 为选中代码生成注释"
+      },
+      {
+        "command": "dsAutocomplete.generateFileComments",
+        "title": "DS: 📝 为当前文件生成注释"
       }
     ],
     "keybindings": [
@@ -250,7 +275,32 @@
         "key": "ctrl+alt+e",
         "mac": "ctrl+alt+e",
         "when": "editorTextFocus"
+      },
+      {
+        "command": "dsAutocomplete.inlineEdit",
+        "key": "ctrl+alt+k",
+        "mac": "cmd+alt+k",
+        "when": "editorTextFocus && editorHasSelection && !editorReadonly"
       }
-    ]
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "dsAutocomplete.inlineEdit",
+          "when": "editorHasSelection && !editorReadonly",
+          "group": "1_modification@1"
+        },
+        {
+          "command": "dsAutocomplete.generateComments",
+          "when": "editorHasSelection && !editorReadonly",
+          "group": "1_modification@2"
+        },
+        {
+          "command": "dsAutocomplete.generateFileComments",
+          "when": "!editorHasSelection && !editorReadonly",
+          "group": "1_modification@1"
+        }
+      ]
+    }
   }
 }
