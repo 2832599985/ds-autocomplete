@@ -1,8 +1,8 @@
 // Enterprise Java Live Benchmark for ds-autocomplete
-// Exercises the REAL extension.js provider against the live local proxy:
-//   apiBase: http://127.0.0.1:3425
-//   apiKey:  magpie
-//   model:   workbuddy-ai/deepseek-v4.1-flash
+// Exercises the REAL extension.js provider against a configured API endpoint:
+//   DS_API_BASE (default: https://api.deepseek.com/beta/completions)
+//   DS_API_KEY  (required for live runs)
+//   DS_MODEL    (default: deepseek-v4.1-flash)
 //
 // 76 realistic Java scenarios + 5 soak cases x 3 rounds (~91 live LLM calls) over
 // 8 categories (J1..J8), strict Java invariants on every case, and batch javac
@@ -34,13 +34,16 @@ const selfCheckMode = args.includes("--selfcheck");
 const noJavac = args.includes("--no-javac");
 const verbose = args.includes("--verbose");
 const listOnly = args.includes("--list");
-const JAVAC = process.env.JAVAC_EXE || "C:\\_DEV\\Java\\jdk-21\\bin\\javac.exe";
+const JAVAC = process.env.JAVAC || process.env.JAVAC_EXE || (process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, "bin", process.platform === "win32" ? "javac.exe" : "javac") : "javac");
+const LIVE_API_BASE = process.env.DS_API_BASE || "https://api.deepseek.com/beta/completions";
+const LIVE_API_KEY = process.env.DS_API_KEY || "";
+const LIVE_MODEL = process.env.DS_MODEL || "deepseek-v4.1-flash";
 
-// ── Default settings (mirroring package.json + live local server) ────
+// ── Default settings (mirroring package.json + env-configurable live endpoint) ────
 const DEFAULT_SETTINGS = {
-  apiKey: "magpie",
-  model: "workbuddy-ai/deepseek-v4.1-flash",
-  apiBase: "http://127.0.0.1:3425",
+  apiKey: LIVE_API_KEY,
+  model: LIVE_MODEL,
+  apiBase: LIVE_API_BASE,
   maxTokens: 80,
   temperature: 0,
   debounceMs: 100,

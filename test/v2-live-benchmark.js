@@ -1,8 +1,8 @@
 // Comprehensive Live Production Benchmark for ds-autocomplete v1.11.0
-// Exercises real extension.js + src/*.js modules against the live local proxy:
-//   apiBase: http://127.0.0.1:3425
-//   apiKey:  magpie
-//   model:   workbuddy-ai/deepseek-v4.1-flash
+// Exercises real extension.js + src/*.js modules against a configured API endpoint:
+//   DS_API_BASE (default: https://api.deepseek.com/beta/completions)
+//   DS_API_KEY  (required for live runs)
+//   DS_MODEL    (default: deepseek-v4.1-flash)
 //
 // 52 scenarios across 5 suites (V1..V5):
 //   V1 (V1-01..V1-12, 12 cases): Cross-Tab Neighbor Context, Multi-Lang Scope/Outline & KV-Cache Order
@@ -38,8 +38,12 @@ const filterArg = (args.find((a) => a.startsWith("--filter=")) || "").slice(9);
 const selfCheckMode = args.includes("--selfcheck");
 const verbose = args.includes("--verbose");
 const listOnly = args.includes("--list");
-const JAVAC = process.env.JAVAC_EXE || "C:\\_DEV\\Java\\jdk-21\\bin\\javac.exe";
+const JAVAC = process.env.JAVAC || process.env.JAVAC_EXE || (process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, "bin", process.platform === "win32" ? "javac.exe" : "javac") : "javac");
 const PYTHON = process.env.PYTHON_EXE || "python";
+const LIVE_API_BASE = process.env.DS_API_BASE || "https://api.deepseek.com/beta/completions";
+const LIVE_API_KEY = process.env.DS_API_KEY || "";
+const LIVE_MODEL = process.env.DS_MODEL || "deepseek-v4.1-flash";
+const LIVE_DISCOVERED_MODEL = process.env.DS_DISCOVERED_MODEL || "";
 
 const UI_EMOJI_RE = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -47,9 +51,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // ── Live Settings ────────────────────────────────────────────────────────────
 const DEFAULT_SETTINGS = {
   enabled: true,
-  apiKey: "magpie",
-  model: "workbuddy-ai/deepseek-v4.1-flash",
-  apiBase: "http://127.0.0.1:3425",
+  apiKey: LIVE_API_KEY,
+  model: LIVE_MODEL,
+  apiBase: LIVE_API_BASE,
   maxTokens: 120,
   temperature: 0,
   debounceMs: 25,
@@ -2962,29 +2966,37 @@ addCase("V4", "V4-10", "java", "Chinese UTF-8 comments + business domain live FI
 // -----------------------------------------------------------------------------
 // SUITE V5 (V5-01..V5-07): Live /v1/models Discovery, SecretStorage & Control Center
 // -----------------------------------------------------------------------------
-addCase("V5", "V5-01", "multi", "dsAutocomplete.fetchModels against live /v1/models -> >=10 models, 0 emojis, picks auto/deepseek-v4.1-flash", async () => {
+let discoveredLiveModel = "";
+
+addCase("V5", "V5-01", "multi", "dsAutocomplete.fetchModels against live /v1/models -> non-empty models, 0 emojis, picks target model", async () => {
   await resetHarnessAsync({ model: "deepseek-v4-flash" });
   let seenCount = 0;
+  let pickedModel = "";
   showQuickPickHandler = (items) => {
     seenCount = items.length;
-    assert(items.length >= 10, `expected >= 10 live models, got ${items.length}`);
+    assert(items.length >= 1, `expected >= 1 live model, got ${items.length}`);
     for (const it of items) {
       assert(!UI_EMOJI_RE.test(it.label || ""), `emoji in model label: ${it.label}`);
       assert(!UI_EMOJI_RE.test(it.description || ""), `emoji in model desc: ${it.description}`);
     }
-    const target = items.find((i) => i.value === "auto/deepseek-v4.1-flash");
-    assert(target, "expected auto/deepseek-v4.1-flash in live /v1/models QuickPick");
+    const target = LIVE_DISCOVERED_MODEL
+      ? items.find((i) => i.value === LIVE_DISCOVERED_MODEL)
+      : (items.find((i) => i.value === LIVE_MODEL) || items[0]);
+    assert(target, `expected target model in live /v1/models QuickPick`);
+    pickedModel = target.value;
     return target;
   };
 
   await commandHandlers["dsAutocomplete.fetchModels"]();
-  assert.strictEqual(settings.model, "auto/deepseek-v4.1-flash");
-  assert(statusBarText.includes("V4.1 Flash"), `expected status bar to reflect V4.1 Flash, got ${statusBarText}`);
+  discoveredLiveModel = pickedModel;
+  assert.strictEqual(settings.model, pickedModel);
+  assert(statusBarText.startsWith("$(symbol-text) DS "), `expected formatted DS status bar, got ${statusBarText}`);
   return { preview: `fetched=${seenCount} models, selected=${settings.model}` };
 });
 
-addCase("V5", "V5-02", "typescript", "Live FIM with fetched auto/deepseek-v4.1-flash succeeds & compiles", async () => {
-  await resetHarnessAsync({ model: "auto/deepseek-v4.1-flash", debounceMs: 15 });
+addCase("V5", "V5-02", "typescript", "Live FIM with fetched model succeeds & compiles", async () => {
+  const chosenModel = discoveredLiveModel || LIVE_MODEL;
+  await resetHarnessAsync({ model: chosenModel, debounceMs: 15 });
   const { doc, pos } = mkDoc(
     "export function clampRate(rate: number): number {\n  return §\n}\n",
     "typescript",
@@ -3000,25 +3012,26 @@ addCase("V5", "V5-02", "typescript", "Live FIM with fetched auto/deepseek-v4.1-f
   const calls = httpCalls.slice(callStart);
   assert.strictEqual(calls.length, 1);
   assert.strictEqual(calls[0].statusCode, 200);
-  assert.strictEqual(calls[0].requestBody.model, "auto/deepseek-v4.1-flash");
+  assert.strictEqual(calls[0].requestBody.model, chosenModel);
   assert(items.length === 1 && items[0].insertText.trim().length > 0);
   const spliced = spliceCompletion(doc, pos, items[0]);
   queueCompileCheck("V5-02", "typescript", "autoModel.ts", spliced);
   return { preview: items[0].insertText };
 });
 
-addCase("V5", "V5-03", "javascript", "Empty settings.apiKey + dsAutocomplete.setApiKey('magpie') (SecretStorage) -> Bearer magpie & FIM passes", async () => {
+addCase("V5", "V5-03", "javascript", "Empty settings.apiKey + dsAutocomplete.setApiKey(LIVE_API_KEY) (SecretStorage) -> Bearer header & FIM passes", async () => {
+  assert(LIVE_API_KEY.length > 0, "Set DS_API_KEY env var before running V5 live tests");
   const secrets = makeFakeSecrets("");
   await resetHarnessAsync({ apiKey: "", debounceMs: 15 }, { secrets });
 
   inputBoxHandler = (opts) => {
     assert.strictEqual(opts.password, true);
-    return "magpie";
+    return LIVE_API_KEY;
   };
   await commandHandlers["dsAutocomplete.setApiKey"]();
   assert.strictEqual(settings.apiKey, "", "SecretStorage must NOT write plaintext settings.apiKey");
-  assert.strictEqual(secrets._store.get(configMod.SECRET_API_KEY_NAME), "magpie");
-  assert(infoMessages.every((m) => !m.msg.includes("magpie")), "must never echo secret in UI info message");
+  assert.strictEqual(secrets._store.get(configMod.SECRET_API_KEY_NAME), LIVE_API_KEY);
+  assert(infoMessages.every((m) => !m.msg.includes(LIVE_API_KEY)), "must never echo secret in UI info message");
 
   const { doc, pos } = mkDoc("const doubled = [1, 2, 3].map(n => §);\n", "javascript");
   const callStart = httpCalls.length;
@@ -3030,20 +3043,21 @@ addCase("V5", "V5-03", "javascript", "Empty settings.apiKey + dsAutocomplete.set
   );
   const calls = httpCalls.slice(callStart);
   assert.strictEqual(calls.length, 1);
-  assert.strictEqual(calls[0].headers.Authorization || calls[0].headers.authorization, "Bearer magpie");
+  assert.strictEqual(calls[0].headers.Authorization || calls[0].headers.authorization, `Bearer ${LIVE_API_KEY}`);
   assert.strictEqual(calls[0].statusCode, 200);
   assert(items.length === 1 && items[0].insertText.trim().length > 0);
   return { preview: items[0].insertText };
 });
 
-addCase("V5", "V5-04", "javascript", "Wrong settings.apiKey='wrong' + SecretStorage='magpie' -> SecretStorage overrides for /v1/models & FIM", async () => {
-  const secrets = makeFakeSecrets("magpie");
+addCase("V5", "V5-04", "javascript", "Wrong settings.apiKey='wrong' + SecretStorage=LIVE_API_KEY -> SecretStorage overrides for /v1/models & FIM", async () => {
+  assert(LIVE_API_KEY.length > 0, "Set DS_API_KEY env var before running V5 live tests");
+  const secrets = makeFakeSecrets(LIVE_API_KEY);
   await resetHarnessAsync({ apiKey: "wrong", debounceMs: 15 }, { secrets });
-  assert.strictEqual(configMod.getApiKey(), "magpie");
+  assert.strictEqual(configMod.getApiKey(), LIVE_API_KEY);
 
   const callStart = httpCalls.length;
   const models = await transportMod.fetchRemoteModels(DEFAULT_SETTINGS.apiBase, configMod.getApiKey());
-  assert(models.length >= 10, `expected >= 10 models via SecretStorage key, got ${models.length}`);
+  assert(models.length >= 1, `expected >= 1 model via SecretStorage key, got ${models.length}`);
 
   const { doc, pos } = mkDoc("const tripled = [2, 4].map(n => §);\n", "javascript");
   const items = await capturedInlineProvider.provideInlineCompletionItems(
@@ -3055,16 +3069,17 @@ addCase("V5", "V5-04", "javascript", "Wrong settings.apiKey='wrong' + SecretStor
   const calls = httpCalls.slice(callStart);
   assert.strictEqual(calls.length, 2);
   for (const c of calls) {
-    assert.strictEqual(c.headers.Authorization || c.headers.authorization, "Bearer magpie");
+    assert.strictEqual(c.headers.Authorization || c.headers.authorization, `Bearer ${LIVE_API_KEY}`);
     assert.strictEqual(c.statusCode, 200);
   }
   assert(items.length === 1 && items[0].insertText.trim().length > 0);
   return { preview: `models=${models.length} fim=${JSON.stringify(items[0].insertText)}` };
 });
 
-addCase("V5", "V5-05", "javascript", "Clear SecretStorage via setSecretApiKey('') -> falls back to settings.apiKey='magpie', live FIM passes", async () => {
+addCase("V5", "V5-05", "javascript", "Clear SecretStorage via setSecretApiKey('') -> falls back to settings.apiKey, live FIM passes", async () => {
+  assert(LIVE_API_KEY.length > 0, "Set DS_API_KEY env var before running V5 live tests");
   const secrets = makeFakeSecrets("stale-wrong-secret");
-  await resetHarnessAsync({ apiKey: "magpie", debounceMs: 15 }, { secrets });
+  await resetHarnessAsync({ apiKey: LIVE_API_KEY, debounceMs: 15 }, { secrets });
   assert.strictEqual(configMod.getApiKey(), "stale-wrong-secret");
 
   // Verify dsAutocomplete.setApiKey(undefined) (Esc) cancels safely without modifying key
@@ -3072,11 +3087,11 @@ addCase("V5", "V5-05", "javascript", "Clear SecretStorage via setSecretApiKey(''
   await commandHandlers["dsAutocomplete.setApiKey"]();
   assert.strictEqual(configMod.getApiKey(), "stale-wrong-secret");
 
-  // Clear SecretStorage via dsAutocomplete.setApiKey('') -> falls back to settings.apiKey='magpie'
+  // Clear SecretStorage via dsAutocomplete.setApiKey('') -> falls back to settings.apiKey
   inputBoxHandler = () => "";
   await commandHandlers["dsAutocomplete.setApiKey"]();
   assert.strictEqual(state.secretApiKey, "");
-  assert.strictEqual(configMod.getApiKey(), "magpie");
+  assert.strictEqual(configMod.getApiKey(), LIVE_API_KEY);
 
   const { doc, pos } = mkDoc("const squared = [3, 5].map(n => §);\n", "javascript");
   const callStart = httpCalls.length;
@@ -3088,14 +3103,14 @@ addCase("V5", "V5-05", "javascript", "Clear SecretStorage via setSecretApiKey(''
   );
   const calls = httpCalls.slice(callStart);
   assert.strictEqual(calls.length, 1);
-  assert.strictEqual(calls[0].headers.Authorization || calls[0].headers.authorization, "Bearer magpie");
+  assert.strictEqual(calls[0].headers.Authorization || calls[0].headers.authorization, `Bearer ${LIVE_API_KEY}`);
   assert.strictEqual(calls[0].statusCode, 200);
   assert(items.length === 1 && items[0].insertText.trim().length > 0);
   return { preview: items[0].insertText };
 });
 
 addCase("V5", "V5-06", "multi", "switchModel QuickPick schema (2 sep, 5 thinking, 4 models, 4 actions, 0 emojis) + live thinking switch", async () => {
-  await resetHarnessAsync({ model: "workbuddy-ai/deepseek-v4.1-flash", chatThinking: "fast", enabled: true });
+  await resetHarnessAsync({ model: LIVE_MODEL, chatThinking: "fast", enabled: true });
   showQuickPickHandler = (items) => {
     const seps = items.filter((i) => i.kind === mockVscode.QuickPickItemKind.Separator);
     const thinks = items.filter((i) => i.kind === "thinking");

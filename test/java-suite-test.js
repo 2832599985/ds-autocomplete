@@ -23,7 +23,7 @@ const fs = require("fs");
 const os = require("os");
 const { spawnSync } = require("child_process");
 
-const JAVAC = process.env.JAVAC || "C:\\_DEV\\Java\\jdk-21\\bin\\javac.exe";
+const JAVAC = process.env.JAVAC || process.env.JAVAC_EXE || (process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, "bin", process.platform === "win32" ? "javac.exe" : "javac") : "javac");
 
 // ── Settings (package.json defaults, fast debounce) ─────────────────────────
 const defaultSettings = {

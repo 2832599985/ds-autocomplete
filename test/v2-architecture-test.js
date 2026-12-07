@@ -2185,7 +2185,7 @@ test(S7, "S7-05", "live requestFIM sends SecretStorage API key in Authorization 
 });
 
 test(S7, "S7-06", "resolveModelsUrl handles all supported apiBase patterns and preserves query strings", () => {
-  assert.strictEqual(transportMod.resolveModelsUrl("http://127.0.0.1:3425"), "http://127.0.0.1:3425/v1/models");
+  assert.strictEqual(transportMod.resolveModelsUrl("http://127.0.0.1:8080"), "http://127.0.0.1:8080/v1/models");
   assert.strictEqual(transportMod.resolveModelsUrl("https://api.deepseek.com/beta/completions"), "https://api.deepseek.com/v1/models");
   assert.strictEqual(transportMod.resolveModelsUrl("https://api.deepseek.com/v1/chat/completions"), "https://api.deepseek.com/v1/models");
   assert.strictEqual(transportMod.resolveModelsUrl("https://proxy.io/gw/v1"), "https://proxy.io/gw/v1/models");
@@ -2201,18 +2201,18 @@ test(S7, "S7-07", "fetchRemoteModels requests /v1/models with Bearer key, dedupl
   routeHandler = async (req, res, rec) => {
     assert.strictEqual(rec.method, "GET");
     assert.strictEqual(rec.url, "/v1/models");
-    assert.strictEqual(rec.headers.authorization, "Bearer magpie-key");
+    assert.strictEqual(rec.headers.authorization, "Bearer test-api-key");
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({
       data: [
-        { id: "workbuddy-ai/deepseek-v4.1-flash", display_name: "DeepSeek V4.1 Flash", owned_by: "workbuddy-ai" },
+        { id: "vendor-ai/deepseek-v4.1-flash", display_name: "DeepSeek V4.1 Flash", owned_by: "vendor-ai" },
         { id: "alpha-coder", owned_by: "local" },
-        { id: "workbuddy-ai/deepseek-v4.1-flash", display_name: "Duplicate" },
+        { id: "vendor-ai/deepseek-v4.1-flash", display_name: "Duplicate" },
       ],
     }));
   };
-  const models = await transportMod.fetchRemoteModels(serverBaseUrl + "/beta/completions", "magpie-key");
-  assert.deepStrictEqual(models.map((m) => m.id), ["alpha-coder", "workbuddy-ai/deepseek-v4.1-flash"]);
+  const models = await transportMod.fetchRemoteModels(serverBaseUrl + "/beta/completions", "test-api-key");
+  assert.deepStrictEqual(models.map((m) => m.id), ["alpha-coder", "vendor-ai/deepseek-v4.1-flash"]);
   assert.strictEqual(models[0].display_name, "alpha-coder");
   assert.strictEqual(models[1].display_name, "DeepSeek V4.1 Flash");
 });
@@ -2245,7 +2245,7 @@ test(S7, "S7-09", "dsAutocomplete.fetchModels updates settings.model via QuickPi
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({
       data: [
-        { id: "workbuddy-ai/deepseek-v4.1-flash", display_name: "DeepSeek V4.1 Flash", owned_by: "workbuddy-ai" },
+        { id: "vendor-ai/deepseek-v4.1-flash", display_name: "DeepSeek V4.1 Flash", owned_by: "vendor-ai" },
         { id: "deepseek-v4-flash", display_name: "DeepSeek V4 Flash" },
       ],
     }));
@@ -2256,16 +2256,16 @@ test(S7, "S7-09", "dsAutocomplete.fetchModels updates settings.model via QuickPi
     for (const it of items) assert(!UI_EMOJI_RE.test(it.label) && !UI_EMOJI_RE.test(it.description));
     const cur = items.find((i) => i.value === "deepseek-v4-flash");
     assert(cur.description.startsWith("当前 · "));
-    return items.find((i) => i.value === "workbuddy-ai/deepseek-v4.1-flash");
+    return items.find((i) => i.value === "vendor-ai/deepseek-v4.1-flash");
   };
   await commandHandlers["dsAutocomplete.fetchModels"]();
-  assert.strictEqual(settings.model, "workbuddy-ai/deepseek-v4.1-flash");
+  assert.strictEqual(settings.model, "vendor-ai/deepseek-v4.1-flash");
   assert.strictEqual(statusBarText, "$(symbol-text) DS V4.1 Flash · Fast");
 
   // Cancel keeps model unchanged
   showQuickPickHandler = () => null;
   await commandHandlers["dsAutocomplete.fetchModels"]();
-  assert.strictEqual(settings.model, "workbuddy-ai/deepseek-v4.1-flash");
+  assert.strictEqual(settings.model, "vendor-ai/deepseek-v4.1-flash");
 
   // Empty model list warns cleanly
   routeHandler = async (_req, res) => {

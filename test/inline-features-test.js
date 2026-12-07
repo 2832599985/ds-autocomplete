@@ -24,7 +24,7 @@ const { spawnSync } = require("child_process");
 
 const ROOT = path.resolve(__dirname, "..");
 const PKG_PATH = path.join(ROOT, "package.json");
-const JAVAC = process.env.JAVAC || "C:\\_DEV\\Java\\jdk-21\\bin\\javac.exe";
+const JAVAC = process.env.JAVAC || process.env.JAVAC_EXE || (process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, "bin", process.platform === "win32" ? "javac.exe" : "javac") : "javac");
 
 // ── Settings (package.json defaults) ────────────────────────────────────────
 const defaultSettings = {
@@ -3571,9 +3571,9 @@ test(S7, "S7-07", "switchThinking updates settings.chatThinking, statusBarText, 
   assert.strictEqual(settings.chatThinking, "high");
 });
 
-test(S7, "S7-08", "switchModel handles thinking items, model items, and vendor-prefixed models (workbuddy-ai/deepseek-v4.1-flash) cleanly", async () => {
+test(S7, "S7-08", "switchModel handles thinking items, model items, and vendor-prefixed models (vendor-ai/deepseek-v4.1-flash) cleanly", async () => {
   resetUiState();
-  settings.model = "workbuddy-ai/deepseek-v4.1-flash";
+  settings.model = "vendor-ai/deepseek-v4.1-flash";
   settings.chatThinking = "fast";
   fireConfigChange("dsAutocomplete.model", "dsAutocomplete.chatThinking");
   assert.strictEqual(statusBarText, "$(symbol-text) DS V4.1 Flash · Fast");
@@ -3601,7 +3601,7 @@ test(S7, "S7-08", "switchModel handles thinking items, model items, and vendor-p
   };
   await commandHandlers["dsAutocomplete.switchModel"]();
   assert.strictEqual(settings.chatThinking, "max");
-  assert.strictEqual(settings.model, "workbuddy-ai/deepseek-v4.1-flash");
+  assert.strictEqual(settings.model, "vendor-ai/deepseek-v4.1-flash");
   assert.strictEqual(statusBarText, "$(symbol-text) DS V4.1 Flash · Max");
   await sleep(100);
   assert(ed.decorationLog.length > logsBefore, "selection hint should refresh when switching thinking via switchModel");

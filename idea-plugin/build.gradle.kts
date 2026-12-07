@@ -37,9 +37,10 @@ repositories {
 dependencies {
     intellijPlatform {
         val localIdea = providers.gradleProperty("ideaLocalPath")
-            .orElse("D:/Program Files/JetBrains/IntelliJ IDEA 2026.3")
+            .orElse(providers.environmentVariable("IDEA_LOCAL_PATH"))
+            .orElse("")
             .get()
-        if (File(localIdea).exists()) {
+        if (localIdea.isNotBlank() && File(localIdea).exists()) {
             local(localIdea)
         } else {
             intellijIdea("2026.3")
@@ -73,7 +74,7 @@ intellijPlatform {
         description = "DeepSeek V4/V4.1 inline code autocomplete, selection inline edit, comment generation, next-edit prediction, and Java PSI context integration for IntelliJ IDEA."
         vendor {
             name = "ds-autocomplete"
-            url = "https://github.com/heshuren371/ds-autocomplete"
+            url = "https://github.com/2832599985/ds-autocomplete"
         }
         ideaVersion {
             sinceBuild = "253"
@@ -92,7 +93,7 @@ tasks {
     }
 
     register<Test>("liveBenchmark") {
-        description = "Runs live DeepSeek V4.1 + javac verification benchmarks against http://127.0.0.1:3425."
+        description = "Runs live DeepSeek V4.1 + javac verification benchmarks (configure via -Dds.apiBase/-Dds.apiKey/-Dds.model or DS_API_BASE/DS_API_KEY/DS_MODEL)."
         group = "verification"
         dependsOn("prepareTest")
         testClassesDirs = files({ project.tasks.named<Test>("test").get().testClassesDirs })
@@ -100,9 +101,10 @@ tasks {
         useJUnitPlatform {
             includeTags("live")
         }
-        systemProperty("ds.apiBase", providers.systemProperty("ds.apiBase").orElse("http://127.0.0.1:3425").get())
-        systemProperty("ds.apiKey", providers.systemProperty("ds.apiKey").orElse("magpie").get())
-        systemProperty("ds.model", providers.systemProperty("ds.model").orElse("workbuddy-ai/deepseek-v4.1-flash").get())
+        systemProperty("ds.apiBase", providers.systemProperty("ds.apiBase").orElse(providers.environmentVariable("DS_API_BASE")).orElse("https://api.deepseek.com/beta/completions").get())
+        systemProperty("ds.apiKey", providers.systemProperty("ds.apiKey").orElse(providers.environmentVariable("DS_API_KEY")).orElse("").get())
+        systemProperty("ds.model", providers.systemProperty("ds.model").orElse(providers.environmentVariable("DS_MODEL")).orElse("deepseek-v4.1-flash").get())
+        systemProperty("ds.discoveredModel", providers.systemProperty("ds.discoveredModel").orElse(providers.environmentVariable("DS_DISCOVERED_MODEL")).orElse("").get())
         testLogging {
             events("passed", "skipped", "failed")
             showStandardStreams = true

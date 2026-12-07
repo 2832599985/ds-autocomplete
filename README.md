@@ -1,6 +1,9 @@
 # DS Autocomplete
 
-直连 DeepSeek API 的 VS Code 行内代码自动补全与智能编辑扩展（零中间商额度限制、零外部 npm 运行时依赖）。支持原生 FIM 端点（`/beta/completions`）、兼容 OpenAI 网关的 Chat-FIM（`/v1/chat/completions`）、Cursor 风格选中代码行内修改与右键生成注释、全局下一处编辑预测（NES），以及多语言词法级括号配平。
+直连 DeepSeek API 的多 IDE 代码自动补全与智能编辑项目（零中间商额度限制）。基于原 `ds-autocomplete` 扩展深度重构与持续维护，当前同时包含：
+
+- **VS Code 扩展**（仓库根目录，零外部 npm 依赖，详见下文）
+- **IntelliJ IDEA 原生插件**（位于 [idea-plugin/](idea-plugin/README.md)，纯 Kotlin/JVM 构建，详见 [idea-plugin/README.md](idea-plugin/README.md)）
 
 ---
 
@@ -150,8 +153,8 @@ npm run check
 # 先执行工程门禁，再依次运行全部确定性测试套件并输出汇总耗时表
 npm test
 
-# 运行真实接口括号配平基准测试（需要本地/网关测试环境）
-npm run test:live
+# 运行真机对比/基准测试时，通过环境变量传入自己的接口地址、API Key 与模型
+DS_API_BASE=https://api.deepseek.com/beta/completions DS_API_KEY=your-api-key DS_MODEL=deepseek-v4.1-flash npm run test:live
 ```
 
 ---

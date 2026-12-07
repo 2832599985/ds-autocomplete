@@ -24,7 +24,7 @@
 打开 `Settings -> Tools -> DS Autocomplete`：
 
 - **API Key**：通过 IntelliJ `PasswordSafe` 系统凭据库加密保存，不以明文写入项目或插件配置 XML。
-- **API Base URL**：支持官方原生 FIM（留空或 `https://api.deepseek.com/beta/completions`）、OpenAI 兼容网关及本地代理（如 `http://127.0.0.1:3425`）。
+- **API Base URL**：支持官方原生 FIM（留空或 `https://api.deepseek.com/beta/completions`）、OpenAI 兼容网关及本地代理（如 `http://127.0.0.1:8080/v1`）。
 - **模型管理**：内置常用模型快捷选项，支持一键从远端 `/v1/models` 接口拉取可用模型列表，并提供连接测试按钮。
 - **补全长度策略（`Smart` / `Line` / `Block`）**：默认启用 `Smart` 智能精简模式——行内表达式或已有代码的块内只补 1~2 句即停，空代码块/注释后/`@Override` 单成员仅补当前这一个逻辑块（绝不一次倾倒多个并列方法）；如需强制展开完整多行可直接按 `Alt+Shift+\`，或切换为 `Line`（单句极简）/ `Block`（完整多行）。
 - **5 档思考强度（Thinking Tier）**：支持在设置面板与控制中心随时切换 `Fast`（极速，关闭思考）/ `Low` / `Medium` / `High` / `Max`。
@@ -46,12 +46,12 @@
 
 ## 构建与测试命令
 
-在 `idea-plugin` 目录下执行（确保 `JAVA_HOME` 指向 JDK 25）：
+在 `idea-plugin` 目录下执行（确保 `JAVA_HOME` 指向 JDK 25；如本机已安装 IDEA 可附带 `-PideaLocalPath="..."` 复用本地 SDK 加快构建）：
 
 ```powershell
 # 运行确定性 JUnit 5 单元测试套件并打包安装归档
 .\gradlew.bat test buildPlugin --no-daemon
 
-# 运行真机 DeepSeek V4.1 + JDK javac / Python py_compile 实测基准（默认连接 http://127.0.0.1:3425）
-.\gradlew.bat liveBenchmark --no-daemon
+# 运行真机 DeepSeek V4.1 + JDK javac / Python py_compile 实测基准（需配置自己的接口地址与 Key，也可用 DS_API_BASE / DS_API_KEY / DS_MODEL 环境变量）
+.\gradlew.bat liveBenchmark "-Dds.apiBase=https://api.deepseek.com/beta/completions" "-Dds.apiKey=your-api-key" "-Dds.model=deepseek-v4.1-flash" --no-daemon
 ```

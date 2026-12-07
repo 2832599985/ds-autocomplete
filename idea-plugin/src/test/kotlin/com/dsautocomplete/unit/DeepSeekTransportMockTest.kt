@@ -162,10 +162,10 @@ class DeepSeekTransportMockTest {
         assertFalse(DeepSeekTransport.isChatFimBase("https://api.deepseek.com/v1/completions"))
         assertFalse(DeepSeekTransport.isChatFimBase("https://api.deepseek.com/beta/completions?v=1"))
         assertFalse(DeepSeekTransport.isChatFimBase(""))
-        assertTrue(DeepSeekTransport.isChatFimBase("http://127.0.0.1:3425/v1"))
-        assertTrue(DeepSeekTransport.isChatFimBase("http://127.0.0.1:3425/v1/chat/completions"))
-        assertTrue(DeepSeekTransport.isChatFimBase("http://127.0.0.1:3425/v1/chat/completions?foo=bar"))
-        assertTrue(DeepSeekTransport.isChatFimBase("http://127.0.0.1:3425"))
+        assertTrue(DeepSeekTransport.isChatFimBase("http://127.0.0.1:8080/v1"))
+        assertTrue(DeepSeekTransport.isChatFimBase("http://127.0.0.1:8080/v1/chat/completions"))
+        assertTrue(DeepSeekTransport.isChatFimBase("http://127.0.0.1:8080/v1/chat/completions?foo=bar"))
+        assertTrue(DeepSeekTransport.isChatFimBase("http://127.0.0.1:8080"))
     }
 
     @Test
@@ -179,20 +179,20 @@ class DeepSeekTransportMockTest {
             DeepSeekTransport.resolveChatUrl("https://api.deepseek.com/v1/completions"),
         )
         assertEquals(
-            "http://127.0.0.1:3425/v1/chat/completions",
-            DeepSeekTransport.resolveChatUrl("http://127.0.0.1:3425/v1"),
+            "http://127.0.0.1:8080/v1/chat/completions",
+            DeepSeekTransport.resolveChatUrl("http://127.0.0.1:8080/v1"),
         )
         assertEquals(
-            "http://127.0.0.1:3425/v1/chat/completions",
-            DeepSeekTransport.resolveChatUrl("http://127.0.0.1:3425/v1/chat/completions"),
+            "http://127.0.0.1:8080/v1/chat/completions",
+            DeepSeekTransport.resolveChatUrl("http://127.0.0.1:8080/v1/chat/completions"),
         )
         assertEquals(
-            "http://127.0.0.1:3425/v1/chat/completions",
-            DeepSeekTransport.resolveChatUrl("http://127.0.0.1:3425"),
+            "http://127.0.0.1:8080/v1/chat/completions",
+            DeepSeekTransport.resolveChatUrl("http://127.0.0.1:8080"),
         )
         assertEquals(
-            "http://127.0.0.1:3425/v1/chat/completions?k=1",
-            DeepSeekTransport.resolveChatUrl("http://127.0.0.1:3425/v1?k=1"),
+            "http://127.0.0.1:8080/v1/chat/completions?k=1",
+            DeepSeekTransport.resolveChatUrl("http://127.0.0.1:8080/v1?k=1"),
         )
     }
 
@@ -207,20 +207,20 @@ class DeepSeekTransportMockTest {
             DeepSeekTransport.resolveModelsUrl("https://api.deepseek.com/v1/completions"),
         )
         assertEquals(
-            "http://127.0.0.1:3425/v1/models",
-            DeepSeekTransport.resolveModelsUrl("http://127.0.0.1:3425/v1"),
+            "http://127.0.0.1:8080/v1/models",
+            DeepSeekTransport.resolveModelsUrl("http://127.0.0.1:8080/v1"),
         )
         assertEquals(
-            "http://127.0.0.1:3425/v1/models",
-            DeepSeekTransport.resolveModelsUrl("http://127.0.0.1:3425/v1/chat/completions"),
+            "http://127.0.0.1:8080/v1/models",
+            DeepSeekTransport.resolveModelsUrl("http://127.0.0.1:8080/v1/chat/completions"),
         )
         assertEquals(
-            "http://127.0.0.1:3425/v1/models",
-            DeepSeekTransport.resolveModelsUrl("http://127.0.0.1:3425"),
+            "http://127.0.0.1:8080/v1/models",
+            DeepSeekTransport.resolveModelsUrl("http://127.0.0.1:8080"),
         )
         assertEquals(
-            "http://127.0.0.1:3425/v1/models?org=test",
-            DeepSeekTransport.resolveModelsUrl("http://127.0.0.1:3425/beta/completions?org=test"),
+            "http://127.0.0.1:8080/v1/models?org=test",
+            DeepSeekTransport.resolveModelsUrl("http://127.0.0.1:8080/beta/completions?org=test"),
         )
     }
 
@@ -261,7 +261,7 @@ class DeepSeekTransportMockTest {
         val cfg = TransportConfig(
             apiBase = "$baseUrl/v1/chat/completions",
             apiKey = "test-key",
-            model = "workbuddy-ai/deepseek-v4.1-flash",
+            model = "vendor-ai/deepseek-v4.1-flash",
             maxTokens = 120,
             multiLine = true,
         )

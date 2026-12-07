@@ -1,8 +1,8 @@
 // Live Production Benchmark for ds-autocomplete
-// Exercises the REAL extension.js provider against the live local proxy:
-//   apiBase: http://127.0.0.1:3425
-//   apiKey:  magpie
-//   model:   workbuddy-ai/deepseek-v4.1-flash
+// Exercises the REAL extension.js provider against a configured API endpoint:
+//   DS_API_BASE (default: https://api.deepseek.com/beta/completions)
+//   DS_API_KEY  (required for live runs)
+//   DS_MODEL    (default: deepseek-v4.1-flash)
 //
 // Run: node test/live-prod-benchmark.js
 // Optional flags: --filter=<prefix>  --smoke
@@ -19,11 +19,15 @@ const args = process.argv.slice(2);
 const filterArg = (args.find((a) => a.startsWith("--filter=")) || "").slice(9);
 const smokeMode = args.includes("--smoke");
 
-// ── Default settings (mirroring package.json + live local server) ────
+const LIVE_API_BASE = process.env.DS_API_BASE || "https://api.deepseek.com/beta/completions";
+const LIVE_API_KEY = process.env.DS_API_KEY || "";
+const LIVE_MODEL = process.env.DS_MODEL || "deepseek-v4.1-flash";
+
+// ── Default settings (mirroring package.json + env-configurable live endpoint) ────
 const DEFAULT_SETTINGS = {
-  apiKey: "magpie",
-  model: "workbuddy-ai/deepseek-v4.1-flash",
-  apiBase: "http://127.0.0.1:3425",
+  apiKey: LIVE_API_KEY,
+  model: LIVE_MODEL,
+  apiBase: LIVE_API_BASE,
   maxTokens: 80,
   temperature: 0,
   debounceMs: 100,

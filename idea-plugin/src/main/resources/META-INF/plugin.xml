@@ -1,7 +1,7 @@
 <idea-plugin>
     <id>com.dsautocomplete.idea</id>
     <name>DS Autocomplete</name>
-    <vendor url="https://github.com/heshuren371/ds-autocomplete">ds-autocomplete</vendor>
+    <vendor url="https://github.com/2832599985/ds-autocomplete">ds-autocomplete</vendor>
     <description><![CDATA[
     DeepSeek V4/V4.1 inline code autocomplete, selection inline edit, comment generation, next-edit prediction, and Java PSI context integration for IntelliJ IDEA.
     ]]></description>

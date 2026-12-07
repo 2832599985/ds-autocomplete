@@ -7,10 +7,10 @@
   "icon": "assets/icon.png",
   "repository": {
     "type": "git",
-    "url": "https://github.com/heshuren371/ds-autocomplete"
+    "url": "https://github.com/2832599985/ds-autocomplete"
   },
   "bugs": {
-    "url": "https://github.com/heshuren371/ds-autocomplete/issues"
+    "url": "https://github.com/2832599985/ds-autocomplete/issues"
   },
   "license": "MIT",
   "engines": {

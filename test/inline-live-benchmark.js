@@ -1,8 +1,8 @@
 // Live Production Benchmark for Selection Inline Edit & Context-Menu Comment Generation
-// Exercises the REAL extension.js commands against the live local server:
-//   apiBase: http://127.0.0.1:3425
-//   apiKey:  magpie
-//   model:   workbuddy-ai/deepseek-v4.1-flash
+// Exercises the REAL extension.js commands against a configured API endpoint:
+//   DS_API_BASE (default: https://api.deepseek.com/beta/completions)
+//   DS_API_KEY  (required for live runs)
+//   DS_MODEL    (default: deepseek-v4.1-flash)
 //
 // 31 realistic live scenarios across Java, Python, TypeScript, JavaScript, and Go:
 //   - Feature 1 (F1, 16 cases): Selection Inline Edit (Optimize, FixBugs, Validation/Exception,
@@ -40,14 +40,17 @@ const filterArg = (args.find((a) => a.startsWith("--filter=")) || "").slice(9);
 const selfCheckMode = args.includes("--selfcheck");
 const verbose = args.includes("--verbose");
 const listOnly = args.includes("--list");
-const JAVAC = process.env.JAVAC_EXE || "C:\\_DEV\\Java\\jdk-21\\bin\\javac.exe";
+const JAVAC = process.env.JAVAC || process.env.JAVAC_EXE || (process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, "bin", process.platform === "win32" ? "javac.exe" : "javac") : "javac");
 const PYTHON = process.env.PYTHON_EXE || "python";
+const LIVE_API_BASE = process.env.DS_API_BASE || "https://api.deepseek.com/beta/completions";
+const LIVE_API_KEY = process.env.DS_API_KEY || "";
+const LIVE_MODEL = process.env.DS_MODEL || "deepseek-v4.1-flash";
 
-// ── Default settings (live local proxy) ──────────────────────────────
+// ── Default settings (env-configurable live endpoint) ──────────────────
 const DEFAULT_SETTINGS = {
-  apiKey: "magpie",
-  model: "workbuddy-ai/deepseek-v4.1-flash",
-  apiBase: "http://127.0.0.1:3425",
+  apiKey: LIVE_API_KEY,
+  model: LIVE_MODEL,
+  apiBase: LIVE_API_BASE,
   maxTokens: 80,
   temperature: 0,
   debounceMs: 100,
@@ -441,7 +444,7 @@ const mockVscode = {
   Uri: { parse: (s) => ({ toString: () => s }) },
 };
 
-// ── Transparent HTTP Spy (passes straight through to http://127.0.0.1:3425) ──
+// ── Transparent HTTP Spy (passes straight through to configured apiBase) ──
 const httpCalls = [];
 const realHttpRequest = http.request.bind(http);
 
