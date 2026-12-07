@@ -2,6 +2,7 @@ package com.dsautocomplete.completion
 
 import com.dsautocomplete.core.postprocess.PostProcessor
 import com.dsautocomplete.settings.DsCredentialStore
+import com.dsautocomplete.settings.DsProjectLifecycleService
 import com.dsautocomplete.settings.DsRuntimeService
 import com.dsautocomplete.settings.DsSettingsService
 import com.intellij.codeInsight.inline.completion.InlineCompletion
@@ -19,6 +20,7 @@ import com.intellij.openapi.fileEditor.FileEditorManagerEvent
 import com.intellij.openapi.fileEditor.FileEditorManagerListener
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.startup.ProjectActivity
+import com.intellij.psi.impl.source.tree.injected.InjectedLanguageEditorUtil
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -40,7 +42,8 @@ class DsEditorActivityStartup : ProjectActivity {
             )
         }
 
-        val connection = project.messageBus.simpleConnect()
+        val projectDisposable = DsProjectLifecycleService.getInstance(project)
+        val connection = project.messageBus.connect(projectDisposable)
         connection.subscribe(
             FileEditorManagerListener.FILE_EDITOR_MANAGER,
             object : FileEditorManagerListener {
@@ -70,8 +73,14 @@ class DsEditorActivityStartup : ProjectActivity {
                                     if (conflict) {
                                         return@invokeLater
                                     }
-                                    InlineCompletion.getHandlerOrNull(editor)
-                                        ?.invokeEvent(DsPostLookupInlineEvent(editor))
+                                    val topEditor = InjectedLanguageEditorUtil.getTopLevelEditor(editor)
+                                    val targetEditor = if (InlineCompletion.getHandlerOrNull(topEditor) != null) {
+                                        topEditor
+                                    } else {
+                                        editor
+                                    }
+                                    InlineCompletion.getHandlerOrNull(targetEditor)
+                                        ?.invokeEvent(DsPostLookupInlineEvent(targetEditor))
                                 }
                             }
                         },
@@ -86,6 +95,9 @@ class DsEditorActivityStartup : ProjectActivity {
     ) : DocumentListener {
         override fun documentChanged(event: DocumentEvent) {
             val document = event.document
+            if (!document.isWritable) {
+                return
+            }
             val virtualFile = FileDocumentManager.getInstance().getFile(document)
             val uri = virtualFile?.url ?: ""
 

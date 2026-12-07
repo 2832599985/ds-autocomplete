@@ -18,6 +18,7 @@ const {
   RECENT_EDITS_TTL_MS,
   indentWidth,
   safeLineAt,
+  resolveEffectiveMultiLine,
 } = require("./constants");
 const { state } = require("./state");
 const { config, dbg } = require("./config");
@@ -280,9 +281,11 @@ function reconcileCompletionBraces(cleaned, document, position, braceCtx) {
   cleaned = lines.join("\n").trimEnd();
   if (!cleaned.trim()) return "";
 
+  const { multiLine: effMultiLine } = resolveEffectiveMultiLine(config());
+
   if (
     strippedSingleLineAfterOpenBrace &&
-    config().get("multiLine") === true &&
+    effMultiLine &&
     !cleaned.includes("\n") &&
     !/^[ \t]/.test(cleaned)
   ) {
@@ -293,8 +296,8 @@ function reconcileCompletionBraces(cleaned, document, position, braceCtx) {
     compScan = scanCodeBrackets(cleaned, langId, initState);
   }
 
-  // B. Synthesize missing closing '}' (ONLY when multiLine === true)
-  if (config().get("multiLine") !== true) return cleaned;
+  // B. Synthesize missing closing '}' (ONLY when effective multiLine is enabled)
+  if (!effMultiLine) return cleaned;
 
   const buildEffLines = (ls) => {
     const eff = ls.slice();
@@ -779,7 +782,7 @@ function postProcessCompletion(cleaned, document, position, braceCtx = null) {
       const isIndentedNextLine = /^(?: {2,}|\t+)[ \t]*\S/.test(cleaned);
       const isInlineComment =
         !cleaned.includes("\n") && /^(?: {2,}|\t+)(?:#|\/\/|\/\*|--)/.test(cleaned);
-      if (!config().get("multiLine")) {
+      if (!resolveEffectiveMultiLine(config()).multiLine) {
         if (isIndentedNextLine && !isInlineComment) return "";
       } else if (!cleaned.startsWith("\n")) {
         const isCFamily = C_FAMILY_LANGS.has(document.languageId);

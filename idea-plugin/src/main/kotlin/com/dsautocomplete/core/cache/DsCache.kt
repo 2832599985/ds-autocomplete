@@ -2,6 +2,8 @@ package com.dsautocomplete.core.cache
 
 import com.dsautocomplete.core.model.DsConstants
 import com.dsautocomplete.core.model.RecentEdit
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import kotlin.math.roundToLong
 
 class PrefixSlidingCache(
@@ -23,17 +25,21 @@ class PrefixSlidingCache(
     internal var nowProvider: () -> Long = { System.currentTimeMillis() }
 
     private fun hashStr(s: String): String {
-        var h = 5381
-        for (ch in s) {
-            h = (h shl 5) + h + ch.code
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(s.toByteArray(StandardCharsets.UTF_8))
+        val sb = StringBuilder(24)
+        for (idx in 0 until 12) {
+            val v = digest[idx].toInt() and 0xFF
+            if (v < 0x10) sb.append('0')
+            sb.append(v.toString(16))
         }
-        return h.toString(36)
+        return sb.toString()
     }
 
     fun cacheKey(prefix: String, suffix: String, model: String): String {
         val prefixTail = if (prefix.length > 1500) prefix.substring(prefix.length - 1500) else prefix
         val suffixHead = if (suffix.length > 400) suffix.substring(0, 400) else suffix
-        return "$model|${hashStr(prefixTail)}|${hashStr(suffixHead)}"
+        return "$model|${prefixTail.length}:${hashStr(prefixTail)}|${suffixHead.length}:${hashStr(suffixHead)}"
     }
 
     fun getExact(key: String): String? {
@@ -138,7 +144,9 @@ object AdaptiveDebounce {
     ): Long {
         val base = if (baseMs >= 0L) baseMs else 200L
         if (base < 150L) return base
-        if (lastKeystrokeGapMs in 0L until 55L) return minOf(base + 70L, 300L)
+        if (lastKeystrokeGapMs in 0L until 55L) {
+            return if (base <= 300L) minOf(base + 70L, 300L) else base + 70L
+        }
 
         if (RE_FAST_PUNCT_BEFORE.containsMatchIn(linePrefixBeforeCaret)) {
             return maxOf(70L, (base * 0.45).roundToLong())

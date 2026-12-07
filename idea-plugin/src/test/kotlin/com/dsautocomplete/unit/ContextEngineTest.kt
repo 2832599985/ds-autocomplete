@@ -700,4 +700,70 @@ class ContextEngineTest {
         val cppOutline = PolyglotContextEngine.extractOutlineFast(cppHeader, "cpp")
         assertTrue(cppOutline.contains("int size()"), cppOutline)
     }
+
+    @Test
+    fun scanCodeLineHandlesTrailingBackslashInQuotedStringsWithoutCrash() {
+        val tsSrc = "function f() {}\nconst s = \"abc\\"
+        assertEquals("function f()", PolyglotContextEngine.extractOutlineFast(tsSrc, "typescript"))
+
+        val ktSrc = "fun f() {}\nval s = \"\\"
+        assertEquals("fun f()", PolyglotContextEngine.extractOutlineFast(ktSrc, "kotlin"))
+
+        val rsSrc = "fn f() {}\nlet c = '\\"
+        assertEquals("fn f()", PolyglotContextEngine.extractOutlineFast(rsSrc, "rust"))
+    }
+
+    @Test
+    fun shouldSkipHandlesEscapedQuotesCommentsAndRustLifetimes() {
+        val (escOpenDoc, escOpenCaret) = docWithCaret("String s = \"hello \\\"§\";", "java", "Esc.java")
+        assertTrue(PolyglotContextEngine.shouldSkip(escOpenDoc, escOpenCaret, ContextOptions(skipInString = true)))
+
+        val (escClosedDoc, escClosedCaret) = docWithCaret("String s = \"hello \\\"\"; §", "java", "Esc.java")
+        assertFalse(PolyglotContextEngine.shouldSkip(escClosedDoc, escClosedCaret, ContextOptions(skipInString = true)))
+
+        val (cmtDoc, cmtCaret) = docWithCaret("// don't skip §", "java", "Cmt.java")
+        assertFalse(PolyglotContextEngine.shouldSkip(cmtDoc, cmtCaret, ContextOptions(skipInString = true)))
+
+        val (aposDoc, aposCaret) = docWithCaret("String s = \"it's\"; §", "java", "Apos.java")
+        assertFalse(PolyglotContextEngine.shouldSkip(aposDoc, aposCaret, ContextOptions(skipInString = true)))
+
+        val (rustDoc, rustCaret) = docWithCaret("fn foo<'a>(x: §", "rust", "life.rs")
+        assertFalse(PolyglotContextEngine.shouldSkip(rustDoc, rustCaret, ContextOptions(skipInString = true)))
+    }
+
+    @Test
+    fun extractImportsFastHandlesTsTypeImportsJavaNestedDollarAndExcludesSql() {
+        val tsSrc = "import {\n  type Order,\n  Account,\n} from \"./models\";\nexport const x = 1;"
+        val tsImports = PolyglotContextEngine.extractImportsFast(tsSrc, "typescript")
+        assertTrue(tsImports.contains("type Order"), tsImports)
+        assertTrue(tsImports.contains("from \"./models\""), tsImports)
+
+        val javaSrc = "package p;\nimport com.acme.Outer\$Inner;\nclass C {}"
+        val javaImports = PolyglotContextEngine.extractImportsFast(javaSrc, "java")
+        assertTrue(javaImports.contains("Outer\$Inner"), javaImports)
+
+        val sqlSrc = "select id\nfrom users\nwhere active = 1;"
+        assertEquals("", PolyglotContextEngine.extractImportsFast(sqlSrc, "sql"))
+    }
+
+    @Test
+    fun findScopeChainPythonIgnoresDocstringDefAndMultiLangCommaInheritance() {
+        val (pyDoc, pyCaret) = docWithCaret(
+            "def real_fn():\n    \"\"\"\n    def fake_in_doc():\n    \"\"\"\n    §\n",
+            "python",
+            "doc.py",
+        )
+        assertEquals(listOf("def real_fn():"), PolyglotContextEngine.findScopeChain(pyDoc.text, "python", pyCaret))
+
+        val tsMulti = """
+            export class Svc
+              implements A,
+              B {
+              run(): void {}
+            }
+        """.trimIndent()
+        val outline = PolyglotContextEngine.extractOutlineFast(tsMulti, "typescript")
+        assertTrue(outline.contains("class Svc"), outline)
+        assertTrue(outline.contains("run()"), outline)
+    }
 }

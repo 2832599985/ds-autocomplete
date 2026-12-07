@@ -10,13 +10,12 @@ import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.vfs.VirtualFile
-import com.intellij.openapi.wm.WindowManager
 import com.intellij.psi.PsiFile
 import com.intellij.util.concurrency.AppExecutorUtil
 import java.util.concurrent.ConcurrentHashMap
@@ -36,22 +35,56 @@ data class PendingSuggestion(
 )
 
 /**
+ * Project-scoped [Disposable] used to bind message-bus and editor listeners cleanly to project
+ * and dynamic-plugin lifetimes.
+ */
+@Service(Service.Level.PROJECT)
+class DsProjectLifecycleService : Disposable {
+    override fun dispose() = Unit
+
+    companion object {
+        fun getInstance(project: Project): DsProjectLifecycleService =
+            project.getService(DsProjectLifecycleService::class.java)
+    }
+}
+
+/**
  * Application-wide runtime services shared across completion, actions, intentions, and status bar UI.
  */
 @Service(Service.Level.APP)
 class DsRuntimeService : Disposable {
+    private data class TransientState(
+        val generation: Long,
+        val text: String,
+    )
+
     val telemetry: DsTelemetry = DsTelemetry()
     val transport: DeepSeekTransport = DeepSeekTransport(telemetry)
     val cache: PrefixSlidingCache = PrefixSlidingCache()
     val recentEdits: RecentEditsTracker = RecentEditsTracker()
-    val remoteModels: CopyOnWriteArrayList<RemoteModelInfo> = CopyOnWriteArrayList()
 
+    private val remoteModelsState = AtomicReference<Pair<String, List<RemoteModelInfo>>?>(null)
     private val activeTransformingUris = ConcurrentHashMap<String, AtomicInteger>()
     private val lastKeystrokeAtMs = AtomicLong(0L)
     private val lastSuggestion = AtomicReference<PendingSuggestion?>(null)
-    private val transientStatus = AtomicReference<String?>(null)
+    private val transientStatus = AtomicReference<TransientState?>(null)
     private val transientGeneration = AtomicLong(0L)
     private val statusListeners = CopyOnWriteArrayList<() -> Unit>()
+
+    fun setRemoteModels(apiBase: String, models: List<RemoteModelInfo>) {
+        val normBase = apiBase.trim().ifEmpty { DsConstants.DEFAULT_FIM_URL }
+        remoteModelsState.set(normBase to models.toList())
+    }
+
+    fun getRemoteModelsForBase(apiBase: String): List<RemoteModelInfo> {
+        val normBase = apiBase.trim().ifEmpty { DsConstants.DEFAULT_FIM_URL }
+        val current = remoteModelsState.get() ?: return emptyList()
+        return if (current.first == normBase) current.second else emptyList()
+    }
+
+    fun clearRemoteModels() {
+        remoteModelsState.set(null)
+    }
 
     /**
      * Marks [uri] as undergoing an inline transform so background ghost-text autocomplete stays quiet.
@@ -107,24 +140,26 @@ class DsRuntimeService : Disposable {
         return true
     }
 
-    fun getTransientStatus(): String? = transientStatus.get()
+    fun getTransientStatus(): String? = transientStatus.get()?.text
 
-    fun showTransientStatus(text: String, autoClearMs: Long = 0L) {
+    fun showTransientStatus(text: String, autoClearMs: Long = 0L): () -> Unit {
         val gen = transientGeneration.incrementAndGet()
-        transientStatus.set(text)
+        val state = TransientState(gen, text)
+        transientStatus.set(state)
         notifyStatusChanged()
+        val clearer = {
+            if (transientStatus.compareAndSet(state, null)) {
+                notifyStatusChanged()
+            }
+        }
         if (autoClearMs > 0L) {
             AppExecutorUtil.getAppScheduledExecutorService().schedule(
-                {
-                    if (transientGeneration.get() == gen) {
-                        transientStatus.set(null)
-                        notifyStatusChanged()
-                    }
-                },
+                clearer,
                 autoClearMs,
                 TimeUnit.MILLISECONDS,
             )
         }
+        return clearer
     }
 
     fun clearTransientStatus() {
@@ -146,31 +181,12 @@ class DsRuntimeService : Disposable {
             } catch (_: Throwable) {
             }
         }
-        val app = ApplicationManager.getApplication() ?: return
-        val refreshTask = Runnable {
-            val projects = try {
-                ProjectManager.getInstance().openProjects
-            } catch (_: Throwable) {
-                emptyArray()
-            }
-            for (project in projects) {
-                if (project.isDisposed) continue
-                try {
-                    WindowManager.getInstance().getStatusBar(project)?.updateWidget(STATUS_BAR_WIDGET_ID)
-                } catch (_: Throwable) {
-                }
-            }
-        }
-        if (app.isDispatchThread) {
-            refreshTask.run()
-        } else {
-            app.invokeLater(refreshTask)
-        }
     }
 
     override fun dispose() {
         transport.supersedeAll()
         cache.clear()
+        remoteModelsState.set(null)
         statusListeners.clear()
         activeTransformingUris.clear()
     }
@@ -244,7 +260,7 @@ object DsEditorSupport {
         if (app.isDispatchThread) {
             runnable.run()
         } else {
-            app.invokeLater(runnable)
+            app.invokeLater(runnable, ModalityState.any())
         }
     }
 }

@@ -5,6 +5,7 @@ import com.dsautocomplete.core.cache.PrefixSlidingCache
 import com.dsautocomplete.core.cache.RecentEditsTracker
 import com.dsautocomplete.core.model.DsConstants
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -232,6 +233,36 @@ class CacheAndDebounceTest {
         // >= 55ms or negative sentinel does not apply burst slowdown
         assertEquals(200L, AdaptiveDebounce.computeDelayMs(200L, 55L, "const total = sub", emptyList()))
         assertEquals(200L, AdaptiveDebounce.computeDelayMs(200L, -1L, "const total = sub", emptyList()))
+
+        // When configured baseMs > 300ms, burst typing must still slow down by +70ms rather than clamping down to 300ms
+        assertEquals(570L, AdaptiveDebounce.computeDelayMs(500L, 20L, "const total = sub", emptyList()))
+    }
+
+    @Test
+    fun prefixSlidingCacheKeyAvoidsDjb2Collision() {
+        val cache = PrefixSlidingCache()
+        // "aA" and "b " share the same 32-bit DJB2 hash (5381*33+97)*33+65 == (5381*33+98)*33+32
+        assertNotEquals(
+            cache.cacheKey("aA", "", "m"),
+            cache.cacheKey("b ", "", "m"),
+        )
+    }
+
+    @Test
+    fun incompleteTailRegexHandlesPostfixIncDecAndJsxTags() {
+        assertTrue(DsConstants.RE_INCOMPLETE_TAIL.containsMatchIn("return x +"))
+        assertTrue(DsConstants.RE_INCOMPLETE_TAIL.containsMatchIn("return x -"))
+        assertTrue(DsConstants.RE_INCOMPLETE_TAIL.containsMatchIn("val fn = x ->"))
+        assertTrue(DsConstants.RE_INCOMPLETE_TAIL.containsMatchIn("const fn = x =>"))
+        assertTrue(DsConstants.RE_INCOMPLETE_TAIL.containsMatchIn("if (count >"))
+        assertTrue(DsConstants.RE_INCOMPLETE_TAIL.containsMatchIn("if (a < b && c >"))
+
+        assertFalse(DsConstants.RE_INCOMPLETE_TAIL.containsMatchIn("i++"))
+        assertFalse(DsConstants.RE_INCOMPLETE_TAIL.containsMatchIn("i--"))
+        assertFalse(DsConstants.RE_INCOMPLETE_TAIL.containsMatchIn("</div>"))
+        assertFalse(DsConstants.RE_INCOMPLETE_TAIL.containsMatchIn("</>"))
+        assertFalse(DsConstants.RE_INCOMPLETE_TAIL.containsMatchIn("<Button />"))
+        assertFalse(DsConstants.RE_INCOMPLETE_TAIL.containsMatchIn("<div className=\"box\">"))
     }
 
     @Test

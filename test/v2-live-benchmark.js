@@ -3067,13 +3067,14 @@ addCase("V5", "V5-05", "javascript", "Clear SecretStorage via setSecretApiKey(''
   await resetHarnessAsync({ apiKey: "magpie", debounceMs: 15 }, { secrets });
   assert.strictEqual(configMod.getApiKey(), "stale-wrong-secret");
 
-  // Also verify dsAutocomplete.setApiKey('') cancels safely without modifying key
-  inputBoxHandler = () => "";
+  // Verify dsAutocomplete.setApiKey(undefined) (Esc) cancels safely without modifying key
+  inputBoxHandler = () => undefined;
   await commandHandlers["dsAutocomplete.setApiKey"]();
   assert.strictEqual(configMod.getApiKey(), "stale-wrong-secret");
 
-  // Clear SecretStorage via setSecretApiKey('') -> falls back to settings.apiKey='magpie'
-  await configMod.setSecretApiKey("");
+  // Clear SecretStorage via dsAutocomplete.setApiKey('') -> falls back to settings.apiKey='magpie'
+  inputBoxHandler = () => "";
+  await commandHandlers["dsAutocomplete.setApiKey"]();
   assert.strictEqual(state.secretApiKey, "");
   assert.strictEqual(configMod.getApiKey(), "magpie");
 

@@ -5,6 +5,8 @@ import com.dsautocomplete.core.lexer.BraceReconciler
 import com.dsautocomplete.core.lexer.CodeLexer
 import com.dsautocomplete.core.model.BraceContext
 import com.dsautocomplete.core.model.BraceScanResult
+import com.dsautocomplete.core.model.CompletionGranularity
+import com.dsautocomplete.core.model.CompletionScopePlan
 import com.dsautocomplete.core.model.DocumentSnapshot
 import com.dsautocomplete.core.model.DsConstants
 import com.dsautocomplete.core.model.LexerState
@@ -40,6 +42,20 @@ object PostProcessor {
     private val RE_SINGLE_FENCE_BLOCK = Regex("^```[^\\n]*\\n([\\s\\S]*?)\\n?```\\z")
     private val RE_FENCE_OPEN_LINE = Regex("^\\s*```[A-Za-z0-9_+-]*\\s*$")
     private val RE_FENCE_CLOSE_LINE = Regex("^\\s*```\\s*$")
+    private val RE_RUST_ATTR_LINE = Regex("^\\s*#!?\\s*\\[[^\\]]*]\\s*$")
+    private val RE_CSHARP_ATTR_LINE = Regex("^\\s*\\[[^\\]\\n]+]\\s*$")
+    private val SEMICOLON_HEAL_LANGS = setOf("java", "csharp", "c", "cpp", "php", "dart")
+    private val RE_STMT_KW_START = Regex("^(?:return|throw|yield|assert)\\b")
+    private val RE_CONTROL_OR_DECL_HEADER = Regex(
+        "^\\s*(?:if|for|while|switch|catch|synchronized|try|else|do|case|default|class|interface|enum|record|struct|union|namespace|template|@interface|@\\w+)\\b"
+    )
+    private val RE_CONTINUATION_NEXT_LINE = Regex(
+        "^(?:\\.|\\?\\.|::|\\?(?!=)|:(?!:)|&&|\\|\\||\\+|-(?!-)|\\*|/|%|==|!=|<=|>=|,|\\)|\\]|\\{|else\\b|catch\\b|finally\\b|while\\b|throws\\b|extends\\b|implements\\b|permits\\b|where\\b)"
+    )
+    private val RE_ENDS_COMPLETE_VALUE = Regex("(?:[A-Za-z0-9_\$)\"']|\\+\\+|--)$")
+    private val RE_TRAILING_EXPECTS_OPERAND = Regex(
+        "\\b(?:new|return|throw|yield|else|in|instanceof|is|as|extends|implements|throws|case|default|typeof|sizeof|await|delete|const|final|static|var|val|int|long|double|float|boolean|char|byte|short|void)\\z"
+    )
 
     private data class LineMetrics(
         val paren: Int,
@@ -87,13 +103,41 @@ object PostProcessor {
         return CodeLexer.detectIndentUnitInternal(doc, cursorIndent, compLines)
     }
 
-    private fun firstCodeLineIndex(compLines: List<String>): Int {
+    private fun firstCodeLineIndex(compLines: List<String>, langId: String = ""): Int {
         var i = 0
+        var inBlockComment = false
         while (i < compLines.size - 1) {
-            val t = compLines[i].trim()
-            if (t.startsWith("#") || t.startsWith("//")) {
+            val raw = compLines[i]
+            val t = raw.trim()
+            if (inBlockComment) {
+                val closeIdx = t.indexOf("*/")
+                if (closeIdx < 0) {
+                    i++
+                    continue
+                }
+                inBlockComment = false
+                if (t.substring(closeIdx + 2).trim().isEmpty()) {
+                    i++
+                    continue
+                }
+                break
+            }
+            if (t.isEmpty() || CodeLexer.isCommentLine(raw, langId)) {
                 i++
                 continue
+            }
+            if (t.startsWith("/*")) {
+                val closeIdx = t.indexOf("*/", 2)
+                if (closeIdx < 0) {
+                    inBlockComment = true
+                    i++
+                    continue
+                }
+                if (t.substring(closeIdx + 2).trim().isEmpty()) {
+                    i++
+                    continue
+                }
+                break
             }
             break
         }
@@ -190,7 +234,9 @@ object PostProcessor {
 
         val curLine = doc.lineAt(position.line)
         val charIdx = position.character.coerceIn(0, curLine.length)
-        val langId = DsConstants.normalizeLanguageId(doc.languageId)
+        val langId = DsConstants.normalizeLanguageId(
+            doc.languageId.ifBlank { doc.fileName.substringAfterLast('.', "") }
+        )
 
         // 0. Prefix deduplication
         run {
@@ -199,7 +245,7 @@ object PostProcessor {
             // 0a. Whole-line overlap with preceding lines
             if (curPrefix.isEmpty() && '\n' in out) {
                 val compLines = out.split('\n')
-                val codeStart = firstCodeLineIndex(compLines)
+                val codeStart = firstCodeLineIndex(compLines, langId)
                 val codeLines = compLines.subList(codeStart, compLines.size)
                 var drop = 0
                 val maxK = minOf(codeLines.size - 1, 10)
@@ -240,7 +286,7 @@ object PostProcessor {
                 }
                 if (prevAnns.isNotEmpty()) {
                     val compLines = out.split('\n')
-                    val codeStart = firstCodeLineIndex(compLines)
+                    val codeStart = firstCodeLineIndex(compLines, langId)
                     var idx = codeStart
                     val keptAnns = mutableListOf<String>()
                     var droppedAnn = false
@@ -321,7 +367,7 @@ object PostProcessor {
         val afterOnLineCur = curLine.substring(charIdx)
         if (afterOnLineCur.isNotEmpty()) {
             val beforeOnLineCur = curLine.substring(0, charIdx)
-            if (!CodeLexer.isCommentLine(beforeOnLineCur)) {
+            if (!CodeLexer.isCommentLine(beforeOnLineCur, langId)) {
                 val mBase = scanLineMetrics(beforeOnLineCur)
                 val maxOverlap = minOf(out.length, afterOnLineCur.length)
                 for (len in maxOverlap downTo 1) {
@@ -445,10 +491,11 @@ object PostProcessor {
                         modelAnchorCols = modelFirstCols - extraFluentUnits * unitCols
                     } else if (firstNonEmpty == 0 && modelFirstCols == 0 && beforeCols > 0) {
                         val refCols = if (lineBlank) cursorCols else beforeCols
-                        val laterCols = lines.drop(1)
-                            .filter { it.trim().isNotEmpty() }
+                        val laterNonEmpty = lines.drop(1).filter { it.trim().isNotEmpty() }
+                        val laterCols = laterNonEmpty
                             .map { DsConstants.indentWidth(CodeLexer.leadingWhitespace(it), unitCols) }
                         var hasRelativeZeroLater = laterCols.isEmpty()
+                        var crossedOuterClose = false
                         if (!hasRelativeZeroLater) {
                             if (bCtx.isBraceLang && bCtx.inCodeContext) {
                                 val indentScan = CodeLexer.scanCodeBrackets(
@@ -457,7 +504,6 @@ object PostProcessor {
                                     bCtx.prefixEndState,
                                 )
                                 var runningDepth = 0
-                                var crossedOuterClose = false
                                 for (li in lines.indices) {
                                     val lm = indentScan.lineMetrics.getOrNull(li)
                                     if (lm != null) runningDepth += lm.braceDelta
@@ -477,12 +523,22 @@ object PostProcessor {
                             }
                         }
                         val firstTrimEnd = lines[0].trimEnd()
-                        modelAnchorCols = if (
-                            hasRelativeZeroLater ||
-                            (laterCols.isNotEmpty() &&
-                                laterCols.max() <= refCols &&
-                                (firstTrimEnd.isNotEmpty() && firstTrimEnd.last() in charArrayOf(':', '{', '(', '[')))
-                        ) {
+                        val hasLaterClauseOrCloser = crossedOuterClose || laterNonEmpty.any { l ->
+                            val t = l.trim()
+                            RE_OUTER_CLOSER_LINE.matches(l) ||
+                                Regex("^(?:else|elif|except|finally|catch)\\b").containsMatchIn(t)
+                        }
+                        val firstLaterTrim = laterNonEmpty.firstOrNull()?.trimStart() ?: ""
+                        val isDotContinuation = firstLaterTrim.startsWith(".") || firstLaterTrim.startsWith("?.")
+                        val isIndentedContinuationFromZero = !hasLaterClauseOrCloser &&
+                            laterCols.isNotEmpty() &&
+                            laterCols.min() > 0 &&
+                            ((laterCols.min() < refCols && (isDotContinuation ||
+                                (firstTrimEnd.isNotEmpty() && firstTrimEnd.last() in charArrayOf(':', '{', '(', '[', '.', ',')) ||
+                                DsConstants.RE_INCOMPLETE_TAIL.containsMatchIn(firstTrimEnd))) ||
+                                (laterCols.max() <= refCols &&
+                                    ((firstTrimEnd.isNotEmpty() && firstTrimEnd.last() in charArrayOf(':', '{', '(', '[')) || isDotContinuation)))
+                        modelAnchorCols = if (hasRelativeZeroLater || isIndentedContinuationFromZero) {
                             0
                         } else {
                             refCols
@@ -556,18 +612,28 @@ object PostProcessor {
                 if (!isUnbalanced(compScan)) {
                     out = lines.joinToString("\n").trimEnd()
                 } else {
-                    var depth = 0
+                    var parenDepth = 0
+                    var bracketDepth = 0
+                    var braceDepth = 0
                     var keep = 0
                     var lineState = initState
                     for (i in allLines.indices) {
                         val ls = CodeLexer.scanCodeBrackets(allLines[i], langId, lineState)
                         lineState = ls.endState
-                        depth += ls.parenDelta + ls.bracketDelta
+                        parenDepth = maxOf(0, parenDepth + ls.parenDelta)
+                        bracketDepth = maxOf(0, bracketDepth + ls.bracketDelta)
+                        braceDepth = maxOf(0, braceDepth + ls.braceDelta)
+                        val inTemplateExpr = bCtx.isBraceLang &&
+                            bCtx.inCodeContext &&
+                            lineState.templateExprBraceStack.size > initTemplateDepth
                         if (
-                            depth == 0 &&
+                            parenDepth == 0 &&
+                            bracketDepth == 0 &&
+                            braceDepth == 0 &&
+                            !inTemplateExpr &&
                             allLines[i].trim().isNotEmpty() &&
                             !ls.unterminatedString &&
-                            lineState.inBlockComment.not()
+                            !lineState.inBlockComment
                         ) {
                             keep = i + 1
                         }
@@ -601,7 +667,7 @@ object PostProcessor {
                         }
                     } else if (
                         isCFamily &&
-                        !CodeLexer.isCommentLine(beforeOnLine) &&
+                        !CodeLexer.isCommentLine(beforeOnLine, langId) &&
                         out.isNotEmpty() &&
                         !out[0].isWhitespace() &&
                         !isAnyInlineComment
@@ -623,7 +689,10 @@ object PostProcessor {
                                 "\n" + baseIndent + ls[0] + "\n" + ls.drop(1).joinToString("\n")
                             }
                         }
-                        if (DsConstants.RE_ANNOTATION_LINE.matches(beforeOnLine)) {
+                        if (DsConstants.RE_ANNOTATION_LINE.matches(beforeOnLine) ||
+                            (langId == "rust" && RE_RUST_ATTR_LINE.matches(beforeOnLine)) ||
+                            (langId == "csharp" && RE_CSHARP_ATTR_LINE.matches(beforeOnLine))
+                        ) {
                             out = prependLines(lineIndent)
                         } else if (
                             langId == "java" &&
@@ -643,7 +712,7 @@ object PostProcessor {
                             out = prependLines(lineIndent)
                         }
                     } else if (
-                        CodeLexer.isCommentLine(beforeOnLine) &&
+                        CodeLexer.isCommentLine(beforeOnLine, langId) &&
                         beforeOnLine.isNotEmpty() &&
                         !beforeOnLine.last().isWhitespace() &&
                         '\n' in out &&
@@ -672,7 +741,152 @@ object PostProcessor {
             if (out.isEmpty()) return ""
         }
 
+        out = healMissingStatementSemicolon(
+            out = out,
+            curLine = curLine,
+            charIdx = charIdx,
+            suffix = suffix,
+            afterOnLineCur = afterOnLineCur,
+            langId = langId,
+            bCtx = bCtx,
+            scopePlan = scopePlan,
+        )
+
         return out
+    }
+
+    private fun hasTopLevelAssignmentEquals(s: String): Boolean {
+        var paren = 0
+        var bracket = 0
+        var brace = 0
+        var quote: Char? = null
+        val n = s.length
+        var i = 0
+        while (i < n) {
+            val c = s[i]
+            if (quote != null) {
+                if (c == '\\') {
+                    i += 2
+                    continue
+                }
+                if (c == quote || c == '\n') {
+                    quote = null
+                }
+                i++
+                continue
+            }
+            if (c == '/' && s.getOrNull(i + 1) == '/') {
+                break
+            }
+            if (c == '/' && s.getOrNull(i + 1) == '*') {
+                val endC = s.indexOf("*/", i + 2)
+                if (endC < 0) break
+                i = endC + 2
+                continue
+            }
+            if (c == '"' && s.startsWith("\"\"\"", i)) {
+                val endTb = s.indexOf("\"\"\"", i + 3)
+                if (endTb < 0) break
+                i = endTb + 3
+                continue
+            }
+            if (c == '"' || c == '\'') {
+                quote = c
+                i++
+                continue
+            }
+            when (c) {
+                '(' -> paren++
+                ')' -> paren--
+                '[' -> bracket++
+                ']' -> bracket--
+                '{' -> brace++
+                '}' -> brace--
+                '=' -> {
+                    if (paren == 0 && bracket == 0 && brace == 0) {
+                        val prev = s.getOrNull(i - 1)
+                        val next = s.getOrNull(i + 1)
+                        val validPrev = prev != '!' && prev != '=' && prev != '<' && prev != '>'
+                        val validNext = next != '=' && next != '>'
+                        if (validPrev && validNext) {
+                            return true
+                        }
+                    }
+                }
+            }
+            i++
+        }
+        return false
+    }
+
+    private fun healMissingStatementSemicolon(
+        out: String,
+        curLine: String,
+        charIdx: Int,
+        suffix: String,
+        afterOnLineCur: String,
+        langId: String,
+        bCtx: BraceContext,
+        scopePlan: CompletionScopePlan?,
+    ): String {
+        if (langId !in SEMICOLON_HEAL_LANGS) return out
+        if (!bCtx.inCodeContext || bCtx.insideForHeaderBeforeCaret) return out
+        if (afterOnLineCur.trim().isNotEmpty()) return out
+        if ('\n' in out || out.isBlank()) return out
+        if (
+            scopePlan != null &&
+            scopePlan.granularity !in setOf(
+                CompletionGranularity.INLINE_STATEMENT,
+                CompletionGranularity.SINGLE_LINE,
+                CompletionGranularity.SHORT_STATEMENT,
+            )
+        ) {
+            return out
+        }
+
+        val beforeOnLine = curLine.substring(0, charIdx)
+        val beforeTrim = beforeOnLine.trim()
+        if (
+            beforeTrim.isEmpty() ||
+            CodeLexer.isCommentLine(beforeOnLine, langId) ||
+            beforeTrim.startsWith("#") ||
+            RE_CONTROL_OR_DECL_HEADER.containsMatchIn(beforeTrim)
+        ) {
+            return out
+        }
+
+        val outTrim = out.trimEnd()
+        if ("//" in outTrim || "/*" in outTrim) return out
+        if (!RE_ENDS_COMPLETE_VALUE.containsMatchIn(outTrim)) return out
+        if (RE_TRAILING_EXPECTS_OPERAND.containsMatchIn(outTrim)) return out
+        if (DsConstants.RE_INCOMPLETE_TAIL.containsMatchIn(outTrim)) return out
+
+        if (!RE_STMT_KW_START.containsMatchIn(beforeTrim) && !hasTopLevelAssignmentEquals(beforeOnLine)) {
+            return out
+        }
+
+        val combined = beforeOnLine + outTrim
+        val m = scanLineMetrics(combined)
+        if (
+            m.paren != 0 ||
+            m.bracket != 0 ||
+            m.brace != 0 ||
+            m.unterminatedQuote != null ||
+            countTripleQuotes(combined) % 2 != 0
+        ) {
+            return out
+        }
+
+        val sufNl = suffix.indexOf('\n')
+        if (sufNl < 0) return out
+        val nextTrim = suffix.substring(sufNl + 1)
+            .lineSequence()
+            .map { it.trim() }
+            .firstOrNull { it.isNotEmpty() }
+            ?: return out
+        if (RE_CONTINUATION_NEXT_LINE.containsMatchIn(nextTrim)) return out
+
+        return "$outTrim;"
     }
 
     private fun dedupSuffixNextLines(
@@ -868,7 +1082,13 @@ object PostProcessor {
             while (lines.isNotEmpty() && RE_FENCE_CLOSE_LINE.matches(lines.last())) lines.removeAt(lines.lastIndex)
             val normLang = DsConstants.normalizeLanguageId(languageId)
             out = if (normLang != "markdown") {
-                lines.filterNot { RE_FENCE_OPEN_LINE.matches(it) }.joinToString("\n")
+                var st: LexerState? = null
+                lines.filter { ln ->
+                    val curSt = st
+                    val insideLitBefore = curSt != null && CodeLexer.isInsideStringOrCommentState(curSt)
+                    st = CodeLexer.scanCodeBrackets(ln, normLang, curSt).endState
+                    insideLitBefore || !RE_FENCE_OPEN_LINE.matches(ln)
+                }.joinToString("\n")
             } else {
                 lines.joinToString("\n")
             }

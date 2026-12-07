@@ -1,6 +1,7 @@
 "use strict";
 
 const vscode = require("vscode");
+const { getDocumentUriScheme } = require("./constants");
 const { state } = require("./state");
 
 const SECRET_API_KEY_NAME = "dsAutocomplete.apiKey";
@@ -68,10 +69,48 @@ async function setSecretApiKey(value) {
   state.secretApiKey = str;
   const secrets = state.context && state.context.secrets;
   if (secrets && typeof secrets.store === "function") {
-    await secrets.store(SECRET_API_KEY_NAME, str);
+    if (!str && typeof secrets.delete === "function") {
+      await secrets.delete(SECRET_API_KEY_NAME);
+    } else {
+      await secrets.store(SECRET_API_KEY_NAME, str);
+    }
     return;
   }
   await config().update("apiKey", str, true);
+}
+
+/** Returns true if the active editor or its document is read-only / non-writable. */
+function isEditorReadonly(editor) {
+  if (!editor || !editor.document) return true;
+  const doc = editor.document;
+  if (doc.isReadonly === true || editor.readOnly === true) return true;
+  const scheme = getDocumentUriScheme(doc);
+  if (scheme) {
+    if (scheme === "output" || scheme === "git" || scheme === "debug" || scheme === "vscode-scm") return true;
+    try {
+      if (vscode.workspace && vscode.workspace.fs && typeof vscode.workspace.fs.isWritableFileSystem === "function") {
+        if (vscode.workspace.fs.isWritableFileSystem(scheme) === false) return true;
+      }
+    } catch {}
+  }
+  return false;
+}
+
+/** Builds VS Code DocumentSelector array from dsAutocomplete.enabledLanguages. */
+function getLanguageSelectors(cfg = config()) {
+  const rawLangs = cfg.get("enabledLanguages");
+  const langs = Array.isArray(rawLangs) ? [...new Set(rawLangs.filter((l) => typeof l === "string" && l.trim()))] : ["*"];
+  if (langs.length === 0 || langs.includes("*")) {
+    return [{ scheme: "file" }, { scheme: "untitled" }, { scheme: "vscode-userdata" }];
+  }
+  return langs.map((l) => ({ language: l }));
+}
+
+/** Checks runtime dynamic enabledLanguages filter (populated when setting changes at runtime). */
+function isLanguageAllowedByDynamicSetting(languageId) {
+  if (!Array.isArray(state.dynamicEnabledLangs)) return true;
+  if (state.dynamicEnabledLangs.includes("*")) return true;
+  return state.dynamicEnabledLangs.includes(languageId);
 }
 
 module.exports = {
@@ -82,4 +121,7 @@ module.exports = {
   initSecretKey,
   getApiKey,
   setSecretApiKey,
+  isEditorReadonly,
+  getLanguageSelectors,
+  isLanguageAllowedByDynamicSetting,
 };

@@ -16,6 +16,7 @@ import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.DataContext
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.editor.actionSystem.EditorAction
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.impl.source.tree.injected.InjectedLanguageEditorUtil
 
@@ -97,29 +98,38 @@ class DsLookupActionPromoter : ActionPromoter {
         val insertActions = actions.filterIsInstance<InsertInlineCompletionAction>()
         if (insertActions.isEmpty()) return emptyList()
 
-        val hasChooseItem = actions.any { it is ChooseItemAction }
-        val hasNextTemplateVar = actions.any { it is NextVariableAction }
+        val chooseItemActions = actions.filterIsInstance<ChooseItemAction>()
+        val nextVarActions = actions.filterIsInstance<NextVariableAction>()
         val expandTemplateActions = actions.filterIsInstance<ExpandLiveTemplateByTabAction>()
-        if (!hasChooseItem && !hasNextTemplateVar && expandTemplateActions.isEmpty()) {
+        if (chooseItemActions.isEmpty() && nextVarActions.isEmpty() && expandTemplateActions.isEmpty()) {
             return emptyList()
         }
 
         val caret = CommonDataKeys.CARET.getData(context) ?: editor.caretModel.currentCaret
+        fun isActionHandlerEnabled(action: EditorAction): Boolean {
+            return try {
+                action.handler.isEnabled(editor, caret, context) ||
+                    (topEditor !== editor && action.handler.isEnabled(topEditor, topEditor.caretModel.currentCaret, context))
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
         val shouldSuppress = runReadActionBlocking {
             if (editor.isDisposed) return@runReadActionBlocking false
-            if (hasChooseItem && DsIdeCompletionConflictDetector.hasActiveLookupSelection(editor)) {
+            if (chooseItemActions.isNotEmpty() &&
+                DsIdeCompletionConflictDetector.hasActiveLookupSelection(editor) &&
+                chooseItemActions.any { isActionHandlerEnabled(it) }
+            ) {
                 return@runReadActionBlocking true
             }
-            if (hasNextTemplateVar && DsIdeCompletionConflictDetector.hasActiveTemplate(editor)) {
+            if (nextVarActions.isNotEmpty() &&
+                DsIdeCompletionConflictDetector.hasActiveTemplate(editor) &&
+                nextVarActions.any { isActionHandlerEnabled(it) }
+            ) {
                 return@runReadActionBlocking true
             }
-            expandTemplateActions.any { act ->
-                try {
-                    act.handler.isEnabled(editor, caret, context)
-                } catch (_: Throwable) {
-                    false
-                }
-            }
+            expandTemplateActions.any { isActionHandlerEnabled(it) }
         }
 
         return if (shouldSuppress) insertActions else emptyList()

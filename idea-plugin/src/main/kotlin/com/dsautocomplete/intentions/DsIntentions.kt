@@ -18,7 +18,7 @@ import com.intellij.psi.PsiFile
 abstract class DsBaseSelectionIntention(
     private val actionText: String,
 ) : IntentionAction, DumbAware {
-    override fun getFamilyName(): String = "DS Autocomplete"
+    override fun getFamilyName(): String = actionText
 
     override fun getText(): String = actionText
 
@@ -27,7 +27,7 @@ abstract class DsBaseSelectionIntention(
     override fun isAvailable(project: Project, editor: Editor?, file: PsiFile?): Boolean {
         return editor != null &&
             DsSelectionHelper.isEditorWritable(editor) &&
-            editor.selectionModel.hasSelection()
+            DsSelectionHelper.hasNonBlankSelection(editor)
     }
 
     override fun generatePreview(project: Project, editor: Editor, file: PsiFile): IntentionPreviewInfo =

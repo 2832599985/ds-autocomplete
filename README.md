@@ -91,7 +91,7 @@ code --install-extension ds-autocomplete-1.11.0.vsix
 |--------|--------|------|
 | `dsAutocomplete.enabled` | `true` | 行内代码自动补全幽灵文总开关（可在状态栏控制中心一键暂停/恢复） |
 | `dsAutocomplete.apiKey` | `""` | DeepSeek API Key 回退设置（优先读取 VS Code `SecretStorage`） |
-| `dsAutocomplete.model` | `"deepseek-v4-flash"` | 补全与对话模型（支持 `deepseek-v4.1-flash`、`deepseek-v4-flash`、`deepseek-v4-pro`、`deepseek-coder` 或网关自定义 ID） |
+| `dsAutocomplete.model` | `"deepseek-v4.1-flash"` | 补全与对话模型（支持 `deepseek-v4.1-flash`、`deepseek-v4-flash`、`deepseek-v4-pro`、`deepseek-coder` 或网关自定义 ID） |
 | `dsAutocomplete.apiBase` | `"https://api.deepseek.com/beta/completions"` | API 端点 URL（自动适配 `/beta/completions`、`/v1/completions`、`/v1`、`/v1/chat/completions` 或裸域名） |
 | `dsAutocomplete.chatThinking` | `"fast"` | AI 思考强度：`fast` / `low` / `medium` / `high` / `max` |
 | `dsAutocomplete.chatMaxTokens` | `0` | Chat / 注释转代码输出上限覆盖，`0` 表示随思考档位自动选择 |
@@ -100,7 +100,7 @@ code --install-extension ds-autocomplete-1.11.0.vsix
 | `dsAutocomplete.debounceMs` | `200` | 基础防抖延迟 ms（范围 `100`–`2000`） |
 | `dsAutocomplete.requestTimeoutMs` | `12000` | API 请求超时 ms（范围 `3000`–`30000`） |
 | `dsAutocomplete.multiLine` | `true` | 启用多行补全 |
-| `dsAutocomplete.multiLineMode` | `"always"` | 多行策略：`always` / `auto` / `never` |
+| `dsAutocomplete.multiLineMode` | `"always"` | 多行策略：`always`（完整多行）/ `auto`（智能精简：平衡 `\n\n` 与完整语句早停）/ `never`（强制单行） |
 | `dsAutocomplete.commentToCode` | `true` | 光标位于注释后时自动通过 Chat API 生成实现代码 |
 | `dsAutocomplete.chainedTab` | `true` | 连锁补全：接受一段补全后自动触发下一段 |
 | `dsAutocomplete.selectionHint` | `true` | 选中代码时在行尾显示操作提示与悬停按钮栏 |

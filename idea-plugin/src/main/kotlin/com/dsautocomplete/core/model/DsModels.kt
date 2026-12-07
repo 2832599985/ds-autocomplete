@@ -410,6 +410,8 @@ data class BraceContext(
     internal var computedByAnalyzer: Boolean = false
     internal var localImmediateCloseMatchesPrefix: Boolean = false
     internal var sufLeadingCloses: List<String> = emptyList()
+    internal var insideForHeaderBeforeCaret: Boolean = false
+    internal var forHeaderParenDepthBeforeCaret: Int = 0
 }
 
 data class VerifyResult(
@@ -504,7 +506,7 @@ object DsConstants {
         "^(?:(?:return|import|from|def|class|const|let|var|function|if|for|while|async|await|print|func|fn|pub|package|try|with|raise|throw|yield|export|public|private|static|protected|final|switch)\\b|[A-Za-z_\$][\\w\$.<>\\[\\]?, ]*\\s+[A-Za-z_\$][\\w\$]*\\s*(?:=|;)|[A-Za-z_\$][\\w\$.]*\\s*(?:[-+*/]?=(?!=)|\\())"
     )
     val RE_INCOMPLETE_TAIL: Regex = Regex(
-        "(?:[=+\\-*/%<>!&|^~?.\\\\:]|\\b(?:return|await|throw|typeof|yield|new|case|delete|void|in|instanceof|of|else|and|or|not|const|let|var|val|mut|func|fn|def|class|struct|enum|trait|impl|type|interface|import|from|export|async|if|elif|for|while|with|match|switch|catch))\\z"
+        "(?:[=*/%<!&|^~?.\\\\:]|(?<!\\+)\\+|(?<!-)-|(?<!<\\/[A-Za-z0-9_.:-]{0,64}|<[A-Za-z_][A-Za-z0-9_.:-]{0,64}(?:\\s[^<>|&\\n]{0,64})?|/)>|=>|->|\\b(?:return|await|throw|typeof|yield|new|case|delete|void|in|instanceof|of|else|and|or|not|const|let|var|val|mut|func|fn|def|class|struct|enum|trait|impl|type|interface|import|from|export|async|if|elif|for|while|with|match|switch|catch))\\z"
     )
     val RE_EARLY_COLON_CASE: Regex = Regex(
         "(?:^|\\n)[ \\t]*(?:case\\b[^:\\n]*|default):\\z"

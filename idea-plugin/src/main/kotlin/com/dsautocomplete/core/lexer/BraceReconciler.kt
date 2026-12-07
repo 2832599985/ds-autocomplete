@@ -8,9 +8,12 @@ object BraceReconciler {
 
     private val RE_CLOSING_WITH_TAIL = Regex("^\\}\\s*[;,\\)]+$")
     private val RE_TRAILING_CLOSE_ON_LINE = Regex("[ \\t]*\\}[ \\t]*$")
+    private val RE_TRAILING_BLOCK_COMMENT = Regex("/\\*[^\\n]*\\*/[ \\t]*\\z")
     private val RE_RETURN_OR_THROW_SEMI_END = Regex("(?:return|throw)\\b[^;{}]*;\\s*\\z")
     private val RE_RETURN_OR_THROW_SEMI_LINE = Regex("^(?:return|throw)\\b.*;\\s*$")
     private val RE_BARE_RETURN_LINE = Regex("^return(?:\\s|\\z)")
+    private val RE_FOR_KW = Regex("\\bfor\\b")
+    private val RE_RUST_OR_CSHARP_ATTR = Regex("^\\s*(?:#!?\\s*\\[[^\\]]*]|\\[[^\\]\\n]+])\\s*$")
 
     private val BARE_RETURN_LANGS = setOf(
         "go", "rust", "javascript", "typescript", "javascriptreact", "typescriptreact",
@@ -32,8 +35,124 @@ object BraceReconciler {
         return closes
     }
 
+    private fun computeForHeaderStateBeforeCaret(prefix: String, langId: String): Int {
+        if (langId !in DsConstants.C_FAMILY_LANGS && langId !in DsConstants.BRACE_LANGS) return 0
+        val tailStart = maxOf(0, prefix.length - 1200)
+        val tail = prefix.substring(tailStart)
+        val scan = CodeLexer.scanCodeBrackets(tail, langId)
+        if (scan.parenDelta <= 0) return 0
+        val codeOnly = stripCommentsAndStringsForForCheck(tail, langId)
+        var depth = 0
+        var lastBoundary = 0
+        for (idx in codeOnly.indices) {
+            when (codeOnly[idx]) {
+                '(' -> depth++
+                ')' -> if (depth > 0) depth--
+                '{', '}', ';' -> {
+                    if (depth == 0) lastBoundary = idx + 1
+                }
+            }
+        }
+        val stmt = codeOnly.substring(lastBoundary)
+        val matches = RE_FOR_KW.findAll(stmt).toList()
+        if (matches.isEmpty()) return 0
+        val lastFor = matches.last().range.first
+        val openIdx = stmt.indexOf('(', lastFor)
+        if (openIdx < 0) return 0
+        if (stmt.substring(lastFor + 3, openIdx).any { !it.isWhitespace() }) return 0
+        var forParen = 0
+        for (idx in openIdx until stmt.length) {
+            when (stmt[idx]) {
+                '(' -> forParen++
+                ')' -> forParen--
+            }
+        }
+        return maxOf(0, forParen)
+    }
+
+    private fun stripCommentsAndStringsForForCheck(text: String, langId: String): String {
+        val sb = StringBuilder(text.length)
+        val n = text.length
+        var i = 0
+        var inBlock = false
+        var inQuote: Char? = null
+        val isSlashLang = langId in DsConstants.C_FAMILY_LANGS || langId in DsConstants.SLASH_LINE_EXTRA_LANGS || langId.isEmpty()
+        while (i < n) {
+            val c = text[i]
+            if (inBlock) {
+                if (c == '*' && i + 1 < n && text[i + 1] == '/') {
+                    inBlock = false
+                    i += 2
+                    sb.append(' ')
+                } else {
+                    if (c == '\n') sb.append('\n')
+                    i++
+                }
+                continue
+            }
+            if (inQuote != null) {
+                if (c == '\\') {
+                    i += 2
+                    continue
+                }
+                if (c == inQuote || (c == '\n' && inQuote != '`')) {
+                    inQuote = null
+                    sb.append(' ')
+                }
+                i++
+                continue
+            }
+            if (isSlashLang && c == '/' && i + 1 < n && text[i + 1] == '/') {
+                while (i < n && text[i] != '\n') i++
+                continue
+            }
+            if (isSlashLang && c == '/' && i + 1 < n && text[i + 1] == '*') {
+                inBlock = true
+                i += 2
+                continue
+            }
+            if (c == '"' || c == '\'' || c == '`') {
+                inQuote = c
+                i++
+                continue
+            }
+            sb.append(c)
+            i++
+        }
+        return sb.toString()
+    }
+
+    private fun stripTrailingCloseOnLine(line: String, langId: String): String? {
+        val codeBeforeLineCmt = CodeLexer.stripTrailingLineComment(line, langId)
+        val lineCmtTail = if (codeBeforeLineCmt.length < line.length) {
+            line.substring(codeBeforeLineCmt.length).trimStart()
+        } else {
+            ""
+        }
+        val blockCmtMatch = RE_TRAILING_BLOCK_COMMENT.find(codeBeforeLineCmt)
+        val codeCore = if (blockCmtMatch != null) {
+            codeBeforeLineCmt.substring(0, blockCmtMatch.range.first).trimEnd()
+        } else {
+            codeBeforeLineCmt
+        }
+        val blockCmtTail = blockCmtMatch?.value?.trim() ?: ""
+        if (!RE_TRAILING_CLOSE_ON_LINE.containsMatchIn(codeCore)) return null
+        val newCore = codeCore.replace(RE_TRAILING_CLOSE_ON_LINE, "")
+        val commentSuffix = listOf(blockCmtTail, lineCmtTail).filter { it.isNotEmpty() }.joinToString(" ")
+        if (newCore.trim().isEmpty()) {
+            return ""
+        }
+        return if (commentSuffix.isNotEmpty()) {
+            newCore.trimEnd() + " " + commentSuffix
+        } else {
+            newCore
+        }
+    }
+
     fun analyzeCursorBraceContext(doc: DocumentSnapshot, caretOffset: Int): BraceContext {
-        val langId = DsConstants.normalizeLanguageId(doc.languageId)
+        val langId = DsConstants.normalizeLanguageId(
+            doc.languageId.ifBlank { doc.fileName.substringAfterLast('.', "") }
+        )
         if (langId !in DsConstants.BRACE_LANGS) {
             return BraceContext(
                 isBraceLang = false,
@@ -110,6 +229,8 @@ object BraceReconciler {
             maxOf(0, minOf(scanPrefix.openBraceStack.size, docNetBefore))
         }
 
+        val forHeaderParenDepth = if (inCodeContext) computeForHeaderStateBeforeCaret(prefixFull, langId) else 0
+
         return BraceContext(
             isBraceLang = true,
             inCodeContext = inCodeContext,
@@ -123,6 +244,8 @@ object BraceReconciler {
             it.computedByAnalyzer = true
             it.localImmediateCloseMatchesPrefix = localImmediateCloseMatchesPrefix
             it.sufLeadingCloses = sufLeadingCloses
+            it.insideForHeaderBeforeCaret = forHeaderParenDepth > 0
+            it.forHeaderParenDepthBeforeCaret = forHeaderParenDepth
         }
     }
 
@@ -151,7 +274,9 @@ object BraceReconciler {
         var cleaned = completionText
         if (cleaned.isEmpty() || !braceCtx.isBraceLang || !braceCtx.inCodeContext) return cleaned
 
-        val langId = DsConstants.normalizeLanguageId(doc.languageId)
+        val langId = DsConstants.normalizeLanguageId(
+            doc.languageId.ifBlank { doc.fileName.substringAfterLast('.', "") }
+        )
         val fullText = doc.normalizedText
         val safeOffset = caretOffset.coerceIn(0, fullText.length)
         val position = doc.positionAt(safeOffset)
@@ -201,14 +326,20 @@ object BraceReconciler {
                     compScan = CodeLexer.scanCodeBrackets(lines.joinToString("\n"), langId, initState)
                     continue
                 }
-                if (
+                val candTrailingLine = if (
                     (afterOnLineCur.trim().isEmpty() || afterOnLineCur.trimStart().startsWith("}")) &&
-                    braceCtx.immediateSuffixStartsClose &&
-                    RE_TRAILING_CLOSE_ON_LINE.containsMatchIn(lines[lastIdx])
+                    braceCtx.immediateSuffixStartsClose
                 ) {
-                    val candidateLine = lines[lastIdx].replace(RE_TRAILING_CLOSE_ON_LINE, "")
-                    val candLines = lines.toMutableList()
-                    candLines[lastIdx] = candidateLine
+                    stripTrailingCloseOnLine(lines[lastIdx], langId)
+                } else {
+                    null
+                }
+                if (candTrailingLine != null) {
+                    val candLines = if (candTrailingLine.isEmpty()) {
+                        lines.subList(0, lastIdx).toMutableList()
+                    } else {
+                        lines.toMutableList().also { it[lastIdx] = candTrailingLine }
+                    }
                     val nextScan = CodeLexer.scanCodeBrackets(candLines.joinToString("\n"), langId, initState)
                     if (
                         nextScan.closeBracesCount == compScan.closeBracesCount - 1 &&
@@ -280,7 +411,7 @@ object BraceReconciler {
                 val t = l.trim()
                 if (
                     t.isNotEmpty() &&
-                    !CodeLexer.isCommentLine(l) &&
+                    !CodeLexer.isCommentLine(l, langId) &&
                     !t.startsWith("/*") &&
                     !t.startsWith("*") &&
                     !DsConstants.RE_ANNOTATION_LINE.matches(l)
@@ -312,8 +443,34 @@ object BraceReconciler {
                     hasSubstantiveCodeBefore(lines, lastIdx)
                 ) {
                     lines = lines.subList(0, lastIdx).toMutableList()
-                    while (lines.isNotEmpty() && lines.last().trim().isEmpty()) {
-                        lines.removeAt(lines.lastIndex)
+                    var inTrailingBlockCmt = false
+                    while (lines.isNotEmpty()) {
+                        val tailLine = lines.last()
+                        val tt = tailLine.trim()
+                        if (tt.isEmpty()) {
+                            lines.removeAt(lines.lastIndex)
+                            continue
+                        }
+                        if (inTrailingBlockCmt) {
+                            lines.removeAt(lines.lastIndex)
+                            if (tt.contains("/*")) inTrailingBlockCmt = false
+                            continue
+                        }
+                        if (tt.endsWith("*/") && !tt.contains("/*")) {
+                            lines.removeAt(lines.lastIndex)
+                            inTrailingBlockCmt = true
+                            continue
+                        }
+                        if (
+                            DsConstants.RE_ANNOTATION_LINE.matches(tailLine) ||
+                            ((langId == "rust" || langId == "csharp") && RE_RUST_OR_CSHARP_ATTR.matches(tailLine)) ||
+                            CodeLexer.isCommentLine(tailLine, langId) ||
+                            (tt.startsWith("/*") && tt.endsWith("*/"))
+                        ) {
+                            lines.removeAt(lines.lastIndex)
+                            continue
+                        }
+                        break
                     }
                     if (lines.isEmpty()) return ""
                     cleaned = lines.joinToString("\n").trimEnd()

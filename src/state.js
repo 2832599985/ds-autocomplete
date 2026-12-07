@@ -35,9 +35,12 @@ const state = {
   stats: createDefaultStats(),
   statsSaveTimer: null,
 
-  // Completion LRU cache & SecretStorage API key cache
+  // Completion LRU cache, SecretStorage API key cache, and discovered models
   cache: new Map(), // key -> { text, time }
   secretApiKey: "",
+  remoteModels: [],
+  remoteModelsApiBase: "",
+  dynamicEnabledLangs: null,
 
   // Context engine caches & recent edit ring buffer
   importCache: { uri: "", version: -1, imports: "" },
@@ -86,6 +89,9 @@ function resetTransientState() {
   state.lastDbgTime = 0;
   state.debugEnabled = false;
   state.secretApiKey = "";
+  state.remoteModels = [];
+  state.remoteModelsApiBase = "";
+  state.dynamicEnabledLangs = null;
   state.lastSuggestion = null;
   state.pendingRemainder = null;
   state.pendingNextEdit = null;

@@ -18,10 +18,10 @@ const {
   comparePos,
 } = require("./constants");
 const { state } = require("./state");
-const { config, getApiKey } = require("./config");
+const { config, getApiKey, isEditorReadonly, getLanguageSelectors } = require("./config");
 const { stripTrailingLineComment, stripDocCommentTags, verifyCodePreserved } = require("./lexer");
 const { requestChat } = require("./transport");
-const { updateStatusBarModel, showStatus, flashError } = require("./ui");
+const { updateStatusBarModel, showStatus, flashError, showMissingApiKeyWarning } = require("./ui");
 
 // ══════════════════════════════════════════════════════════════════════
 // 选中代码行尾提示 + AI 行内编辑 (Cursor Cmd+K 同款) + 右键生成注释
@@ -60,20 +60,17 @@ function normalizeTrimmedSelection(document, selection) {
   return { start, end };
 }
 
-function isEditorReadonly(editor) {
-  if (!editor || !editor.document) return true;
-  const doc = editor.document;
-  if (doc.isReadonly === true || editor.readOnly === true) return true;
-  const scheme = doc.uri && doc.uri.scheme;
-  if (scheme) {
-    if (scheme === "output" || scheme === "git" || scheme === "debug" || scheme === "vscode-scm") return true;
-    try {
-      if (vscode.workspace && vscode.workspace.fs && typeof vscode.workspace.fs.isWritableFileSystem === "function") {
-        if (vscode.workspace.fs.isWritableFileSystem(scheme) === false) return true;
-      }
-    } catch {}
-  }
-  return false;
+function resolveTransformBudget(cfg, sizeFloor) {
+  const thinkCfg = resolveThinkingConfig(cfg.get("chatThinking"));
+  const rawChatMax = Number(cfg.get("chatMaxTokens"));
+  const configuredChatBudget =
+    Number.isFinite(rawChatMax) && rawChatMax > 0
+      ? rawChatMax
+      : thinkCfg.defaultMaxTokens;
+  return {
+    thinkCfg,
+    maxTokens: Math.min(32000, Math.max(configuredChatBudget, sizeFloor)),
+  };
 }
 
 function getSelectionHintDecoration() {
@@ -599,7 +596,7 @@ async function inlineEditCommand(presetInstruction) {
   const cfg = config();
   if (!getApiKey()) {
     flashError("DS: 未配置 API key");
-    vscode.window.showWarningMessage("DS Autocomplete: 请先配置 dsAutocomplete.apiKey");
+    showMissingApiKeyWarning();
     return;
   }
 
@@ -638,11 +635,12 @@ async function inlineEditCommand(presetInstruction) {
     `修改要求:\n${instruction}\n\n` +
     `只输出替换 <SELECTED_CODE> 的最终代码:`;
 
+  const { thinkCfg, maxTokens } = resolveTransformBudget(cfg, Math.ceil(selectedText.length / 2) + 4000);
   const reqOpts = {
     channel: "command",
     disableStop: true,
-    maxTokens: Math.min(32000, Math.max(8000, Math.ceil(selectedText.length / 2) + 4000)),
-    timeoutMs: Math.max(cfg.get("requestTimeoutMs") || 12000, 45000),
+    maxTokens,
+    timeoutMs: Math.max(cfg.get("requestTimeoutMs") || 12000, thinkCfg.minTimeoutMs, 45000),
   };
 
   const docUri = document.uri && typeof document.uri.toString === "function" ? document.uri.toString() : "";
@@ -732,7 +730,7 @@ async function runCommentGeneration(editor, targetRange, isWholeFile) {
   const cfg = config();
   if (!getApiKey()) {
     flashError("DS: 未配置 API key");
-    vscode.window.showWarningMessage("DS Autocomplete: 请先配置 dsAutocomplete.apiKey");
+    showMissingApiKeyWarning();
     return;
   }
 
@@ -772,11 +770,12 @@ async function runCommentGeneration(editor, targetRange, isWholeFile) {
     (suffixCtx ? `下文代码(仅供参考，不要重复输出):\n${suffixCtx}\n\n` : "") +
     `请为 <TARGET_CODE> 添加符合语言规范的中文文档注释与关键逻辑行内注释，完整输出所有原有代码并保留全部可执行语句:`;
 
+  const { thinkCfg, maxTokens } = resolveTransformBudget(cfg, Math.ceil(targetText.length * 0.8) + 4000);
   const reqOpts = {
     channel: "command",
     disableStop: true,
-    maxTokens: Math.min(32000, Math.max(8000, Math.ceil(targetText.length * 0.8) + 4000)),
-    timeoutMs: Math.max(cfg.get("requestTimeoutMs") || 12000, 60000),
+    maxTokens,
+    timeoutMs: Math.max(cfg.get("requestTimeoutMs") || 12000, thinkCfg.minTimeoutMs, 60000),
   };
 
   const docUri = document.uri && typeof document.uri.toString === "function" ? document.uri.toString() : "";
@@ -879,8 +878,10 @@ async function generateFileCommentsCommand() {
 function registerInlineTransformFeatures(context, selectors) {
   state.refreshSelectionHintIfActive = refreshSelectionHintIfActive;
 
+  let codeActionProvider = null;
+  let actionMeta = null;
   if (typeof vscode.languages.registerCodeActionsProvider === "function") {
-    const codeActionProvider = {
+    codeActionProvider = {
       provideCodeActions(document, range) {
         const rangeEmpty =
           !range ||
@@ -918,22 +919,16 @@ function registerInlineTransformFeatures(context, selectors) {
         });
       },
     };
-    const actionMeta = vscode.CodeActionKind
+    actionMeta = vscode.CodeActionKind
       ? { providedCodeActionKinds: [vscode.CodeActionKind.RefactorRewrite || vscode.CodeActionKind.Refactor, vscode.CodeActionKind.QuickFix].filter(Boolean) }
       : undefined;
-    for (const sel of selectors) {
-      context.subscriptions.push(
-        actionMeta
-          ? vscode.languages.registerCodeActionsProvider(sel, codeActionProvider, actionMeta)
-          : vscode.languages.registerCodeActionsProvider(sel, codeActionProvider)
-      );
-    }
   }
 
+  let hoverProvider = null;
   if (typeof vscode.languages.registerHoverProvider === "function" &&
       typeof vscode.Hover === "function") {
     state.hoverProviderActive = true;
-    const hoverProvider = {
+    hoverProvider = {
       provideHover(document, position) {
         const activeEditor = vscode.window.activeTextEditor;
         if (!activeEditor || activeEditor.document !== document) return null;
@@ -960,14 +955,38 @@ function registerInlineTransformFeatures(context, selectors) {
         return md ? new vscode.Hover(md) : null;
       },
     };
-    for (const sel of selectors) {
-      context.subscriptions.push(
-        vscode.languages.registerHoverProvider(sel, hoverProvider)
-      );
-    }
   } else {
     state.hoverProviderActive = false;
   }
+
+  let langProviderDisposables = [];
+  const registerLanguageProviders = (sels) => {
+    for (const d of langProviderDisposables) {
+      try { if (d && typeof d.dispose === "function") d.dispose(); } catch {}
+    }
+    langProviderDisposables = [];
+    for (const sel of sels) {
+      if (codeActionProvider) {
+        const d = actionMeta
+          ? vscode.languages.registerCodeActionsProvider(sel, codeActionProvider, actionMeta)
+          : vscode.languages.registerCodeActionsProvider(sel, codeActionProvider);
+        if (d) langProviderDisposables.push(d);
+      }
+      if (hoverProvider) {
+        const d = vscode.languages.registerHoverProvider(sel, hoverProvider);
+        if (d) langProviderDisposables.push(d);
+      }
+    }
+  };
+  registerLanguageProviders(Array.isArray(selectors) && selectors.length > 0 ? selectors : getLanguageSelectors());
+  context.subscriptions.push({
+    dispose() {
+      for (const d of langProviderDisposables) {
+        try { if (d && typeof d.dispose === "function") d.dispose(); } catch {}
+      }
+      langProviderDisposables = [];
+    },
+  });
 
   context.subscriptions.push(
     vscode.commands.registerCommand("dsAutocomplete.inlineEdit", (preset) => inlineEditCommand(preset))
@@ -991,6 +1010,9 @@ function registerInlineTransformFeatures(context, selectors) {
 
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration("dsAutocomplete.enabledLanguages")) {
+        registerLanguageProviders(getLanguageSelectors());
+      }
       if (e.affectsConfiguration("dsAutocomplete.selectionHint") ||
           e.affectsConfiguration("dsAutocomplete.disabledLanguages")) {
         const active = vscode.window.activeTextEditor;

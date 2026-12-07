@@ -47,16 +47,22 @@ class DsGenerateCommentsAction : AnAction() {
                     prefixLimit = 4000,
                     suffixLimit = 2000,
                 )
-                if (selection != null) {
-                    DsSelectionHelper.runCommentGeneration(
-                        project = project,
-                        editor = editor,
-                        psiFile = psiFile,
-                        selection = selection,
-                        isWholeFile = false,
+                if (selection == null) {
+                    DsEditorSupport.notify(
+                        project,
+                        "当前选区仅包含空白字符，请选中有效代码（或取消选区后再为整文件生成注释）",
+                        NotificationType.INFORMATION,
                     )
                     return
                 }
+                DsSelectionHelper.runCommentGeneration(
+                    project = project,
+                    editor = editor,
+                    psiFile = psiFile,
+                    selection = selection,
+                    isWholeFile = false,
+                )
+                return
             }
 
             val wholeFile = DsSelectionHelper.extractWholeFileTarget(editor, psiFile)

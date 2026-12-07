@@ -2,9 +2,11 @@ package com.dsautocomplete.core.context
 
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.IndexNotReadyException
+import com.intellij.psi.PsiAnonymousClass
 import com.intellij.psi.PsiArrayType
 import com.intellij.psi.PsiClass
 import com.intellij.psi.PsiClassType
+import com.intellij.psi.PsiDisjunctionType
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiEnumConstant
 import com.intellij.psi.PsiField
@@ -17,6 +19,7 @@ import com.intellij.psi.PsiModifierListOwner
 import com.intellij.psi.PsiRecordComponent
 import com.intellij.psi.PsiType
 import com.intellij.psi.PsiTypeParameter
+import com.intellij.psi.PsiWildcardType
 import com.intellij.psi.util.PsiTreeUtil
 import com.intellij.psi.util.PsiTypesUtil
 import java.util.concurrent.CancellationException
@@ -32,29 +35,50 @@ object JavaPsiContextExtractor {
     private const val MAX_RELATED_TYPES = 4
     private const val MAX_OUTLINE_CHARS = 700
 
+    private inline fun <T> safePsi(defaultValue: T, block: () -> T): T {
+        return try {
+            block()
+        } catch (e: ProcessCanceledException) {
+            throw e
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: IndexNotReadyException) {
+            defaultValue
+        }
+    }
+
+    private fun findEnclosingNamedClass(element: PsiElement, psiFile: PsiJavaFile): PsiClass? {
+        var cls = PsiTreeUtil.getParentOfType(element, PsiClass::class.java, false)
+        while (cls is PsiAnonymousClass) {
+            cls = PsiTreeUtil.getParentOfType(cls, PsiClass::class.java, true)
+        }
+        return cls ?: psiFile.classes.firstOrNull()
+    }
+
     fun extract(psiFile: PsiFile?, caretOffset: Int, maxRelatedChars: Int = 600): JavaPsiContext {
         if (psiFile !is PsiJavaFile || !psiFile.isValid) return JavaPsiContext()
-        val textLen = psiFile.textLength
-        if (textLen <= 0) return JavaPsiContext()
+        return safePsi(JavaPsiContext()) {
+            val textLen = psiFile.textLength
+            if (textLen <= 0) return@safePsi JavaPsiContext()
 
-        val probeOffset = if (caretOffset > 0) (caretOffset - 1).coerceIn(0, textLen - 1) else 0
-        val element: PsiElement = psiFile.findElementAt(probeOffset)
-            ?: psiFile.findElementAt(caretOffset.coerceIn(0, textLen - 1))
-            ?: return JavaPsiContext()
+            val probeOffset = if (caretOffset > 0) (caretOffset - 1).coerceIn(0, textLen - 1) else 0
+            val element: PsiElement = psiFile.findElementAt(probeOffset)
+                ?: psiFile.findElementAt(caretOffset.coerceIn(0, textLen - 1))
+                ?: return@safePsi JavaPsiContext()
 
-        val enclosingMethod = PsiTreeUtil.getParentOfType(element, PsiMethod::class.java, false)
-        val enclosingClass = PsiTreeUtil.getParentOfType(element, PsiClass::class.java, false)
-            ?: psiFile.classes.firstOrNull()
+            val enclosingMethod = PsiTreeUtil.getParentOfType(element, PsiMethod::class.java, false)
+            val enclosingClass = findEnclosingNamedClass(element, psiFile)
 
-        val scopeChain = buildScopeChain(element)
-        val classOutline = buildClassOutline(enclosingClass, psiFile)
-        val relatedTypesLine = extractRelatedTypes(enclosingClass, enclosingMethod, maxRelatedChars)
+            val scopeChain = safePsi("") { buildScopeChain(element) }
+            val classOutline = safePsi("") { buildClassOutline(enclosingClass, psiFile) }
+            val relatedTypesLine = safePsi("") { extractRelatedTypes(enclosingClass, enclosingMethod, maxRelatedChars) }
 
-        return JavaPsiContext(
-            scopeChain = scopeChain,
-            classOutline = classOutline,
-            relatedTypesLine = relatedTypesLine,
-        )
+            JavaPsiContext(
+                scopeChain = scopeChain,
+                classOutline = classOutline,
+                relatedTypesLine = relatedTypesLine,
+            )
+        }
     }
 
     private fun buildScopeChain(element: PsiElement): String {
@@ -64,13 +88,24 @@ object JavaPsiContextExtractor {
             val owner = PsiTreeUtil.findFirstParent(cur, false) { it is PsiClass || it is PsiMethod } ?: break
             when (owner) {
                 is PsiMethod -> {
-                    val sig = formatMethodScopeHeader(owner)
+                    val sig = safePsi("") { formatMethodScopeHeader(owner) }
                     if (sig.isNotEmpty()) parts.add(0, sig)
                 }
                 is PsiClass -> {
-                    val clsName = owner.name
-                    if (!clsName.isNullOrBlank()) {
-                        parts.add(0, formatClassScopeHeader(owner, clsName))
+                    if (owner is PsiAnonymousClass) {
+                        val baseRef = safePsi("") {
+                            owner.baseClassReference.referenceName?.takeIf { it.isNotBlank() }
+                                ?: safeTypeText(owner.baseClassType)
+                        }
+                        if (baseRef.isNotBlank()) {
+                            parts.add(0, "new $baseRef")
+                        }
+                    } else {
+                        val clsName = owner.name
+                        if (!clsName.isNullOrBlank()) {
+                            val header = safePsi("") { formatClassScopeHeader(owner, clsName) }
+                            if (header.isNotEmpty()) parts.add(0, header)
+                        }
                     }
                 }
             }
@@ -126,7 +161,12 @@ object JavaPsiContextExtractor {
     }
 
     private fun buildClassOutline(enclosingClass: PsiClass?, psiFile: PsiJavaFile): String {
-        val target = enclosingClass ?: psiFile.classes.firstOrNull() ?: return ""
+        var target = enclosingClass ?: psiFile.classes.firstOrNull() ?: return ""
+        while (target is PsiAnonymousClass) {
+            target = PsiTreeUtil.getParentOfType(target, PsiClass::class.java, true)
+                ?: psiFile.classes.firstOrNull()
+                ?: return ""
+        }
         val clsName = target.name ?: return ""
         val kind = when {
             target.isAnnotationType -> "@interface"
@@ -146,7 +186,18 @@ object JavaPsiContextExtractor {
             }
         }
 
+        if (target.isEnum) {
+            val enumConsts = target.fields
+                .filterIsInstance<PsiEnumConstant>()
+                .take(8)
+                .mapNotNull { it.name.takeIf(String::isNotBlank) }
+            if (enumConsts.isNotEmpty()) {
+                parts.add(enumConsts.joinToString(", "))
+            }
+        }
+
         val fields = target.fields
+            .filter { it !is PsiEnumConstant }
             .sortedByDescending {
                 it.hasModifierProperty(PsiModifier.PUBLIC) ||
                     it.hasModifierProperty(PsiModifier.PROTECTED) ||
@@ -159,7 +210,8 @@ object JavaPsiContextExtractor {
         }
 
         val nonPrivateMethods = target.methods.filter { !it.hasModifierProperty(PsiModifier.PRIVATE) }
-        val chosenMethods = (if (nonPrivateMethods.isNotEmpty()) nonPrivateMethods else target.methods.toList()).take(16)
+        val privateMethods = target.methods.filter { it.hasModifierProperty(PsiModifier.PRIVATE) }
+        val chosenMethods = (nonPrivateMethods + privateMethods).take(16)
         for (m in chosenMethods) {
             val sig = formatMethodCompact(m)
             if (sig.isNotEmpty()) parts.add(sig)
@@ -188,14 +240,29 @@ object JavaPsiContextExtractor {
             } catch (_: Exception) {
                 return
             }
-            if (!visitedTypes.add(canonical)) return
-
             if (type is PsiArrayType) {
+                if (!visitedTypes.add("arr:$canonical")) return
                 collectFromType(type.componentType, depth + 1)
                 return
             }
 
+            if (type is PsiWildcardType) {
+                if (!visitedTypes.add("wild:$canonical")) return
+                collectFromType(type.bound, depth + 1)
+                return
+            }
+
+            if (type is PsiDisjunctionType) {
+                if (!visitedTypes.add("disj:$canonical")) return
+                for (disj in type.disjunctions) {
+                    collectFromType(disj, depth + 1)
+                    if (resolvedClasses.size >= MAX_RELATED_TYPES) break
+                }
+                return
+            }
+
             if (type is PsiClassType) {
+                if (!visitedTypes.add(canonical)) return
                 val resolved = try {
                     PsiTypesUtil.getPsiClass(type)
                 } catch (e: ProcessCanceledException) {
@@ -223,38 +290,39 @@ object JavaPsiContextExtractor {
             }
         }
 
-        try {
+        safePsi(Unit) {
             if (enclosingMethod != null && enclosingMethod.isValid) {
                 for (param in enclosingMethod.parameterList.parameters) {
-                    collectFromType(param.type)
+                    safePsi(Unit) { collectFromType(param.type) }
+                    if (resolvedClasses.size >= MAX_RELATED_TYPES) break
                 }
-                collectFromType(enclosingMethod.returnType)
+                if (resolvedClasses.size < MAX_RELATED_TYPES) {
+                    safePsi(Unit) { collectFromType(enclosingMethod.returnType) }
+                }
                 val body = enclosingMethod.body
-                if (body != null) {
+                if (body != null && resolvedClasses.size < MAX_RELATED_TYPES) {
                     val locals = PsiTreeUtil.findChildrenOfType(body, PsiLocalVariable::class.java)
                     for (local in locals) {
-                        collectFromType(local.type)
+                        safePsi(Unit) { collectFromType(local.type) }
                         if (resolvedClasses.size >= MAX_RELATED_TYPES) break
                     }
                 }
             }
+        }
 
+        safePsi(Unit) {
             if (enclosingClass != null && enclosingClass.isValid && resolvedClasses.size < MAX_RELATED_TYPES) {
                 for (field in enclosingClass.fields) {
-                    collectFromType(field.type)
+                    safePsi(Unit) { collectFromType(field.type) }
                     if (resolvedClasses.size >= MAX_RELATED_TYPES) break
                 }
-                for (rc in enclosingClass.recordComponents) {
-                    collectFromType(rc.type)
-                    if (resolvedClasses.size >= MAX_RELATED_TYPES) break
+                if (resolvedClasses.size < MAX_RELATED_TYPES) {
+                    for (rc in enclosingClass.recordComponents) {
+                        safePsi(Unit) { collectFromType(rc.type) }
+                        if (resolvedClasses.size >= MAX_RELATED_TYPES) break
+                    }
                 }
             }
-        } catch (e: ProcessCanceledException) {
-            throw e
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: IndexNotReadyException) {
-            // Fall through with whatever types were resolved safely before dumb mode hit
         }
 
         if (resolvedClasses.isEmpty()) return ""
@@ -330,6 +398,7 @@ object JavaPsiContextExtractor {
     }
 
     private fun formatFieldSig(f: PsiField): String {
+        if (f is PsiEnumConstant) return f.name
         val t = safeTypeText(f.type)
         val n = f.name
         return if (t.isNotEmpty() && n.isNotEmpty()) "$t $n" else ""

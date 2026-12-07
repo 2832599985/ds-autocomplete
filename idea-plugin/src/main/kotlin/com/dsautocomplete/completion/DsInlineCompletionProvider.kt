@@ -31,6 +31,7 @@ import com.intellij.codeInsight.inline.completion.suggestion.InlineCompletionSin
 import com.intellij.codeInsight.inline.completion.suggestion.InlineCompletionSuggestion
 import com.intellij.codeInsight.inline.completion.suggestion.InlineCompletionSuggestionUpdateManager
 import com.intellij.codeInsight.inline.completion.suggestion.InlineCompletionVariant
+import com.intellij.notification.NotificationType
 import com.intellij.openapi.application.readAction
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileDocumentManager
@@ -62,11 +63,31 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                     event is InlineCompletionEvent.LookupChange &&
                     event.event.item != null
                 ) {
+                    clearPendingForEditor(event.editor)
                     return InlineCompletionSuggestionUpdateManager.UpdateResult.Invalidated
                 }
                 return super.onLookupEvent(event, variant)
             }
+
+            override fun onCustomEvent(
+                event: InlineCompletionEvent,
+                variant: InlineCompletionVariant.Snapshot,
+            ): InlineCompletionSuggestionUpdateManager.UpdateResult {
+                if (event is InlineCompletionEvent.TemplateInserted) {
+                    clearPendingForEditor(event.editor)
+                    return InlineCompletionSuggestionUpdateManager.UpdateResult.Invalidated
+                }
+                return super.onCustomEvent(event, variant)
+            }
         }
+
+    private fun clearPendingForEditor(editor: Editor) {
+        if (editor.isDisposed) return
+        val uri = DsEditorSupport.resolveUri(DsEditorSupport.resolveFile(editor))
+        if (uri.isNotEmpty()) {
+            DsRuntimeService.getInstance().clearLastSuggestionIfUri(uri)
+        }
+    }
 
     override fun restartOn(event: InlineCompletionEvent): Boolean =
         event is DsPostLookupInlineEvent
@@ -96,8 +117,18 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
             return false
         }
         val editor = extractEditor(event) ?: return false
+        if (editor.isDisposed || editor.isViewer || !editor.document.isWritable) {
+            if (event is InlineCompletionEvent.DirectCall && !editor.isDisposed) {
+                DsEditorSupport.notify(
+                    editor.project,
+                    "当前文档为只读或只读视图，无法触发行内补全",
+                    NotificationType.INFORMATION,
+                )
+            }
+            return false
+        }
         val vf = DsEditorSupport.resolveFile(editor)
-        val uri = vf?.url ?: ""
+        val uri = DsEditorSupport.resolveUri(vf)
         if (DsRuntimeService.getInstance().isTransforming(uri)) {
             return false
         }
@@ -115,13 +146,13 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
 
         val runtime = DsRuntimeService.getInstance()
         val isPostLookup = request.event is DsPostLookupInlineEvent
-        val gapMs = if (isPostLookup) 200L else runtime.recordKeystrokeAndGetGapMs()
         val model = settings.effectiveModel()
-        val cacheModelKey = "$model:${settings.effectiveCompletionLengthMode().value}"
+        val cacheModelKey = "$model|${settings.effectiveApiBase()}|${settings.effectiveCompletionLengthMode().value}"
 
         val probe = readAction {
             val editor = request.editor
-            if (editor.isDisposed || editor.selectionModel.hasSelection()) {
+            val doc = request.document
+            if (editor.isDisposed || editor.isViewer || !doc.isWritable || editor.selectionModel.hasSelection()) {
                 return@readAction DebounceProbe(skipImmediate = true)
             }
             if (settings.preferIdeLookupOnTab &&
@@ -129,9 +160,8 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
             ) {
                 return@readAction DebounceProbe(skipImmediate = true)
             }
-            val doc = request.document
-            val docText = doc.text
-            val caretOffset = request.endOffset.coerceIn(0, docText.length)
+            val chars = doc.charsSequence
+            val caretOffset = request.endOffset.coerceIn(0, chars.length)
             val vf = DsEditorSupport.resolveFile(editor)
             val uri = DsEditorSupport.resolveUri(vf, request.file)
             if (runtime.isTransforming(uri)) {
@@ -144,14 +174,14 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
 
             val line = if (doc.lineCount > 0) doc.getLineNumber(caretOffset) else 0
             val lineStart = if (doc.lineCount > 0) doc.getLineStartOffset(line) else 0
-            val linePrefix = docText.substring(lineStart, caretOffset)
-            val suffixHead = docText.substring(caretOffset, (caretOffset + 200).coerceAtMost(docText.length))
+            val linePrefix = chars.subSequence(lineStart, caretOffset).toString()
+            val suffixHead = chars.subSequence(caretOffset, (caretOffset + 200).coerceAtMost(chars.length)).toString()
             val prevLines = mutableListOf<String>()
             val firstPrev = (line - 4).coerceAtLeast(0)
             for (l in firstPrev until line) {
                 val s = doc.getLineStartOffset(l)
                 val e = doc.getLineEndOffset(l)
-                prevLines.add(docText.substring(s, e))
+                prevLines.add(chars.subSequence(s, e).toString())
             }
 
             DebounceProbe(
@@ -165,6 +195,7 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
         }
 
         if (probe.skipImmediate) return Duration.ZERO
+        val gapMs = if (isPostLookup) 200L else runtime.recordKeystrokeAndGetGapMs()
 
         val slidingHit = runtime.cache.getSliding(
             model = cacheModelKey,
@@ -193,12 +224,12 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
         val contextOpts = settings.toContextOptions()
         val effectiveModel = settings.effectiveModel()
         val lengthMode = settings.effectiveCompletionLengthMode()
-        val cacheModelKey = "$effectiveModel:${lengthMode.value}"
+        val cacheModelKey = "$effectiveModel|${settings.effectiveApiBase()}|${lengthMode.value}"
 
         val isDirectManualCall = request.event is InlineCompletionEvent.DirectCall
         val snap = readAction {
             val editor = request.editor
-            if (editor.isDisposed || !editor.document.isWritable || editor.selectionModel.hasSelection()) {
+            if (editor.isDisposed || editor.isViewer || !editor.document.isWritable || editor.selectionModel.hasSelection()) {
                 return@readAction null
             }
             if (!isDirectManualCall && settings.preferIdeLookupOnTab &&
@@ -331,89 +362,103 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
         val callerCtx = currentCoroutineContext()
         val isCancelled: () -> Boolean = { !callerCtx.isActive }
 
-        runtime.showTransientStatus("DS: 补全生成中...")
         try {
             val finalText = withContext(Dispatchers.IO) {
                 val apiKey = DsCredentialStore.resolveApiKey(settings.apiKeyFallback)
                 if (apiKey.isEmpty()) {
+                    if (isDirectManualCall) {
+                        runtime.showTransientStatus("DS: 未配置 API Key", autoClearMs = 4500L)
+                        DsEditorSupport.notify(
+                            request.editor.project,
+                            "未配置 DeepSeek API Key，请先在设置 (Tools -> DS Autocomplete) 或控制中心配置。",
+                            NotificationType.WARNING,
+                        )
+                    }
                     return@withContext ""
                 }
-                val transportCfg = settings.toTransportConfig(apiKey).copy(
-                    maxTokens = snap.scopePlan.maxTokens,
-                    multiLine = snap.scopePlan.multiLine,
-                    scopePlan = snap.scopePlan,
-                )
+                if (isCancelled()) return@withContext ""
 
-                if (snap.isComment) {
-                    val chatRaw = try {
-                        runtime.transport.requestCommentToCode(
-                            doc = snap.snapshot,
-                            caretOffset = snap.caretOffset,
-                            cfg = transportCfg,
-                            braceCtx = snap.braceCtx,
-                            isCancelled = isCancelled,
-                        )
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (_: Throwable) {
-                        null
-                    }
-                    if (isCancelled()) return@withContext ""
-                    if (!chatRaw.isNullOrBlank()) {
-                        runtime.telemetry.addTokensUsed(((chatRaw.length + 3) / 4).toLong())
-                        val cleaned = PostProcessor.cleanCompletion(chatRaw, true)
-                        var final = PostProcessor.postProcessCompletion(
-                            cleaned = cleaned,
-                            doc = snap.snapshot,
-                            caretOffset = snap.caretOffset,
-                            options = PostProcessOptions(
-                                multiLine = true,
-                                replacePartialWord = false,
-                                scopePlan = snap.scopePlan,
-                            ),
-                            braceCtx = snap.braceCtx,
-                        )
-                        if (final.isNotBlank()) {
-                            final = adjustCommentToCodeAlignment(final, snap)
-                            return@withContext PostProcessor.normalizeForIdeaDocument(final)
+                val clearStatus = runtime.showTransientStatus("DS: 补全生成中...")
+                try {
+                    val transportCfg = settings.toTransportConfig(apiKey).copy(
+                        maxTokens = snap.scopePlan.maxTokens,
+                        multiLine = snap.scopePlan.multiLine,
+                        scopePlan = snap.scopePlan,
+                    )
+
+                    if (snap.isComment) {
+                        val chatRaw = try {
+                            runtime.transport.requestCommentToCode(
+                                doc = snap.snapshot,
+                                caretOffset = snap.caretOffset,
+                                cfg = transportCfg,
+                                braceCtx = snap.braceCtx,
+                                isCancelled = isCancelled,
+                            )
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        if (isCancelled()) return@withContext ""
+                        if (!chatRaw.isNullOrBlank()) {
+                            runtime.telemetry.addTokensUsed(((chatRaw.length + 3) / 4).toLong())
+                            val cleaned = PostProcessor.cleanCompletion(chatRaw, true)
+                            var final = PostProcessor.postProcessCompletion(
+                                cleaned = cleaned,
+                                doc = snap.snapshot,
+                                caretOffset = snap.caretOffset,
+                                options = PostProcessOptions(
+                                    multiLine = true,
+                                    replacePartialWord = false,
+                                    scopePlan = snap.scopePlan,
+                                ),
+                                braceCtx = snap.braceCtx,
+                            )
+                            if (final.isNotBlank()) {
+                                final = adjustCommentToCodeAlignment(final, snap)
+                                return@withContext PostProcessor.normalizeForIdeaDocument(final)
+                            }
                         }
                     }
-                }
 
-                val fimRaw = runtime.transport.evaluateFIM(
-                    prompt = snap.fimPayload.prompt,
-                    suffix = snap.fimPayload.suffix,
-                    cfg = transportCfg,
-                    languageId = snap.snapshot.languageId,
-                    braceCtx = snap.braceCtx,
-                    isCancelled = isCancelled,
-                )
-                if (isCancelled() || fimRaw.isNullOrBlank()) {
-                    return@withContext ""
-                }
-
-                if (!isDirectManualCall) {
-                    runtime.cache.put(
-                        key = cacheKey,
-                        text = fimRaw,
-                        model = cacheModelKey,
-                        uri = snap.snapshot.uri,
-                        line = snap.lineNumber,
-                        linePrefix = snap.fimPayload.linePrefix,
-                        suffixHead = snap.fimPayload.suffixHead,
+                    val fimRaw = runtime.transport.evaluateFIM(
+                        prompt = snap.fimPayload.prompt,
+                        suffix = snap.fimPayload.suffix,
+                        cfg = transportCfg,
+                        languageId = snap.snapshot.languageId,
+                        braceCtx = snap.braceCtx,
+                        isCancelled = isCancelled,
                     )
-                }
-                runtime.telemetry.addTokensUsed(((fimRaw.length + 3) / 4).toLong())
+                    if (isCancelled() || fimRaw.isNullOrBlank()) {
+                        return@withContext ""
+                    }
 
-                val cleaned = PostProcessor.cleanCompletion(fimRaw, snap.scopePlan.multiLine)
-                val processed = PostProcessor.postProcessCompletion(
-                    cleaned = cleaned,
-                    doc = snap.snapshot,
-                    caretOffset = snap.caretOffset,
-                    options = postProcessOpts,
-                    braceCtx = snap.braceCtx,
-                )
-                PostProcessor.normalizeForIdeaDocument(processed)
+                    if (!isDirectManualCall) {
+                        runtime.cache.put(
+                            key = cacheKey,
+                            text = fimRaw,
+                            model = cacheModelKey,
+                            uri = snap.snapshot.uri,
+                            line = snap.lineNumber,
+                            linePrefix = snap.fimPayload.linePrefix,
+                            suffixHead = snap.fimPayload.suffixHead,
+                        )
+                    }
+                    runtime.telemetry.addTokensUsed(((fimRaw.length + 3) / 4).toLong())
+
+                    val cleaned = PostProcessor.cleanCompletion(fimRaw, snap.scopePlan.multiLine)
+                    val processed = PostProcessor.postProcessCompletion(
+                        cleaned = cleaned,
+                        doc = snap.snapshot,
+                        caretOffset = snap.caretOffset,
+                        options = postProcessOpts,
+                        braceCtx = snap.braceCtx,
+                    )
+                    PostProcessor.normalizeForIdeaDocument(processed)
+                } finally {
+                    clearStatus()
+                }
             }
 
             if (finalText.isEmpty() || !callerCtx.isActive) {
@@ -437,10 +482,6 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                 runtime.showTransientStatus("DS: $shortErr", autoClearMs = 4500L)
             }
             return InlineCompletionSuggestion.Empty
-        } finally {
-            if (runtime.getTransientStatus()?.startsWith("DS: 补全生成中") == true) {
-                runtime.clearTransientStatus()
-            }
         }
     }
 

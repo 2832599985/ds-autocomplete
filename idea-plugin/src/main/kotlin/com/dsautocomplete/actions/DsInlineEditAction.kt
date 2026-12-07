@@ -15,6 +15,7 @@ import com.intellij.psi.PsiFile
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBTextField
 import com.intellij.util.ui.JBUI
+import com.intellij.util.ui.WrapLayout
 import java.awt.BorderLayout
 import java.awt.Dimension
 import java.awt.FlowLayout
@@ -36,7 +37,7 @@ class DsInlineEditAction : AnAction() {
         val editor = e.getData(CommonDataKeys.EDITOR)
         e.presentation.isEnabled = e.project != null &&
             DsSelectionHelper.isEditorWritable(editor) &&
-            editor?.selectionModel?.hasSelection() == true
+            DsSelectionHelper.hasNonBlankSelection(editor)
     }
 
     override fun actionPerformed(e: AnActionEvent) {
@@ -83,7 +84,7 @@ class DsInlineEditAction : AnAction() {
                 DsSelectionHelper.runInlineEdit(project, editor, psiFile, trimmed)
             }
 
-            val presetPanel = JPanel(FlowLayout(FlowLayout.LEFT, 6, 0)).apply {
+            val presetPanel = JPanel(WrapLayout(FlowLayout.LEFT, JBUI.scale(6), JBUI.scale(4))).apply {
                 for ((label, prompt) in PRESETS) {
                     add(
                         JButton(label).apply {
@@ -100,24 +101,40 @@ class DsInlineEditAction : AnAction() {
             val cancelBtn = JButton("取消 (Esc)").apply {
                 addActionListener { popupRef?.cancel() }
             }
-            val footerPanel = JPanel(BorderLayout()).apply {
-                add(presetPanel, BorderLayout.WEST)
-                val rightBtns = JPanel(FlowLayout(FlowLayout.RIGHT, 6, 0)).apply {
-                    add(cancelBtn)
-                    add(submitBtn)
-                }
-                add(rightBtns, BorderLayout.EAST)
+            val rightBtns = JPanel(FlowLayout(FlowLayout.RIGHT, JBUI.scale(6), 0)).apply {
+                add(cancelBtn)
+                add(submitBtn)
+            }
+            val footerPanel = JPanel(BorderLayout(0, JBUI.scale(6))).apply {
+                add(presetPanel, BorderLayout.NORTH)
+                add(rightBtns, BorderLayout.SOUTH)
             }
 
-            val root = JPanel(BorderLayout(0, 8)).apply {
+            val root = JPanel(BorderLayout(0, JBUI.scale(8))).apply {
                 border = JBUI.Borders.empty(10, 12)
-                preferredSize = Dimension(620, 126)
                 add(headerPanel, BorderLayout.NORTH)
                 add(inputField, BorderLayout.CENTER)
                 add(footerPanel, BorderLayout.SOUTH)
             }
+            val naturalPref = root.preferredSize
+            val minWidth = JBUI.scale(640)
+            root.preferredSize = Dimension(maxOf(naturalPref.width, minWidth), naturalPref.height)
+            root.minimumSize = JBUI.size(480, naturalPref.height)
 
             inputField.addActionListener { submitInstruction(inputField.text) }
+            submitBtn.registerKeyboardAction(
+                ActionListener { submitInstruction(inputField.text) },
+                KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0),
+                JComponent.WHEN_FOCUSED,
+            )
+            cancelBtn.registerKeyboardAction(
+                ActionListener { popupRef?.cancel() },
+                KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0),
+                JComponent.WHEN_FOCUSED,
+            )
+            root.addHierarchyListener {
+                root.rootPane?.let { it.defaultButton = submitBtn }
+            }
             root.registerKeyboardAction(
                 ActionListener { popupRef?.cancel() },
                 KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0),

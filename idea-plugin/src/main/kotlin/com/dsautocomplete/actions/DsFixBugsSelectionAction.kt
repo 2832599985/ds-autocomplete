@@ -15,7 +15,7 @@ class DsFixBugsSelectionAction : AnAction() {
         val editor = e.getData(CommonDataKeys.EDITOR)
         e.presentation.isEnabled = e.project != null &&
             DsSelectionHelper.isEditorWritable(editor) &&
-            editor?.selectionModel?.hasSelection() == true
+            DsSelectionHelper.hasNonBlankSelection(editor)
     }
 
     override fun actionPerformed(e: AnActionEvent) {

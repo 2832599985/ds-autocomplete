@@ -18,6 +18,8 @@ const {
   commentPrefix,
   indentWidth,
   safeLineAt,
+  isEditableCodeDocument,
+  resolveEffectiveMultiLine,
 } = require("./constants");
 const { state } = require("./state");
 const { config } = require("./config");
@@ -153,6 +155,25 @@ function extractJavaImports(lines) {
     if (!line || line.startsWith("//")) continue;
     if (/^package\s+[\w.]+\s*;/.test(line)) continue;
     const im = line.match(/^import\s+(?:static\s+)?[\w.*]+\s*;/);
+    if (im) {
+      imports.push(im[0]);
+      continue;
+    }
+    break;
+  }
+  return imports.length > 0 ? imports.join("\n") + "\n\n" : "";
+}
+
+function extractKotlinImports(lines) {
+  const imports = [];
+  const maxLines = Math.min(lines.length, 300);
+  const blockState = { inBlockComment: false };
+
+  for (let i = 0; i < maxLines; i++) {
+    const line = consumeLeadingBlockComments(lines[i].replace(/\r$/, "").trim(), blockState);
+    if (!line || line.startsWith("//") || /^@file:\s*/.test(line)) continue;
+    if (/^package\s+[\w.`]+\s*;?/.test(line)) continue;
+    const im = line.match(/^import\s+[\w.`*]+(?:\s+as\s+[A-Za-z_`][\w`]*|\s*\.\*)?\s*;?/);
     if (im) {
       imports.push(im[0]);
       continue;
@@ -410,6 +431,7 @@ function extractPythonImports(lines, languageId) {
 function extractImportsFast(text, languageId) {
   const lines = String(text || "").split("\n");
   if (languageId === "java") return extractJavaImports(lines);
+  if (languageId === "kotlin") return extractKotlinImports(lines);
   if (JS_TS_LANGS.has(languageId)) return extractJsTsImports(lines);
   if (languageId === "go") return extractGoImports(lines);
   if (languageId === "rust") return extractRustImports(lines);
@@ -1642,9 +1664,11 @@ function extractNeighborOutline(document) {
 // ── 最近编辑追踪 ────────────────────────────────────────────────────────
 
 function trackEdit(document, contentChanges) {
-  if (!contentChanges || contentChanges.length === 0) return;
+  if (!document || !contentChanges || contentChanges.length === 0) return;
   if (typeof document.lineAt !== "function") return; // mock 部分事件无完整文档
+  if (!isEditableCodeDocument(document)) return;
   const uri = document.uri.toString();
+  if (state.activeTransformEditors && state.activeTransformEditors.has(uri)) return;
   const filename = document.uri.fsPath
     ? path.basename(document.uri.fsPath)
     : uri.split("/").pop();
@@ -1768,7 +1792,7 @@ function getPrecedingCommentIndent(document, position) {
 function isCommentBlock(document, position) {
   const cfg = config();
   if (!cfg.get("commentToCode")) return false;
-  if (!cfg.get("multiLine")) return false;
+  if (!resolveEffectiveMultiLine(cfg).multiLine) return false;
   if (isInsideJavaTextBlock(document, position)) return false;
 
   const lang = document.languageId;
@@ -1965,7 +1989,7 @@ function buildFIM(document, position) {
   const imports = getCachedImports(document);
 
   // Single-line: only need current-line context (token efficiency)
-  const multiLine = cfg.get("multiLine");
+  const { multiLine } = resolveEffectiveMultiLine(cfg);
   let maxPrefix = multiLine
     ? cfg.get("maxPrefixChars")
     : Math.min(cfg.get("maxPrefixChars"), 800);

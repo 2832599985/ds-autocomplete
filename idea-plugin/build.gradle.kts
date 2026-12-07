@@ -70,7 +70,7 @@ intellijPlatform {
         id = "com.dsautocomplete.idea"
         name = "DS Autocomplete"
         version = project.version.toString()
-        description = "DeepSeek V4/V4.1 inline code autocomplete, inline edit, and comment generation for IntelliJ IDEA with Java PSI context."
+        description = "DeepSeek V4/V4.1 inline code autocomplete, selection inline edit, comment generation, next-edit prediction, and Java PSI context integration for IntelliJ IDEA."
         vendor {
             name = "ds-autocomplete"
             url = "https://github.com/heshuren371/ds-autocomplete"

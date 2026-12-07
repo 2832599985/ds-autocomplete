@@ -2,7 +2,7 @@
 
 const { EXTENSION_VERSION } = require("./src/constants");
 const { state, resetTransientState } = require("./src/state");
-const { config, outputChannel, dbg, initSecretKey } = require("./src/config");
+const { config, outputChannel, dbg, initSecretKey, getLanguageSelectors } = require("./src/config");
 const { loadStats, flushStats } = require("./src/stats");
 const {
   stripDocCommentTags,
@@ -33,9 +33,7 @@ function activate(context) {
 
   const rawLangs = config().get("enabledLanguages");
   const langs = Array.isArray(rawLangs) ? [...new Set(rawLangs)] : ["*"];
-  const selectors = langs.includes("*")
-    ? [{ scheme: "file" }, { scheme: "untitled" }]
-    : langs.map((l) => ({ language: l }));
+  const selectors = getLanguageSelectors();
 
   registerCompletionFeature(context, selectors);
   registerInlineTransformFeatures(context, selectors);

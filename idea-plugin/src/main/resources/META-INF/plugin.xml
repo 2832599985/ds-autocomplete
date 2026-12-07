@@ -41,31 +41,34 @@
             <language/>
             <className>com.dsautocomplete.intentions.DsInlineEditIntention</className>
             <category>DS Autocomplete</category>
+            <descriptionDirectoryName>DsInlineEditIntention</descriptionDirectoryName>
             <skipBeforeAfter>true</skipBeforeAfter>
         </intentionAction>
         <intentionAction>
             <language/>
             <className>com.dsautocomplete.intentions.DsOptimizeSelectionIntention</className>
             <category>DS Autocomplete</category>
+            <descriptionDirectoryName>DsOptimizeSelectionIntention</descriptionDirectoryName>
             <skipBeforeAfter>true</skipBeforeAfter>
         </intentionAction>
         <intentionAction>
             <language/>
             <className>com.dsautocomplete.intentions.DsFixBugsSelectionIntention</className>
             <category>DS Autocomplete</category>
+            <descriptionDirectoryName>DsFixBugsSelectionIntention</descriptionDirectoryName>
             <skipBeforeAfter>true</skipBeforeAfter>
         </intentionAction>
         <intentionAction>
             <language/>
             <className>com.dsautocomplete.intentions.DsGenerateCommentsIntention</className>
             <category>DS Autocomplete</category>
+            <descriptionDirectoryName>DsGenerateCommentsIntention</descriptionDirectoryName>
             <skipBeforeAfter>true</skipBeforeAfter>
         </intentionAction>
     </extensions>
 
     <actions>
         <group id="DsAutocomplete.EditorPopupGroup" text="DS Autocomplete" popup="false">
-            <separator/>
             <action
                 id="DsAutocomplete.InlineEdit"
                 class="com.dsautocomplete.actions.DsInlineEditAction"
@@ -98,7 +101,7 @@
                 class="com.dsautocomplete.actions.DsSwitchModelAction"
                 text="切换模型 / 思考强度..."
                 description="打开 DS Autocomplete 控制中心">
-                <keyboard-shortcut keymap="$default" first-keystroke="control alt M"/>
+                <keyboard-shortcut keymap="$default" first-keystroke="control alt shift M"/>
             </action>
             <action
                 id="DsAutocomplete.NextEdit"

@@ -318,16 +318,15 @@ class DeepSeekTransport(
         var end = lines.lastIndex
         while (end >= 0 && lines[end].trim().isEmpty()) end--
 
-        var annStart = end
-        val annotations = mutableListOf<String>()
-        while (annStart >= 0 && DsConstants.RE_ANNOTATION_LINE.containsMatchIn(lines[annStart])) {
-            annotations.add(0, lines[annStart].trim())
-            annStart--
-        }
-
         val normLang = DsConstants.normalizeLanguageId(
             doc.languageId.ifBlank { doc.fileName.substringAfterLast('.', "") }
         )
+        var annStart = end
+        val annotations = mutableListOf<String>()
+        while (annStart >= 0 && isAttrOrAnnotationLine(lines[annStart], normLang)) {
+            annotations.add(0, lines[annStart].trim())
+            annStart--
+        }
         var commentStart = annStart + 1
         var commentParts: List<String> = emptyList()
         if (annStart >= 0 && PolyglotContextEngine.isCommentLine(lines[annStart], normLang)) {
@@ -706,8 +705,7 @@ class DeepSeekTransport(
                 } else {
                     "HTTP $status"
                 }
-                val parsedMsg = ((MiniJson.parseObject(errBody)?.get("error") as? Map<*, *>)?.get("message") as? String)
-                    ?.takeIf { it.isNotBlank() }
+                val parsedMsg = MiniJson.parseObject(errBody)?.let { extractErrorMessage(it) }
                 val retryable = status == 429 || status in 500..599
                 throw TransportException(parsedMsg ?: fallbackMsg, statusCode = status, retryable = retryable)
             }
@@ -718,45 +716,111 @@ class DeepSeekTransport(
                 handle.cancel(isSupersede = false)
             }
 
-            try {
-                BufferedReader(InputStreamReader(stream, StandardCharsets.UTF_8)).use { reader ->
-                    val dataLines = mutableListOf<String>()
-                    while (true) {
-                        if (handle.cancelled.get() || isCancelled()) break
-                        val line = reader.readLine() ?: break
-                        if (line.isEmpty()) {
-                            if (dataLines.isNotEmpty()) {
-                                val joined = dataLines.joinToString("\n")
-                                dataLines.clear()
-                                val obj = MiniJson.parseObject(joined)
-                                if (obj != null && onJson(obj, earlyStop)) {
-                                    break
-                                }
-                            }
-                            continue
+            fun processSseStream(reader: BufferedReader): String? {
+                val dataLines = mutableListOf<String>()
+                fun dispatchJson(obj: Map<String, Any?>): Boolean {
+                    extractErrorMessage(obj)?.let { errMsg ->
+                        throw TransportException(errMsg, statusCode = 200, retryable = false)
+                    }
+                    return onJson(obj, earlyStop)
+                }
+                fun flushBufferedDataLines(): Boolean {
+                    if (dataLines.isEmpty()) return false
+                    val joined = dataLines.joinToString("\n")
+                    dataLines.clear()
+                    val obj = MiniJson.parseObject(joined) ?: return false
+                    return dispatchJson(obj)
+                }
+                while (true) {
+                    if (handle.cancelled.get() || isCancelled()) break
+                    val line = reader.readLine() ?: break
+                    if (line.isEmpty()) {
+                        if (flushBufferedDataLines()) break
+                        continue
+                    }
+                    if (line.startsWith("data:")) {
+                        val payload = line.substring(5).trim()
+                        if (payload == "[DONE]") {
+                            flushBufferedDataLines()
+                            if (handle.superseded.get() || isCancelled()) return null
+                            return earlyResult ?: getAccumulated()
                         }
-                        if (line.startsWith("data:")) {
-                            val payload = line.substring(5).trim()
-                            if (payload == "[DONE]") {
-                                if (handle.superseded.get() || isCancelled()) return null
-                                return earlyResult ?: getAccumulated()
+                        if (dataLines.isNotEmpty()) {
+                            if (payload.isNotEmpty()) {
+                                val combined = dataLines.joinToString("\n") + "\n" + payload
+                                val combinedObj = MiniJson.parseObject(combined)
+                                if (combinedObj != null) {
+                                    dataLines.clear()
+                                    if (dispatchJson(combinedObj)) break
+                                    continue
+                                }
+                                val standaloneObj = MiniJson.parseObject(payload)
+                                if (standaloneObj != null && ("choices" in standaloneObj || "error" in standaloneObj)) {
+                                    dataLines.clear()
+                                    if (dispatchJson(standaloneObj)) break
+                                    continue
+                                }
+                                if (payload.startsWith("{\"choices\":") ||
+                                    payload.startsWith("{\"error\":") ||
+                                    payload.startsWith("{\"id\":")
+                                ) {
+                                    dataLines.clear()
+                                }
+                                dataLines.add(payload)
                             }
+                        } else {
                             val obj = MiniJson.parseObject(payload)
                             if (obj != null) {
-                                dataLines.clear()
-                                if (onJson(obj, earlyStop)) {
-                                    break
-                                }
+                                if (dispatchJson(obj)) break
                             } else if (payload.isNotEmpty()) {
                                 dataLines.add(payload)
                             }
                         }
-                    }
-                    if (earlyResult == null && !handle.cancelled.get() && !isCancelled() && dataLines.isNotEmpty()) {
-                        val obj = MiniJson.parseObject(dataLines.joinToString("\n"))
-                        if (obj != null) {
-                            onJson(obj, earlyStop)
+                    } else if (dataLines.isEmpty() && line.trimStart().startsWith("{")) {
+                        val rawObj = MiniJson.parseObject(line.trim())
+                        if (rawObj != null) {
+                            extractErrorMessage(rawObj)?.let { errMsg ->
+                                throw TransportException(errMsg, statusCode = 200, retryable = false)
+                            }
                         }
+                    }
+                }
+                if (earlyResult == null && !handle.cancelled.get() && !isCancelled()) {
+                    flushBufferedDataLines()
+                }
+                return null
+            }
+
+            if (ctype.contains("application/json") && !ctype.contains("text/event-stream")) {
+                val jsonBody = try {
+                    readBoundedUtf8(stream, 512 * 1024)
+                } catch (e: IOException) {
+                    if (handle.superseded.get() || isCancelled()) return null
+                    if (earlyResult != null) return earlyResult
+                    throw toTransportException(e)
+                } finally {
+                    try { stream.close() } catch (_: Throwable) {}
+                }
+                if (handle.superseded.get() || isCancelled()) return null
+                val parsedObj = MiniJson.parseObject(jsonBody)
+                if (parsedObj != null) {
+                    extractErrorMessage(parsedObj)?.let { errMsg ->
+                        throw TransportException(errMsg, statusCode = 200, retryable = false)
+                    }
+                    onJson(parsedObj, earlyStop)
+                    if (handle.superseded.get() || isCancelled()) return null
+                    return earlyResult ?: getAccumulated()
+                }
+                val doneVal = BufferedReader(java.io.StringReader(jsonBody)).use { processSseStream(it) }
+                if (doneVal != null || handle.superseded.get() || isCancelled()) return doneVal
+                return earlyResult ?: getAccumulated()
+            }
+
+            try {
+                BufferedReader(InputStreamReader(stream, StandardCharsets.UTF_8)).use { reader ->
+                    val doneVal = processSseStream(reader)
+                    if (doneVal != null || handle.superseded.get() || isCancelled()) {
+                        return doneVal
                     }
                 }
             } catch (e: IOException) {
@@ -791,10 +855,22 @@ class DeepSeekTransport(
         return out.toString(StandardCharsets.UTF_8)
     }
 
+    private fun extractErrorMessage(json: Map<String, Any?>): String? {
+        val err = json["error"] ?: return null
+        return when (err) {
+            is Map<*, *> -> (err["message"] as? String)?.takeIf { it.isNotBlank() }
+                ?: (err["error"] as? String)?.takeIf { it.isNotBlank() }
+                ?: (err["type"] as? String)?.takeIf { it.isNotBlank() }
+                ?: "API error"
+            is String -> err.takeIf { it.isNotBlank() } ?: "API error"
+            else -> err.toString().takeIf { it.isNotBlank() }
+        }
+    }
+
     private fun extractChatDelta(json: Map<String, Any?>): String {
         val choices = json["choices"] as? List<*> ?: return ""
         val first = choices.firstOrNull() as? Map<*, *> ?: return ""
-        val delta = first["delta"] as? Map<*, *> ?: return ""
+        val delta = (first["delta"] as? Map<*, *>) ?: (first["message"] as? Map<*, *>) ?: return ""
         return delta["content"] as? String ?: ""
     }
 
@@ -848,6 +924,47 @@ class DeepSeekTransport(
         private val RE_MODELS_CHAT_SUFFIX = Regex("(?:(?:/v1)?/chat/completions)$")
         private val RE_MODELS_V1_SUFFIX = Regex("/v1(?:/.*)?$")
         private val RE_MODELS_COMP_SUFFIX = Regex("(?:(?:/beta)?/completions)$")
+        private val RE_RUST_ATTR_LINE = Regex("^\\s*#!?\\s*\\[[^\\]]*]\\s*$")
+        private val RE_CSHARP_ATTR_LINE = Regex("^\\s*\\[[^\\]\\n]+]\\s*$")
+
+        private fun isAttrOrAnnotationLine(line: String, normLang: String): Boolean {
+            if (DsConstants.RE_ANNOTATION_LINE.containsMatchIn(line)) return true
+            if (normLang == "rust" && RE_RUST_ATTR_LINE.matches(line)) return true
+            if (normLang == "csharp" && RE_CSHARP_ATTR_LINE.matches(line)) return true
+            return false
+        }
+
+        private fun extractBalancedJsonObject(text: String, fromIndex: Int): Pair<String, Int>? {
+            val start = text.indexOf('{', fromIndex)
+            if (start < 0) return null
+            var depth = 0
+            var inString = false
+            var escape = false
+            for (i in start until text.length) {
+                val c = text[i]
+                if (inString) {
+                    if (escape) {
+                        escape = false
+                    } else if (c == '\\') {
+                        escape = true
+                    } else if (c == '"') {
+                        inString = false
+                    }
+                    continue
+                }
+                when (c) {
+                    '"' -> inString = true
+                    '{' -> depth++
+                    '}' -> {
+                        depth--
+                        if (depth == 0) {
+                            return text.substring(start, i + 1) to (i + 1)
+                        }
+                    }
+                }
+            }
+            return null
+        }
 
         private val cancelWatcherExecutor = Executors.newSingleThreadScheduledExecutor { r ->
             Thread(r, "ds-transport-cancel-watcher").apply {
@@ -1069,10 +1186,22 @@ old 必须逐字存在于文件(含缩进),可以跨行;没有值得预测的修
             if (trimmed.isEmpty()) return null
             var obj = MiniJson.parseObject(trimmed)
             if (obj == null) {
-                val start = trimmed.indexOf('{')
-                val end = trimmed.lastIndexOf('}')
-                if (start >= 0 && end > start) {
-                    obj = MiniJson.parseObject(trimmed.substring(start, end + 1))
+                var searchFrom = 0
+                while (searchFrom < trimmed.length) {
+                    val braceIdx = trimmed.indexOf('{', searchFrom)
+                    if (braceIdx < 0) break
+                    val balanced = extractBalancedJsonObject(trimmed, braceIdx)
+                    if (balanced == null) {
+                        searchFrom = braceIdx + 1
+                        continue
+                    }
+                    val (candidate, nextIdx) = balanced
+                    val parsed = MiniJson.parseObject(candidate)
+                    if (parsed != null && ("old" in parsed || "new" in parsed)) {
+                        obj = parsed
+                        break
+                    }
+                    searchFrom = if (parsed != null) nextIdx else braceIdx + 1
                 }
             }
             if (obj == null) return null

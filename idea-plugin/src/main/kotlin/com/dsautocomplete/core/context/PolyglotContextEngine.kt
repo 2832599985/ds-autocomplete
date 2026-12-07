@@ -39,9 +39,11 @@ object PolyglotContextEngine {
         "kotlin",
     )
 
-    private val RE_SINGLE_QUOTE = Regex("'")
-    private val RE_DOUBLE_QUOTE = Regex("\"")
-    private val RE_BACKTICK = Regex("`")
+    private val NON_IMPORT_LANGS = setOf(
+        "sql", "yaml", "toml", "markdown", "html", "xml", "svg", "vue", "svelte",
+        "json", "jsonc", "css", "scss", "less", "plaintext", "dockerfile", "makefile",
+        "shellscript", "powershell",
+    )
     private val RE_FUNC_START = Regex("^(?:def |class |async def |@)")
     private val RE_CONTROL_FLOW_HEAD = Regex(
         "^(?:if|else(?:\\s+if)?|for(?:\\s+await)?|foreach|while|do|switch|match|select|try|catch|finally|with|using\\s*\\(|lock\\s*\\(|fixed\\s*\\(|checked|unchecked|synchronized\\s*\\(|defer|loop|return|throw|yield|case|default|new|await|delete|sizeof|typeof|nameof|decltype|when|repeat)\\b"
@@ -111,17 +113,35 @@ object PolyglotContextEngine {
         return if (maxLen >= 4) clean.substring(0, maxLen - 3).trimEnd() + "..." else "..."
     }
 
+    private fun safeRawCaretOffset(doc: DocumentSnapshot, caretOffset: Int): Int {
+        var safeOffset = caretOffset.coerceIn(0, doc.text.length)
+        if (safeOffset in 1 until doc.text.length &&
+            doc.text[safeOffset - 1] == '\r' &&
+            doc.text[safeOffset] == '\n'
+        ) {
+            safeOffset--
+        }
+        return safeOffset
+    }
+
     fun shouldSkip(doc: DocumentSnapshot, caretOffset: Int, opts: ContextOptions = ContextOptions()): Boolean {
-        val safeOffset = caretOffset.coerceIn(0, doc.text.length)
+        val safeOffset = safeRawCaretOffset(doc, caretOffset)
         val before = normalizeLineEndings(doc.text.substring(0, safeOffset))
         if (before.trim().isEmpty()) return true
 
         if (opts.skipInString) {
-            val linePrefix = before.substringAfterLast('\n')
-            val singles = RE_SINGLE_QUOTE.findAll(linePrefix).count()
-            val doubles = RE_DOUBLE_QUOTE.findAll(linePrefix).count()
-            val backticks = RE_BACKTICK.findAll(linePrefix).count()
-            if (singles % 2 == 1 || doubles % 2 == 1 || backticks % 2 == 1) return true
+            val lang = normalizeLang(doc)
+            val st = CodeLexer.scanCodeBrackets(before, lang).endState
+            if (
+                st.quote != null ||
+                st.templateBacktick ||
+                st.inTextBlock ||
+                st.inTripleSingle ||
+                st.inRawStringDelim.isNotEmpty() ||
+                st.inCsharpVerbatim
+            ) {
+                return true
+            }
         }
         return false
     }
@@ -197,7 +217,7 @@ object PolyglotContextEngine {
         val maxLines = minOf(lines.size, 300)
         val blockState = BlockState()
         val rePackage = Regex("^package\\s+[\\w.]+\\s*;")
-        val reImport = Regex("^import\\s+(?:static\\s+)?[\\w.*]+\\s*;")
+        val reImport = Regex("^import\\s+(?:static\\s+)?[\\w.\$*]+\\s*;")
 
         for (i in 0 until maxLines) {
             val line = consumeLeadingBlockComments(lines[i].trimEnd('\r').trim(), blockState)
@@ -246,7 +266,7 @@ object PolyglotContextEngine {
         val reImportFrom = Regex("\\bfrom\\s+['\"][^'\"]+['\"]")
         val reImportBare = Regex("^import\\s+['\"][^'\"]+['\"]")
         val reImportEqReq = Regex("^import\\s+[A-Za-z_\$][\\w\$]*\\s*=\\s*require\\s*\\(")
-        val reDeclBreak = Regex("^(?:export|function|class|interface|type|const|let|var)\\b")
+        val reDeclBreak = Regex("^(?:export\\b|function\\b|class\\b|interface\\b|const\\b|let\\b|var\\b|type\\s+[A-Za-z_\$][\\w\$]*(?:<[^>]*>)?\\s*=)")
         val reReqConst = Regex("^(?:const|let|var)\\s+[\\w\${},\\s:*]+\\s*=\\s*require\\s*\\([^)]*\\)")
         val reReqDestructStart = Regex("^(?:const|let|var)\\s+\\{")
         val reReqDestructEnd = Regex("}\\s*=\\s*require\\s*\\([^)]*\\)")
@@ -533,7 +553,7 @@ object PolyglotContextEngine {
         while (i < maxLines) {
             val raw = lines[i].trimEnd('\r')
             val line = raw.trim()
-            if (line.startsWith("import ") || line.startsWith("from ")) {
+            if (line.startsWith("import ") || (languageId == "python" && line.startsWith("from "))) {
                 if (languageId == "python" && line.endsWith("(")) {
                     val block = mutableListOf(raw)
                     var closed = false
@@ -573,6 +593,7 @@ object PolyglotContextEngine {
             lang == "go" -> extractGoImports(lines)
             lang == "rust" -> extractRustImports(lines)
             lang in C_LIKE_LANGS -> extractCLikeImports(lines, lang)
+            lang in NON_IMPORT_LANGS -> ""
             else -> extractPythonImports(lines, lang)
         }
     }
@@ -645,19 +666,25 @@ object PolyglotContextEngine {
             if (c == '"') {
                 i++
                 while (i < n && line[i] != '"') {
-                    if (line[i] == '\\') i++
+                    if (line[i] == '\\') {
+                        i += 2
+                        continue
+                    }
                     i++
                 }
-                i++
+                if (i < n && line[i] == '"') i++
                 continue
             }
             if (c == '\'') {
                 i++
                 while (i < n && line[i] != '\'') {
-                    if (line[i] == '\\') i++
+                    if (line[i] == '\\') {
+                        i += 2
+                        continue
+                    }
                     i++
                 }
-                i++
+                if (i < n && line[i] == '\'') i++
                 continue
             }
             if (c == '{') openBraces++
@@ -1167,10 +1194,14 @@ object PolyglotContextEngine {
                 val q = c
                 i++
                 while (i < n && line[i] != q) {
-                    if (line[i] == '\\') i++
+                    if (line[i] == '\\') {
+                        i += 2
+                        continue
+                    }
                     i++
                 }
                 if (i < n && line[i] == q) i++
+                i = minOf(i, n)
                 code.append(line, start, i)
                 lineHasNonWsBefore = true
                 pushTok("$q$q")
@@ -1485,14 +1516,20 @@ object PolyglotContextEngine {
         }
 
         val rePyScope = Regex("^(\\s*)(?:async\\s+def|def|class)\\s+\\w+")
-        for (i in (caretLine - 1) downTo 0) {
+        val pyState = PythonScanState()
+        val limit = minOf(caretLine, lines.size)
+        val pyCodes = ArrayList<String>(limit)
+        for (idx in 0 until limit) {
+            pyCodes.add(scanPythonCodeLine(lines[idx], pyState).code)
+        }
+        for (i in (limit - 1) downTo 0) {
             if (chain.size >= 4) break
-            val t = lines[i]
-            val m = rePyScope.find(t)
+            val codeLine = pyCodes[i]
+            val m = rePyScope.find(codeLine)
             if (m != null) {
                 val w = DsConstants.indentWidth(m.groupValues[1], 4)
                 if (w < bound) {
-                    chain.add(0, t.trim())
+                    chain.add(0, codeLine.trim())
                     bound = w
                     if (bound == 0) break
                 }
@@ -1938,7 +1975,14 @@ object PolyglotContextEngine {
                         val pt = p.code.trim()
                         if (pt.isEmpty()) continue
                         if (p.closeBraces > 0 && p.openBraces == 0) break
-                        if (!unclosed && !reWrapCont.containsMatchIn(pt)) break
+                        val accTrim = accJoined.trimEnd()
+                        val prevEndedCont = accTrim.endsWith(",") ||
+                            accTrim.endsWith(":") ||
+                            accTrim.endsWith("extends") ||
+                            accTrim.endsWith("implements") ||
+                            accTrim.endsWith("with") ||
+                            accTrim.endsWith("where")
+                        if (!unclosed && !prevEndedCont && !reWrapCont.containsMatchIn(pt)) break
                         accJoined += " $pt"
                         if (p.openBraces > 0 || pt.endsWith(";")) {
                             joined = accJoined
@@ -2315,7 +2359,8 @@ object PolyglotContextEngine {
         var idx = line - 1
         while (idx > 0 &&
             (DsConstants.RE_ANNOTATION_LINE.containsMatchIn(lines[idx]) ||
-                (lang == "rust" && RE_RUST_ATTR_LINE.matches(lines[idx])))
+                (lang == "rust" && RE_RUST_ATTR_LINE.matches(lines[idx])) ||
+                (lang == "csharp" && RE_CSHARP_ATTR_LINE.matches(lines[idx])))
         ) {
             idx--
         }
@@ -2325,7 +2370,7 @@ object PolyglotContextEngine {
     }
 
     fun getPrecedingCommentIndent(doc: DocumentSnapshot, caretOffset: Int): String {
-        val safeOffset = caretOffset.coerceIn(0, doc.text.length)
+        val safeOffset = safeRawCaretOffset(doc, caretOffset)
         val before = normalizeLineEndings(doc.text.substring(0, safeOffset))
         val beforeLines = before.split('\n')
         val caretLine = beforeLines.size - 1
@@ -2340,7 +2385,7 @@ object PolyglotContextEngine {
 
     fun isCommentBlock(doc: DocumentSnapshot, caretOffset: Int, opts: ContextOptions = ContextOptions()): Boolean {
         if (!opts.commentToCode || !opts.multiLine) return false
-        val safeOffset = caretOffset.coerceIn(0, doc.text.length)
+        val safeOffset = safeRawCaretOffset(doc, caretOffset)
         val before = normalizeLineEndings(doc.text.substring(0, safeOffset))
         val lang = normalizeLang(doc)
         if (isInsideJavaTextBlock(lang, before)) return false
@@ -2417,6 +2462,7 @@ object PolyglotContextEngine {
             var depth = 0
             var minDepth = 0
             for (i in (lines.size - 1) downTo 0) {
+                if (lineStarts[i] < rawStart) break
                 val rawLine = lines[i].trimEnd('\r')
                 val t = rawLine.trim()
                 if (t.isEmpty() || t.startsWith("//") || t.startsWith("/*") || t.startsWith("*")) continue
@@ -2507,6 +2553,7 @@ object PolyglotContextEngine {
         }
 
         for (i in (lines.size - 1) downTo 0) {
+            if (lineStarts[i] < rawStart) break
             if (RE_FUNC_START.containsMatchIn(lines[i].trimEnd('\r').trim())) {
                 val pos = lineStarts[i]
                 if (pos >= rawStart) return pos
@@ -2526,7 +2573,7 @@ object PolyglotContextEngine {
         psiScopeOverride: String? = null,
         psiOutlineOverride: String? = null,
     ): FimPromptPayload {
-        val safeOffset = caretOffset.coerceIn(0, doc.text.length)
+        val safeOffset = safeRawCaretOffset(doc, caretOffset)
         val before = normalizeLineEndings(doc.text.substring(0, safeOffset))
         val suffixNorm = normalizeLineEndings(doc.text.substring(safeOffset))
         val full = before + suffixNorm

@@ -45,6 +45,15 @@ object CodeLexer {
         return ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F' || ch == 'x' || ch == 'X' || ch == 'b' || ch == 'B'
     }
 
+    private fun isCppNumericLiteralBefore(src: String, quoteIdx: Int): Boolean {
+        if (quoteIdx <= 0 || !isCppDigitSepChar(src[quoteIdx - 1])) return false
+        var k = quoteIdx - 1
+        while (k > 0 && (isCppDigitSepChar(src[k - 1]) || src[k - 1] == '\'')) {
+            k--
+        }
+        return isAsciiDigit(src[k]) && (k == 0 || !isIdentChar(src[k - 1]))
+    }
+
     internal fun leadingWhitespace(line: String): String {
         val m = RE_LEADING_WS.find(line)
         return m?.value ?: ""
@@ -568,7 +577,7 @@ object CodeLexer {
                     i = regexEnd
                     continue
                 }
-                if (normText.indexOf('\n', i + 1) < 0) {
+                if (normText.getOrNull(i + 1) != '>' && normText.indexOf('\n', i + 1) < 0) {
                     inRegex = true
                     regexInClass = false
                     regexHasBody = false
@@ -689,8 +698,7 @@ object CodeLexer {
             if (c == '\'' && !isJson) {
                 if (
                     isCpp &&
-                    i > 0 &&
-                    isAsciiDigit(normText[i - 1]) &&
+                    isCppNumericLiteralBefore(normText, i) &&
                     i + 1 < n &&
                     isCppDigitSepChar(normText[i + 1])
                 ) {
@@ -875,6 +883,8 @@ object CodeLexer {
         val isRust = lang == "rust"
         val isGo = lang == "go"
         val isJava = lang == "java"
+        val isCpp = lang == "cpp" || lang == "c"
+        val isCsharp = lang == "csharp"
         val isJsTs = lang == "javascript" ||
             lang == "typescript" ||
             lang == "javascriptreact" ||
@@ -1019,6 +1029,85 @@ object CodeLexer {
                 }
                 tokens.add(text.substring(start, minOf(i, n)))
                 lineHasNonWsBefore = true
+                continue
+            }
+
+            if (
+                isRust &&
+                (c == 'r' || ((c == 'b' || c == 'c') && text.getOrNull(i + 1) == 'r')) &&
+                (i == 0 || !isIdentChar(text[i - 1]))
+            ) {
+                var j = if (c == 'r') i + 1 else i + 2
+                var hashes = 0
+                while (j < n && text[j] == '#') {
+                    hashes++
+                    j++
+                }
+                if (j < n && text[j] == '"') {
+                    val start = i
+                    i = j + 1
+                    val closing = "\"" + "#".repeat(hashes)
+                    val endIdx = text.indexOf(closing, i)
+                    i = if (endIdx >= 0) endIdx + closing.length else n
+                    tokens.add(text.substring(start, i))
+                    lineHasNonWsBefore = true
+                    continue
+                }
+            }
+
+            if (
+                isCpp &&
+                c == 'R' &&
+                text.getOrNull(i + 1) == '"' &&
+                (i == 0 || !isIdentChar(text[i - 1]))
+            ) {
+                val m = RE_CPP_RAW_PREFIX.find(text.substring(i, minOf(n, i + 32)))
+                if (m != null) {
+                    val start = i
+                    val closing = ")" + m.groupValues[1] + "\""
+                    val endIdx = text.indexOf(closing, i + m.value.length)
+                    i = if (endIdx >= 0) endIdx + closing.length else n
+                    tokens.add(text.substring(start, i))
+                    lineHasNonWsBefore = true
+                    continue
+                }
+            }
+
+            if (
+                isCsharp &&
+                ((c == '@' && text.getOrNull(i + 1) == '"') ||
+                    ((c == '$' || c == '@') &&
+                        (text.getOrNull(i + 1) == '@' || text.getOrNull(i + 1) == '$') &&
+                        text.getOrNull(i + 2) == '"'))
+            ) {
+                val start = i
+                i += if (c == '@' && text.getOrNull(i + 1) == '"') 2 else 3
+                while (i < n) {
+                    if (text[i] == '"') {
+                        if (text.getOrNull(i + 1) == '"') {
+                            i += 2
+                            continue
+                        }
+                        i++
+                        break
+                    }
+                    i++
+                }
+                tokens.add(text.substring(start, minOf(i, n)))
+                lineHasNonWsBefore = true
+                continue
+            }
+
+            if (
+                c == '\'' &&
+                isCpp &&
+                isCppNumericLiteralBefore(text, i) &&
+                i + 1 < n &&
+                isCppDigitSepChar(text[i + 1])
+            ) {
+                tokens.add("'")
+                lineHasNonWsBefore = true
+                i++
                 continue
             }
 

@@ -17,6 +17,8 @@ data class TelemetrySnapshot(
     val avgLatencyMs: Long,
     val lastTtftMs: Long,
     val avgTtftMs: Long,
+    val hasLatencySample: Boolean = false,
+    val hasTtftSample: Boolean = false,
 )
 
 class DsTelemetry {
@@ -34,6 +36,8 @@ class DsTelemetry {
     private var avgLatencyMs: Long = 0L
     private var lastTtftMs: Long = 0L
     private var avgTtftMs: Long = 0L
+    private var hasLatencySample: Boolean = false
+    private var hasTtftSample: Boolean = false
 
     fun bumpRequests() {
         synchronized(lock) { requests++ }
@@ -72,11 +76,12 @@ class DsTelemetry {
         if (ms < 0L) return
         synchronized(lock) {
             lastLatencyMs = ms
-            avgLatencyMs = if (avgLatencyMs > 0L) {
+            avgLatencyMs = if (hasLatencySample) {
                 (avgLatencyMs * 0.8 + ms * 0.2).roundToLong()
             } else {
                 ms
             }
+            hasLatencySample = true
         }
     }
 
@@ -84,11 +89,12 @@ class DsTelemetry {
         if (ms < 0L) return
         synchronized(lock) {
             lastTtftMs = ms
-            avgTtftMs = if (avgTtftMs > 0L) {
+            avgTtftMs = if (hasTtftSample) {
                 (avgTtftMs * 0.8 + ms * 0.2).roundToLong()
             } else {
                 ms
             }
+            hasTtftSample = true
         }
     }
 
@@ -106,6 +112,8 @@ class DsTelemetry {
             avgLatencyMs = avgLatencyMs,
             lastTtftMs = lastTtftMs,
             avgTtftMs = avgTtftMs,
+            hasLatencySample = hasLatencySample,
+            hasTtftSample = hasTtftSample,
         )
     }
 
@@ -133,13 +141,13 @@ class DsTelemetry {
             .append(" (").append(cacheRate).append("%, 滑窗 ").append(s.slidingHits).append(")\n")
         sb.append("API 请求 ").append(s.requests).append(" 次 · 重试 ").append(s.retries)
             .append(" 次 · 错误 ").append(s.errors).append(" 次 · 约 ").append(s.tokensUsed).append(" tokens")
-        if (s.avgTtftMs > 0L || s.avgLatencyMs > 0L) {
+        if (s.hasTtftSample || s.hasLatencySample) {
             sb.append('\n')
-            if (s.avgTtftMs > 0L) {
+            if (s.hasTtftSample) {
                 sb.append("首字延迟 ").append(s.lastTtftMs).append("ms (均值 ").append(s.avgTtftMs).append("ms)")
             }
-            if (s.avgLatencyMs > 0L) {
-                if (s.avgTtftMs > 0L) sb.append(" · ")
+            if (s.hasLatencySample) {
+                if (s.hasTtftSample) sb.append(" · ")
                 sb.append("总耗时 ").append(s.lastLatencyMs).append("ms (均值 ").append(s.avgLatencyMs).append("ms)")
             }
         }
@@ -160,6 +168,8 @@ class DsTelemetry {
             avgLatencyMs = 0L
             lastTtftMs = 0L
             avgTtftMs = 0L
+            hasLatencySample = false
+            hasTtftSample = false
         }
     }
 }

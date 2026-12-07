@@ -7,7 +7,7 @@ import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
 
 /**
- * Ctrl+Alt+M action opening the DS Autocomplete Control Center popup (enable/pause, thinking tier,
+ * Ctrl+Alt+Shift+M action opening the DS Autocomplete Control Center popup (enable/pause, thinking tier,
  * model switcher, /v1/models discovery, API key setup, telemetry stats, and settings).
  */
 class DsSwitchModelAction : AnAction() {

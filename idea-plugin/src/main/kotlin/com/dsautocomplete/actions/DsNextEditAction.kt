@@ -83,8 +83,10 @@ class DsNextEditAction : AnAction() {
         val runtime = DsRuntimeService.getInstance()
         val recentEdits = runtime.recentEdits.getRecentForFile(uri)
         val settings = DsSettingsService.getInstance().state
+        val thinking = settings.effectiveThinkingLevel()
+        val timeoutMs = maxOf(settings.requestTimeoutMs, thinking.minTimeoutMs, 30000)
 
-        runtime.showTransientStatus("DS: 预测下一处编辑...")
+        val clearStatus = runtime.showTransientStatus("DS: 预测下一处编辑...")
 
         object : Task.Backgroundable(project, "DS: 正在预测下一处编辑...", true) {
             override fun run(indicator: ProgressIndicator) {
@@ -111,7 +113,7 @@ class DsNextEditAction : AnAction() {
                         userMsg = userMsg,
                         cfg = cfg,
                         channel = RequestChannel.COMMAND,
-                        timeoutMsOverride = maxOf(settings.requestTimeoutMs, 30000),
+                        timeoutMsOverride = timeoutMs,
                         disableStop = true,
                         jsonMode = true,
                         isCancelled = { indicator.isCanceled },
@@ -170,7 +172,7 @@ class DsNextEditAction : AnAction() {
                         DsEditorSupport.notify(project, "下一处编辑预测失败: $msg", NotificationType.ERROR)
                     }
                 } finally {
-                    runtime.clearTransientStatus()
+                    clearStatus()
                 }
             }
         }.queue()
@@ -193,7 +195,7 @@ class DsNextEditAction : AnAction() {
         }
 
         val startLine = doc.getLineNumber(absStart) + 1
-        val endLine = doc.getLineNumber(absEnd) + 1
+        val endLine = doc.getLineNumber((absEnd - 1).coerceAtLeast(absStart)) + 1
         editor.caretModel.moveToOffset(absStart)
         editor.scrollingModel.scrollToCaret(ScrollType.CENTER)
 
@@ -207,8 +209,16 @@ class DsNextEditAction : AnAction() {
             }
         }
 
-        val header = JBLabel("DS 预测修改: $reason").apply {
+        val headerText = "DS 预测修改: $reason"
+        val header = JBLabel(headerText).apply {
             border = JBUI.Borders.emptyBottom(4)
+            toolTipText = headerText
+            val pref = preferredSize
+            val maxW = JBUI.scale(580)
+            if (pref.width > maxW) {
+                preferredSize = Dimension(maxW, pref.height)
+            }
+            maximumSize = Dimension(maxW, pref.height)
         }
         val previewArea = JTextArea(previewText).apply {
             isEditable = false
@@ -216,12 +226,13 @@ class DsNextEditAction : AnAction() {
             caretPosition = 0
         }
         val scrollPane = JBScrollPane(previewArea).apply {
-            preferredSize = Dimension(600, 220)
+            preferredSize = JBUI.size(600, 220)
         }
 
         var popupRef: JBPopup? = null
         fun applyAction() {
             popupRef?.closeOk(null)
+            val releaseTransform = DsRuntimeService.getInstance().acquireTransform(uri)
             DsSelectionHelper.applyReplacementOnEdt(
                 project = project,
                 editor = editor,
@@ -233,6 +244,7 @@ class DsNextEditAction : AnAction() {
                 successMessage = "DS: 已应用预测编辑 (Ctrl+Z 可撤销)",
                 conflictMessage = "DS: 文档在确认期间已发生修改，已取消应用",
                 uri = uri,
+                onEdtComplete = releaseTransform,
             )
         }
 
@@ -242,23 +254,36 @@ class DsNextEditAction : AnAction() {
         val cancelBtn = JButton("取消 (Esc)").apply {
             addActionListener { popupRef?.cancel() }
         }
-        val btnPanel = JPanel(FlowLayout(FlowLayout.RIGHT, 8, 0)).apply {
+        val btnPanel = JPanel(FlowLayout(FlowLayout.RIGHT, JBUI.scale(8), 0)).apply {
             add(cancelBtn)
             add(applyBtn)
         }
 
-        val root = JPanel(BorderLayout(0, 8)).apply {
+        val root = JPanel(BorderLayout(0, JBUI.scale(8))).apply {
             border = JBUI.Borders.empty(10, 12)
             add(header, BorderLayout.NORTH)
             add(scrollPane, BorderLayout.CENTER)
             add(btnPanel, BorderLayout.SOUTH)
         }
 
-        root.registerKeyboardAction(
+        applyBtn.registerKeyboardAction(
             ActionListener { applyAction() },
             KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0),
-            JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT,
+            JComponent.WHEN_FOCUSED,
         )
+        cancelBtn.registerKeyboardAction(
+            ActionListener { popupRef?.cancel() },
+            KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0),
+            JComponent.WHEN_FOCUSED,
+        )
+        previewArea.registerKeyboardAction(
+            ActionListener { applyAction() },
+            KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0),
+            JComponent.WHEN_FOCUSED,
+        )
+        root.addHierarchyListener {
+            root.rootPane?.let { it.defaultButton = applyBtn }
+        }
         root.registerKeyboardAction(
             ActionListener { popupRef?.cancel() },
             KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0),

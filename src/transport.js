@@ -9,7 +9,9 @@ const {
   RE_EARLY_BOUNDARY,
   RE_DOUBLENEWLINE_END,
   RE_ANNOTATION_LINE,
+  RE_PY_BLOCK_LINE,
   resolveThinkingConfig,
+  resolveEffectiveMultiLine,
 } = require("./constants");
 const { state } = require("./state");
 const { config, getApiKey } = require("./config");
@@ -254,7 +256,7 @@ function isStreamBracketsUnclosed(accumulated, languageId, multiLine, braceCtx) 
     braceCtx &&
     braceCtx.isBraceLang &&
     braceCtx.inCodeContext &&
-    (s.unterminatedString || s.endState.inBlockComment)
+    (s.unterminatedString || s.endState.inBlockComment || s.endState.inTextBlock)
   ) {
     return true;
   }
@@ -262,8 +264,133 @@ function isStreamBracketsUnclosed(accumulated, languageId, multiLine, braceCtx) 
   return false;
 }
 
+function tryEarlyStopStream({ accumulated, tokenCount, languageId, multiLine, multiLineMode, braceCtx, beforeOnLine }) {
+  if (!multiLine && accumulated.includes("\n")) {
+    return accumulated.split("\n")[0];
+  }
+
+  // Non-"auto" modes ("always" / "never") preserve original early-stop behavior verbatim
+  if (multiLineMode !== "auto") {
+    if (languageId !== "java") {
+      const minTokens = multiLine ? 8 : 5;
+      if (tokenCount >= minTokens && accumulated.trim().length > 0) {
+        const unclosed = isStreamBracketsUnclosed(accumulated, languageId, multiLine, braceCtx);
+        const trimmed = accumulated.trimEnd();
+        const canEarlyColon =
+          trimmed.endsWith(":") &&
+          (!BRACE_LANGS.has(languageId) || RE_EARLY_COLON_CASE.test(trimmed));
+        const canEarlySpace =
+          accumulated.endsWith(" ") &&
+          !RE_INCOMPLETE_TAIL.test(trimmed);
+        if (!unclosed && (RE_EARLY_BOUNDARY.test(trimmed) || canEarlyColon || canEarlySpace)) {
+          return trimmed;
+        }
+      }
+    }
+    if (languageId !== "java" && multiLine && accumulated.endsWith("\n\n") && accumulated.trim().length > 0) {
+      const unclosed = isStreamBracketsUnclosed(accumulated, languageId, multiLine, braceCtx);
+      if (!unclosed) {
+        return accumulated.replace(RE_DOUBLENEWLINE_END, "\n");
+      }
+    }
+    return null;
+  }
+
+  // "auto" smart concise mode: balanced \n\n stop + context-aware statement-end early-stop
+  if (accumulated.trim().length === 0) return null;
+
+  if (accumulated.endsWith("\n\n")) {
+    const unclosed = isStreamBracketsUnclosed(accumulated, languageId, true, braceCtx);
+    if (!unclosed) {
+      return accumulated.replace(RE_DOUBLENEWLINE_END, "\n");
+    }
+  }
+
+  const initState = braceCtx && braceCtx.prefixEndState ? braceCtx.prefixEndState : null;
+  const accScan = scanCodeBrackets(accumulated, languageId, initState);
+  const unclosed =
+    accScan.parenDelta > 0 ||
+    accScan.bracketDelta > 0 ||
+    accScan.braceDelta > 0 ||
+    accScan.openBraceStack.length > 0 ||
+    (braceCtx &&
+      braceCtx.isBraceLang &&
+      braceCtx.inCodeContext &&
+      (accScan.unterminatedString || accScan.endState.inBlockComment || accScan.endState.inTextBlock)) ||
+    (braceCtx && accScan.braceDelta + (braceCtx.unclosedInnerBraces || 0) > 0);
+
+  const beforeTrim = String(beforeOnLine || "").trim();
+  const opensOrFinishedBlock =
+    !beforeTrim ||
+    beforeTrim.endsWith("{") ||
+    beforeTrim.endsWith("}") ||
+    beforeTrim.endsWith(";") ||
+    RE_PY_BLOCK_LINE.test(beforeOnLine) ||
+    beforeTrim.endsWith("->") ||
+    beforeTrim.endsWith("=>") ||
+    RE_ANNOTATION_LINE.test(beforeOnLine) ||
+    isCommentLine(beforeOnLine, languageId);
+  const isInlineContinuation = !opensOrFinishedBlock;
+
+  const useCombinedLineScan = !braceCtx || !braceCtx.isBraceLang || braceCtx.inCodeContext;
+  const checkScan = useCombinedLineScan
+    ? scanCodeBrackets(String(beforeOnLine || "") + accumulated, languageId)
+    : accScan;
+  const hasOpenBefore = checkScan.parenDelta > 0 || checkScan.bracketDelta > 0;
+
+  const trimmed = accumulated.trimEnd();
+  if (!unclosed && !hasOpenBefore) {
+    if (isInlineContinuation && accumulated.includes(";\n")) {
+      const firstSemi = accumulated.indexOf(";\n");
+      const firstStmt = accumulated.slice(0, firstSemi + 1);
+      if (firstStmt.trim().length > 0 && !isStreamBracketsUnclosed(firstStmt, languageId, true, braceCtx)) {
+        const fsScan = useCombinedLineScan
+          ? scanCodeBrackets(String(beforeOnLine || "") + firstStmt, languageId)
+          : scanCodeBrackets(firstStmt, languageId, initState);
+        if (fsScan.parenDelta <= 0 && fsScan.bracketDelta <= 0 && fsScan.braceDelta <= 0) {
+          return firstStmt;
+        }
+      }
+    }
+    if (trimmed.endsWith(";") && (isInlineContinuation || tokenCount >= 8)) {
+      return trimmed;
+    }
+    if (isInlineContinuation && accumulated.includes("\n")) {
+      const nlIdx = accumulated.indexOf("\n");
+      const line0 = accumulated.slice(0, nlIdx);
+      const rest = accumulated.slice(nlIdx + 1);
+      const line0Trim = line0.trimEnd();
+      if (
+        line0Trim.length > 0 &&
+        !RE_INCOMPLETE_TAIL.test(line0Trim) &&
+        !/[.,({\[:]$/.test(line0Trim) &&
+        rest.trim().length > 0 &&
+        !/^\s*[.)\]}]/.test(rest) &&
+        !/^\s*(?:else|elif|except|catch|finally)\b/.test(rest) &&
+        !isStreamBracketsUnclosed(line0, languageId, true, braceCtx)
+      ) {
+        return line0Trim;
+      }
+    }
+  }
+
+  if (languageId !== "java" && tokenCount >= 8) {
+    const canEarlyColon =
+      trimmed.endsWith(":") &&
+      (!BRACE_LANGS.has(languageId) || RE_EARLY_COLON_CASE.test(trimmed));
+    const canEarlySpace =
+      accumulated.endsWith(" ") &&
+      !RE_INCOMPLETE_TAIL.test(trimmed);
+    if (!unclosed && (RE_EARLY_BOUNDARY.test(trimmed) || canEarlyColon || canEarlySpace)) {
+      return trimmed;
+    }
+  }
+  return null;
+}
+
 // Shared SSE POST transport used by both requestFIM and requestChat
 function sendSseStream({ url, apiKey, body, timeoutMs, cancelToken, channel = "autocomplete", onJson, getAccumulated, transformResult }) {
+  if (cancelToken && cancelToken.isCancellationRequested) return Promise.resolve(null);
   return new Promise((resolve, reject) => {
     const ch = channel === "command" ? "command" : "autocomplete";
     // 新请求顶替同通道旧请求: 先标记 superseded 再 destroy
@@ -376,7 +503,7 @@ function requestFIM(prompt, suffix, cancelToken, languageId = "", braceCtx = nul
   const key = getApiKey();
   if (!key) return Promise.reject(new Error("No API key"));
 
-  const multiLine = cfg.get("multiLine");
+  const { multiLine, multiLineMode } = resolveEffectiveMultiLine(cfg);
   const rawMaxTokens = cfg.get("maxTokens");
   const effectiveMaxTokens =
     languageId === "java" && multiLine && (rawMaxTokens || 80) <= 80
@@ -384,6 +511,9 @@ function requestFIM(prompt, suffix, cancelToken, languageId = "", braceCtx = nul
       : rawMaxTokens;
   const stops = multiLine ? ["\n\n\n"] : ["\n"];
   const extraStops = cfg.get("stopTokens") || [];
+  const promptStr = String(prompt || "");
+  const lastNl = promptStr.lastIndexOf("\n");
+  const beforeOnLine = lastNl >= 0 ? promptStr.slice(lastNl + 1) : promptStr;
 
   const apiBase = cfg.get("apiBase");
   const isChatFim = isChatFimBase(apiBase);
@@ -455,37 +585,18 @@ function requestFIM(prompt, suffix, cancelToken, languageId = "", braceCtx = nul
         accumulated += delta;
         tokenCount++;
 
-        // Early resolve: 5 tokens single-line, 8 multi-line (skip for Java)
-        if (languageId !== "java") {
-          const minTokens = multiLine ? 8 : 5;
-          if (tokenCount >= minTokens && accumulated.trim().length > 0) {
-            const unclosed = isStreamBracketsUnclosed(accumulated, languageId, multiLine, braceCtx);
-            const trimmed = accumulated.trimEnd();
-            const canEarlyColon =
-              trimmed.endsWith(":") &&
-              (!BRACE_LANGS.has(languageId) || RE_EARLY_COLON_CASE.test(trimmed));
-            const canEarlySpace =
-              accumulated.endsWith(" ") &&
-              !RE_INCOMPLETE_TAIL.test(trimmed);
-            if (!unclosed && (RE_EARLY_BOUNDARY.test(trimmed) || canEarlyColon || canEarlySpace)) {
-              req.destroy();
-              finish(trimmed, false);
-              return true;
-            }
-          }
-        }
-
-        if (languageId !== "java" && multiLine && accumulated.endsWith("\n\n") && accumulated.trim().length > 0) {
-          const unclosed = isStreamBracketsUnclosed(accumulated, languageId, multiLine, braceCtx);
-          if (!unclosed) {
-            req.destroy();
-            finish(accumulated.replace(RE_DOUBLENEWLINE_END, "\n"), false);
-            return true;
-          }
-        }
-        if (!multiLine && accumulated.includes("\n")) {
+        const earlyResult = tryEarlyStopStream({
+          accumulated,
+          tokenCount,
+          languageId,
+          multiLine,
+          multiLineMode,
+          braceCtx,
+          beforeOnLine,
+        });
+        if (earlyResult !== null) {
           req.destroy();
-          finish(accumulated.split("\n")[0], false);
+          finish(earlyResult, false);
           return true;
         }
       }
@@ -627,8 +738,8 @@ function requestChat(systemMsg, userMsg, cancelToken, opts = {}) {
   const rawTimeout = cfg.get("requestTimeoutMs");
   const timeoutMs = (typeof opts.timeoutMs === "number" && opts.timeoutMs > 0)
     ? opts.timeoutMs
-    : (thinkCfg.thinkingType === "enabled" && (rawTimeout || 0) >= 10000
-        ? Math.max(rawTimeout, thinkCfg.minTimeoutMs)
+    : (thinkCfg.thinkingType === "enabled"
+        ? Math.max(rawTimeout || 0, thinkCfg.minTimeoutMs)
         : rawTimeout);
 
   const bodyObj = {
@@ -695,6 +806,7 @@ module.exports = {
   getKeepAliveAgent,
   fetchRemoteModels,
   isStreamBracketsUnclosed,
+  tryEarlyStopStream,
   isRetryableNetworkError,
   cancellableSleep,
   requestFIM,

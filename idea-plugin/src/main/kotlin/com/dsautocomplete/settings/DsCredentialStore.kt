@@ -6,6 +6,7 @@ import com.intellij.credentialStore.generateServiceName
 import com.intellij.ide.passwordSafe.PasswordSafe
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.util.concurrency.AppExecutorUtil
+import java.util.concurrent.ExecutorService
 
 /**
  * Thread-safe credential helper backed by JetBrains [PasswordSafe], with fallback to
@@ -20,6 +21,8 @@ object DsCredentialStore {
     private const val ACCOUNT_KEY = "apiKey"
 
     private val lock = Any()
+    private val writeExecutor: ExecutorService =
+        AppExecutorUtil.createBoundedApplicationPoolExecutor("DsCredentialStore", 1)
 
     @Volatile
     private var cacheLoaded: Boolean = false
@@ -93,9 +96,14 @@ object DsCredentialStore {
             }
         }
         if (app.isDispatchThread) {
-            AppExecutorUtil.getAppExecutorService().execute(writeTask)
+            writeExecutor.execute(writeTask)
         } else {
-            writeTask.run()
+            try {
+                writeExecutor.submit(writeTask).get()
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            } catch (_: Throwable) {
+            }
         }
     }
 

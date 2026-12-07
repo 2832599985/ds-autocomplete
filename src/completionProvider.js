@@ -1,9 +1,22 @@
 "use strict";
 
 const vscode = require("vscode");
-const { RE_WHITESPACE_WORD, indentWidth, safeLineAt } = require("./constants");
+const {
+  RE_WHITESPACE_WORD,
+  indentWidth,
+  safeLineAt,
+  isEditableCodeDocument,
+  resolveEffectiveMultiLine,
+} = require("./constants");
 const { state } = require("./state");
-const { config, outputChannel, dbg } = require("./config");
+const {
+  config,
+  outputChannel,
+  dbg,
+  isEditorReadonly,
+  getLanguageSelectors,
+  isLanguageAllowedByDynamicSetting,
+} = require("./config");
 const { startRequest, endRequest, statBump } = require("./stats");
 const { cacheKey, cacheGet, cacheGetSliding, cacheSet, rememberSuggestion, recoverSuggestion } = require("./cache");
 const { analyzeCursorBraceContext } = require("./lexer");
@@ -105,13 +118,19 @@ function watchAcceptance(context) {
   // P3: 编辑追踪独立注册——即使 watchAcceptance 提前 return 也不漏记
   context.subscriptions.push(
     vscode.workspace.onDidChangeTextDocument((e) => {
-      try { trackEdit(e.document, e.contentChanges); } catch {}
+      try {
+        if (!e || !e.document || !e.contentChanges || e.contentChanges.length === 0) return;
+        if (!isEditableCodeDocument(e.document)) return;
+        trackEdit(e.document, e.contentChanges);
+      } catch {}
     })
   );
   context.subscriptions.push(
     vscode.workspace.onDidChangeTextDocument((e) => {
       // 部分接受的 edit 由我们自己发起, 不是用户打字——放行, 不做分歧判断
       if (state.partialAcceptInFlight) return;
+      if (!e || !e.document || !e.contentChanges || e.contentChanges.length === 0) return;
+      if (!isEditableCodeDocument(e.document)) return;
       const cur = state.lastSuggestion
         ? `${state.lastSuggestion.text.length}c@${state.lastSuggestion.line}:${state.lastSuggestion.character}`
         : "null";
@@ -179,6 +198,9 @@ class DeepSeekCompletionProvider {
     if (cfg.get("enabled") === false) {
       return [];
     }
+    if (!isEditableCodeDocument(document)) {
+      return [];
+    }
     const docUri = document.uri && typeof document.uri.toString === "function" ? document.uri.toString() : "";
     if (docUri && state.activeTransformEditors && state.activeTransformEditors.has(docUri)) {
       return [];
@@ -192,7 +214,7 @@ class DeepSeekCompletionProvider {
     }
 
     const disabled = cfg.get("disabledLanguages") || [];
-    if (disabled.includes(document.languageId)) {
+    if (disabled.includes(document.languageId) || !isLanguageAllowedByDynamicSetting(document.languageId)) {
       return [];
     }
 
@@ -202,7 +224,13 @@ class DeepSeekCompletionProvider {
     // 全局编辑预测的预计算结果: 最高优先级直接吐出
     if (state.pendingNextEdit) {
       const ne = state.pendingNextEdit;
-      if (ne.uri !== document.uri.toString() ||
+      const versionOk = ne.version === undefined || ne.version === null || document.version === ne.version;
+      let textOk = true;
+      if (ne.oldText !== undefined) {
+        try { textOk = document.getText(ne.range) === ne.oldText; } catch { textOk = false; }
+      }
+      if (!versionOk || !textOk ||
+          ne.uri !== document.uri.toString() ||
           position.line !== ne.range.end.line ||
           position.character !== ne.range.end.character) {
         state.pendingNextEdit = null;
@@ -210,7 +238,7 @@ class DeepSeekCompletionProvider {
         dbg(`nextEdit serve range=${ne.range.start.line}-${ne.range.end.line}`);
         outputChannel().appendLine(`[nextEdit] 已供给幽灵文 @line${ne.range.start.line + 1}: ${ne.insertText.slice(0, 40).replace(/\n/g, "⏎")}`);
         startRequest(ne.insertText, document, ne.range.end);
-        setGhostAnchor(document, ne.insertText, ne.range.end);
+        setGhostAnchor(document, ne.insertText, ne.range.start);
         return [makeCompletionItem(ne.insertText, ne.range)];
       }
     }
@@ -224,7 +252,25 @@ class DeepSeekCompletionProvider {
       const rem = state.pendingRemainder;
       state.pendingRemainder = null;
       if (rem.text) {
-        startRequest(rem.text, document, position);
+        if (rem.fromPartialAccept) {
+          if (state.currentRequest) {
+            state.currentRequest.text = rem.text;
+            state.currentRequest.line = position.line;
+            state.currentRequest.character = position.character;
+          } else {
+            state.currentRequest = {
+              id: state.requestUuid,
+              text: rem.text,
+              uri: document.uri.toString(),
+              line: position.line,
+              character: position.character,
+              shownAt: Date.now(),
+              status: "shown",
+            };
+          }
+        } else {
+          startRequest(rem.text, document, position);
+        }
         setGhostAnchor(document, rem.text, position);
         return [makeCompletionItem(rem.text)];
       }
@@ -392,11 +438,16 @@ class DeepSeekCompletionProvider {
             resolve([item]);
             return;
           } catch (err) {
+            if (token && token.isCancellationRequested) { resolve([]); return; }
             dbg(`comment-to-code failed: ${err.message}, falling back to FIM`);
           }
         }
+        if (token && token.isCancellationRequested) { resolve([]); return; }
         const model = cfg.get("model");
-        const cKey = cacheKey(prompt, suffix, model);
+        const apiBase = String(cfg.get("apiBase") || "");
+        const { multiLine: effMultiLine, multiLineMode } = resolveEffectiveMultiLine(cfg);
+        const multiLineTag = effMultiLine ? multiLineMode : "never";
+        const cKey = cacheKey(prompt, suffix, model, multiLineTag, apiBase);
         const curLine = safeLineAt(document, position.line).text;
         const linePrefix = curLine.slice(0, position.character);
         const suffixHead = suffix.slice(0, 200);
@@ -408,9 +459,11 @@ class DeepSeekCompletionProvider {
           line: position.line,
           linePrefix,
           suffixHead,
+          multiLineTag,
+          apiBase,
         });
         if (cached) {
-          const cleaned = cleanCompletion(cached, cfg.get("multiLine"));
+          const cleaned = cleanCompletion(cached, effMultiLine);
           const final = postProcessCompletion(cleaned, document, position, braceCtx);
           if (final) {
             startRequest(final, document, position);
@@ -445,10 +498,12 @@ class DeepSeekCompletionProvider {
             linePrefix,
             suffixHead,
             model,
+            multiLineTag,
+            apiBase,
           });
           statBump("tokensUsed", Math.ceil(result.length / 4));
 
-          const cleaned = cleanCompletion(result, cfg.get("multiLine"));
+          const cleaned = cleanCompletion(result, effMultiLine);
           const final = postProcessCompletion(cleaned, document, position, braceCtx);
           updateStatusBarModel();
           if (!final) {
@@ -497,14 +552,24 @@ async function applyPartialAccept(splitFn) {
   // 快照共享状态到局部变量 (edit() 期间 VSCode 会同步派发事件)
   const full = state.lastSuggestion.text;
   const uri = state.lastSuggestion.uri;
+  const editorUri =
+    editor.document && editor.document.uri && typeof editor.document.uri.toString === "function"
+      ? editor.document.uri.toString()
+      : "";
+  if (editorUri && editorUri !== uri) {
+    await vscode.commands.executeCommand("editor.action.inlineSuggest.commit");
+    return;
+  }
   const { unit, remainder } = splitFn(full);
 
   state.partialAcceptInFlight = true;
+  let applied = false;
   try {
-    await editor.edit((eb) => eb.insert(editor.selection.active, unit));
+    applied = await editor.edit((eb) => eb.insert(editor.selection.active, unit));
   } finally {
     state.partialAcceptInFlight = false;
   }
+  if (!applied) return;
 
   if (remainder) {
     state.lastSuggestion = {
@@ -513,21 +578,52 @@ async function applyPartialAccept(splitFn) {
       line: editor.selection.active.line,
       character: editor.selection.active.character,
     };
-    state.pendingRemainder = { text: remainder, uri };
+    state.pendingRemainder = { text: remainder, uri, fromPartialAccept: true };
+    if (state.currentRequest) {
+      state.currentRequest.text = remainder;
+      state.currentRequest.line = editor.selection.active.line;
+      state.currentRequest.character = editor.selection.active.character;
+    }
   } else {
     endRequest("accepted");
     dbg("state CLEAR ≡ partial-accept consumed all");
     state.lastSuggestion = null;
+    state.ghostAnchor = null;
+    state.pendingRemainder = null;
   }
 }
 
 function registerCompletionFeature(context, selectors) {
   const provider = new DeepSeekCompletionProvider();
-  for (const sel of selectors) {
-    context.subscriptions.push(
-      vscode.languages.registerInlineCompletionItemProvider(sel, provider)
-    );
-  }
+  let providerDisposables = [];
+  const registerProviders = (sels) => {
+    for (const d of providerDisposables) {
+      try { if (d && typeof d.dispose === "function") d.dispose(); } catch {}
+    }
+    providerDisposables = [];
+    for (const sel of sels) {
+      const d = vscode.languages.registerInlineCompletionItemProvider(sel, provider);
+      if (d) providerDisposables.push(d);
+    }
+  };
+  registerProviders(Array.isArray(selectors) && selectors.length > 0 ? selectors : getLanguageSelectors());
+  context.subscriptions.push({
+    dispose() {
+      for (const d of providerDisposables) {
+        try { if (d && typeof d.dispose === "function") d.dispose(); } catch {}
+      }
+      providerDisposables = [];
+    },
+  });
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e && e.affectsConfiguration && e.affectsConfiguration("dsAutocomplete.enabledLanguages")) {
+        const rawLangs = config().get("enabledLanguages");
+        state.dynamicEnabledLangs = Array.isArray(rawLangs) ? [...new Set(rawLangs)] : ["*"];
+        registerProviders(getLanguageSelectors());
+      }
+    })
+  );
 
   context.subscriptions.push(
     vscode.commands.registerCommand("dsAutocomplete.onAccept", async () => {
@@ -610,8 +706,14 @@ function registerCompletionFeature(context, selectors) {
       }
 
       // Empty-paren auto-trigger
-      if (!config().get("triggerOnExplicit")) return;
+      const cfg = config();
+      if (cfg.get("enabled") === false) return;
+      if (!cfg.get("triggerOnExplicit")) return;
+      if (isEditorReadonly(editor)) return;
       const doc = editor.document;
+      if (!isEditableCodeDocument(doc)) return;
+      const disabled = cfg.get("disabledLanguages") || [];
+      if (disabled.includes(doc.languageId) || !isLanguageAllowedByDynamicSetting(doc.languageId)) return;
       const line = safeLineAt(doc, pos.line).text;
       const before = line.slice(0, pos.character);
       const after = line.slice(pos.character);
@@ -624,6 +726,8 @@ function registerCompletionFeature(context, selectors) {
         if (state.cursorTriggerTimer) clearTimeout(state.cursorTriggerTimer);
         state.cursorTriggerTimer = setTimeout(() => {
           state.cursorTriggerTimer = null;
+          const liveCfg = config();
+          if (liveCfg.get("enabled") === false || !liveCfg.get("triggerOnExplicit")) return;
           vscode.commands.executeCommand("editor.action.inlineSuggest.trigger");
         }, 200);
       }

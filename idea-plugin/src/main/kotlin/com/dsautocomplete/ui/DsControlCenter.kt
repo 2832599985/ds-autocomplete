@@ -130,7 +130,7 @@ object DsControlCenter {
             )
         }
 
-        val remote = runtime.remoteModels.toList()
+        val remote = runtime.getRemoteModelsForBase(settings.effectiveApiBase())
         val modelChoices = mutableListOf<Pair<String, String>>()
         var matchedCurrent = false
         if (remote.isNotEmpty()) {
@@ -265,6 +265,9 @@ object DsControlCenter {
             null,
         ) ?: return
         DsCredentialStore.saveApiKey(entered)
+        if (entered.trim().isEmpty()) {
+            DsSettingsService.getInstance().state.apiKeyFallback = ""
+        }
         DsRuntimeService.getInstance().notifyStatusChanged()
         val msg = if (entered.trim().isEmpty()) {
             "已清除保存的 API Key"
@@ -308,8 +311,7 @@ object DsControlCenter {
                         return@invokeLater
                     }
 
-                    runtime.remoteModels.clear()
-                    runtime.remoteModels.addAll(fetched)
+                    runtime.setRemoteModels(apiBase, fetched)
                     runtime.notifyStatusChanged()
 
                     val curModel = state.effectiveModel()

@@ -7,9 +7,11 @@
 
 const EXTENSION_VERSION = "1.11.0";
 
+const DEFAULT_MODEL = "deepseek-v4.1-flash";
+
 const _availableModels = [
-  { label: "DeepSeek V4.1 Flash", description: "v4.1 · fast · cheap", value: "deepseek-v4.1-flash" },
-  { label: "DeepSeek V4 Flash", description: "fast · cheap · default", value: "deepseek-v4-flash" },
+  { label: "DeepSeek V4.1 Flash", description: "v4.1 · fast · cheap · default", value: "deepseek-v4.1-flash" },
+  { label: "DeepSeek V4 Flash", description: "fast · cheap", value: "deepseek-v4-flash" },
   { label: "DeepSeek V4 Pro", description: "smart · slower · higher quality", value: "deepseek-v4-pro" },
   { label: "DeepSeek Coder", description: "code-specialized · FIM-native", value: "deepseek-coder" },
 ];
@@ -93,6 +95,7 @@ const HASH_COMMENT_LANGS = new Set([
 const SLASH_LINE_EXTRA_LANGS = new Set(["scss", "less", "jsonc", "proto", "solidity", "zig"]);
 const SLASH_BLOCK_EXTRA_LANGS = new Set(["css", "scss", "less", "jsonc", "proto", "solidity", "zig"]);
 const DASH_COMMENT_LANGS = new Set(["sql", "lua", "haskell"]);
+const EDITABLE_URI_SCHEMES = new Set(["file", "untitled", "vscode-userdata"]);
 
 const REGEX_PREFIX_TOKENS = new Set([
   "=", "(", "[", "{", ",", ":", ";", "!", "&", "|", "?", "+", "-", "*", "%", "~", "^", "<", ">",
@@ -134,8 +137,37 @@ function comparePos(a, b) {
   return a.character - b.character;
 }
 
+/** Extracts normalized lowercase URI scheme from a document or URI string. */
+function getDocumentUriScheme(doc, uriStr) {
+  if (doc && doc.uri && doc.uri.scheme) return String(doc.uri.scheme).toLowerCase();
+  const raw = uriStr !== undefined
+    ? String(uriStr)
+    : (doc && doc.uri && typeof doc.uri.toString === "function" ? doc.uri.toString() : "");
+  const m = raw.match(/^([A-Za-z][A-Za-z0-9+.-]*):/);
+  return m ? m[1].toLowerCase() : "";
+}
+
+/** Returns true when the document belongs to an editable code URI scheme (excludes output/git/debug). */
+function isEditableCodeDocument(doc) {
+  if (!doc || !doc.uri || typeof doc.uri.toString !== "function") return false;
+  const scheme = getDocumentUriScheme(doc);
+  return !scheme || EDITABLE_URI_SCHEMES.has(scheme);
+}
+
+/** Resolves effective multiLine flag and multiLineMode ("always" | "auto" | "never"). */
+function resolveEffectiveMultiLine(cfg) {
+  const multiLineEnabled = !cfg || typeof cfg.get !== "function" || cfg.get("multiLine") !== false;
+  if (!multiLineEnabled) return { multiLine: false, multiLineMode: "never" };
+  const rawMode = cfg && typeof cfg.get === "function" ? cfg.get("multiLineMode") : "always";
+  const norm = String(rawMode || "always").trim().toLowerCase();
+  if (norm === "never") return { multiLine: false, multiLineMode: "never" };
+  if (norm === "auto") return { multiLine: true, multiLineMode: "auto" };
+  return { multiLine: true, multiLineMode: "always" };
+}
+
 module.exports = {
   EXTENSION_VERSION,
+  DEFAULT_MODEL,
   _availableModels,
   _thinkingLevels,
   _thinkingAliases,
@@ -168,6 +200,7 @@ module.exports = {
   SLASH_LINE_EXTRA_LANGS,
   SLASH_BLOCK_EXTRA_LANGS,
   DASH_COMMENT_LANGS,
+  EDITABLE_URI_SCHEMES,
   REGEX_PREFIX_TOKENS,
   RECENT_EDITS_MAX,
   RECENT_EDITS_TTL_MS,
@@ -176,4 +209,7 @@ module.exports = {
   indentWidth,
   safeLineAt,
   comparePos,
+  getDocumentUriScheme,
+  isEditableCodeDocument,
+  resolveEffectiveMultiLine,
 };

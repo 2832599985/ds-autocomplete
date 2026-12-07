@@ -2,6 +2,7 @@ package com.dsautocomplete.unit
 
 import com.dsautocomplete.core.lexer.BraceReconciler
 import com.dsautocomplete.core.lexer.CodeLexer
+import com.dsautocomplete.core.model.DocumentPosition
 import com.dsautocomplete.core.model.DocumentSnapshot
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -360,11 +361,14 @@ class CodeLexerAndBraceTest {
                 "        }\r\n" +
                 "    }\r\n" +
                 "}\r\n"
-        val (doc, caret) = docWithCaret(crlfText, "java", "B11Crlf.java")
-        val ctx = BraceReconciler.analyzeCursorBraceContext(doc, caret)
+        val (doc, rawCaret) = docWithCaret(crlfText, "java", "B11Crlf.java")
+        val normCaret = doc.offsetAt(DocumentPosition(line = 4, character = 12))
+        val ctx = BraceReconciler.analyzeCursorBraceContext(doc, normCaret)
         val rawCompletion = "step();\n        }\n    }"
-        val reconciled = BraceReconciler.reconcileCompletionBraces(rawCompletion, doc, caret, ctx)
+        val reconciled = BraceReconciler.reconcileCompletionBraces(rawCompletion, doc, normCaret, ctx)
         assertEquals("step();", reconciled)
+        // Also ensure rawCaret behaves safely without throwing
+        assertEquals("step();", BraceReconciler.reconcileCompletionBraces(rawCompletion, doc, rawCaret, ctx))
     }
 
     @Test
@@ -619,5 +623,64 @@ class CodeLexerAndBraceTest {
         val pyRes = CodeLexer.verifyCodePreserved(pyOrig, pyPlaceholder, "python")
         assertFalse(pyRes.ok)
         assertEquals("placeholder", pyRes.reason)
+    }
+
+    @Test
+    fun verifyCodePreservedSupportsRustRawCppRawDigitSepAndCsharpVerbatim() {
+        val rustOrig = "fn demo() -> &'static str {\n    r#\"hello \"world\"\"#\n}\n"
+        val rustCommented = "/// 示例函数\nfn demo() -> &'static str {\n    // 返回原始字符串\n    r#\"hello \"world\"\"#\n}\n"
+        assertTrue(CodeLexer.verifyCodePreserved(rustOrig, rustCommented, "rust").ok)
+
+        val cppOrig = "int calc() {\n    int n = 1'000'000;\n    int h = 0xFF'AA;\n    const char* s = R\"delim(a)\"b)delim\";\n    return n + h;\n}\n"
+        val cppCommented = "// 数值计算\nint calc() {\n    int n = 1'000'000;\n    int h = 0xFF'AA;\n    const char* s = R\"delim(a)\"b)delim\";\n    // 返回和\n    return n + h;\n}\n"
+        assertTrue(CodeLexer.verifyCodePreserved(cppOrig, cppCommented, "cpp").ok)
+        assertFalse(CodeLexer.verifyCodePreserved(cppOrig, cppOrig.replace("1'000'000", "1'000'001"), "cpp").ok)
+
+        val csOrig = "class PathUtil {\n    string Get() => $@\"C:\\dir\\\"\"{1}\"\"\";\n    string Plain() => @\"C:\\temp\";\n}\n"
+        val csCommented = "/// 路径工具\nclass PathUtil {\n    string Get() => $@\"C:\\dir\\\"\"{1}\"\"\";\n    string Plain() => @\"C:\\temp\";\n}\n"
+        assertTrue(CodeLexer.verifyCodePreserved(csOrig, csCommented, "csharp").ok)
+    }
+
+    @Test
+    fun scanCodeBracketsJsxSelfClosingAtEofAndCppHexDigitSeparator() {
+        val jsxPrefix = "const el = (\n  <Button\n    label=\"ok\"\n    />"
+        val jsxScan = CodeLexer.scanCodeBrackets(jsxPrefix, "typescriptreact")
+        assertFalse(jsxScan.unterminatedString)
+        assertFalse(jsxScan.endState.inRegex)
+        assertFalse(CodeLexer.isInsideStringOrCommentState(jsxScan.endState))
+
+        val cppScan = CodeLexer.scanCodeBrackets("if (0xFF'AA > 0) {\n", "cpp")
+        assertEquals(1, cppScan.braceDelta)
+        assertFalse(cppScan.unterminatedString)
+    }
+
+    @Test
+    fun reconcileCompletionBracesTrailingCloseWithCommentAndOrphanAnnotation() {
+        val (doc, caret) = docWithCaret(
+            "class C {\n    int f(boolean ok) {\n        if (ok) {\n            §\n        }\n        return 0;\n    }\n}",
+            "java",
+            "C.java",
+        )
+        val ctx = BraceReconciler.analyzeCursorBraceContext(doc, caret)
+        assertEquals(
+            "return 1; // early",
+            BraceReconciler.reconcileCompletionBraces("return 1; } // early", doc, caret, ctx),
+        )
+        assertEquals(
+            "return 1; // keep }",
+            BraceReconciler.reconcileCompletionBraces("return 1; // keep }", doc, caret, ctx),
+        )
+
+        val (doc2, caret2) = docWithCaret(
+            "class Helpers {\n    void first() {\n        §\n    }\n}",
+            "java",
+            "Helpers.java",
+        )
+        val ctx2 = BraceReconciler.analyzeCursorBraceContext(doc2, caret2)
+        val withOrphanAnn = "System.out.println(\"ok\");\n    }\n    /** doc */\n    @Override\n    public String toString() {"
+        assertEquals(
+            "System.out.println(\"ok\");",
+            BraceReconciler.reconcileCompletionBraces(withOrphanAnn, doc2, caret2, ctx2),
+        )
     }
 }

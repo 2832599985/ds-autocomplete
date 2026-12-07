@@ -1,5 +1,6 @@
 package com.dsautocomplete.unit
 
+import com.dsautocomplete.core.context.CompletionScopePlanner
 import com.dsautocomplete.core.context.PolyglotContextEngine
 import com.dsautocomplete.core.model.DocumentSnapshot
 import com.dsautocomplete.core.model.PostProcessOptions
@@ -492,6 +493,210 @@ class PostProcessorTest {
         assertEquals(
             "    // Guard positive branch\n    if (x > 0) {\n        return x;\n    }",
             PostProcessor.cleanTransformOutput(mixedRaw, selected, isBlockSelection = true, languageId = "java"),
+        )
+    }
+
+    @Test
+    fun postProcessCompletionRustAttrAndBlankLangFileNameFallback() {
+        val (rustDoc, rustCaret) = docWithCaret(
+            "struct S;\nimpl S {\n    #[inline]§\n}\n",
+            "",
+            "s.rs",
+        )
+        val out = PostProcessor.postProcessCompletion("pub fn sq(x: i32) -> i32 { x * x }", rustDoc, rustCaret)
+        assertEquals("\n    pub fn sq(x: i32) -> i32 { x * x }", out)
+
+        val (rustAttrNext, rustAttrCaret) = docWithCaret(
+            "struct S;\nimpl S {\n    #[inline]§\n}\n",
+            "rust",
+            "s.rs",
+        )
+        val multiOut = PostProcessor.postProcessCompletion("pub fn sq(x: i32) -> i32 {\n        x * x\n    }", rustAttrNext, rustAttrCaret)
+        assertEquals("\n    pub fn sq(x: i32) -> i32 {\n        x * x\n    }", multiOut)
+
+        val (cppDoc, cppCaret) = docWithCaret("#define SQUARE(§)", "cpp", "macro.hpp")
+        assertEquals("x", PostProcessor.postProcessCompletion("x)", cppDoc, cppCaret))
+        val (cppParenDoc, cppParenCaret) = docWithCaret("#define ADD(a, §)", "cpp", "macro.hpp")
+        assertEquals("b", PostProcessor.postProcessCompletion("b)", cppParenDoc, cppParenCaret))
+    }
+
+    @Test
+    fun postProcessCompletionP2bTracksBraceDeltaAndFirstCodeLineSkipsBlockComments() {
+        val (javaDoc, javaCaret) = docWithCaret(
+            "class UnbalBrace {\n    void f(boolean a) {\n        §\n    }\n}",
+            "java",
+            "UnbalBrace.java",
+        )
+        val unclosedIf = "int ok = 1;\n        if (a) {\n            int x = 1;"
+        assertEquals("int ok = 1;", PostProcessor.postProcessCompletion(unclosedIf, javaDoc, javaCaret))
+
+        val onlyUnclosedIf = "if (a) {\n            int x = 1;"
+        assertEquals("", PostProcessor.postProcessCompletion(onlyUnclosedIf, javaDoc, javaCaret))
+
+        val (overlapDoc, overlapCaret) = docWithCaret(
+            "class Echo {\n    void run() {\n        int a = 1;\n        int b = 2;\n        §\n    }\n}",
+            "java",
+            "Echo.java",
+        )
+        val withLeadingBlankAndComment = "\n        /* cached step */\n        int a = 1;\n        int b = 2;\n        int c = a + b;"
+        assertEquals(
+            "/* cached step */\n        int c = a + b;",
+            PostProcessor.postProcessCompletion(withLeadingBlankAndComment, overlapDoc, overlapCaret),
+        )
+    }
+
+    @Test
+    fun postProcessCompletionStep2DoesNotOutdentFluentContinuationAtZeroAnchor() {
+        val (doc, caret) = docWithCaret(
+            """
+            class StreamSvc {
+                java.util.List<String> clean(java.util.List<String> items) {
+                    §
+                }
+            }
+            """.trimIndent(),
+            "java",
+            "StreamSvc.java",
+        )
+        val raw = "return items.stream()\n    .filter(s -> !s.isBlank())\n    .toList();"
+        val out = PostProcessor.postProcessCompletion(raw, doc, caret)
+        assertEquals(
+            "return items.stream()\n            .filter(s -> !s.isBlank())\n            .toList();",
+            out,
+        )
+    }
+
+    @Test
+    fun cleanTransformOutputPreservesTripleBackticksInsideJavaTextBlock() {
+        val textBlockCode = "String md = \"\"\"\n```json\n{\"ok\":true}\n```\n\"\"\";"
+        val cleaned = PostProcessor.cleanTransformOutput(
+            raw = "```java\n$textBlockCode\n```",
+            selectedText = textBlockCode,
+            isBlockSelection = true,
+            languageId = "java",
+        )
+        assertEquals(textBlockCode, cleaned)
+    }
+
+    @Test
+    fun postProcessCompletionHealsMissingSemicolonOnInlineJavaStatementWithSafeGuards() {
+        val (assignDoc, assignCaret) = docWithCaret(
+            """
+            class CustomerGreeting {
+                String buildBanner(Customer customer) {
+                    String first = customer.§
+                    return customer.tier() + ":" + first;
+                }
+            }
+            """.trimIndent(),
+            "java",
+            "CustomerGreeting.java",
+        )
+        val assignScope = CompletionScopePlanner.plan(assignDoc, assignCaret)
+        assertEquals(
+            "firstName();",
+            PostProcessor.postProcessCompletion(
+                "firstName()",
+                assignDoc,
+                assignCaret,
+                PostProcessOptions(scopePlan = assignScope),
+            ),
+        )
+        assertEquals(
+            "firstName();",
+            PostProcessor.postProcessCompletion(
+                "firstName();",
+                assignDoc,
+                assignCaret,
+                PostProcessOptions(scopePlan = assignScope),
+            ),
+        )
+
+        val (retDoc, retCaret) = docWithCaret(
+            """
+            class Lookup {
+                String getOrDefault(Optional<String> opt) {
+                    return opt.§
+                }
+            }
+            """.trimIndent(),
+            "java",
+            "Lookup.java",
+        )
+        assertEquals(
+            "orElse(\"x\");",
+            PostProcessor.postProcessCompletion(
+                "orElse(\"x\")",
+                retDoc,
+                retCaret,
+                PostProcessOptions(scopePlan = CompletionScopePlanner.plan(retDoc, retCaret)),
+            ),
+        )
+
+        // Negative 1: afterOnLine already ends with ');'
+        val (collectDoc, collectCaret) = docWithCaret(
+            "class Svc {\n    Object f(List<String> xs) {\n        return xs.stream().collect(§);\n    }\n}",
+            "java",
+            "Svc.java",
+        )
+        assertEquals(
+            "Collectors.toList()",
+            PostProcessor.postProcessCompletion("Collectors.toList()", collectDoc, collectCaret),
+        )
+
+        // Negative 2: inside control header `if (a == `
+        val (ifDoc, ifCaret) = docWithCaret(
+            "class Cond {\n    void f(int a, int b) {\n        if (a == §\n        return;\n    }\n}",
+            "java",
+            "Cond.java",
+        )
+        assertEquals(
+            "b)",
+            PostProcessor.postProcessCompletion("b)", ifDoc, ifCaret),
+        )
+
+        // Negative 3: method default parameter inside parens in C#
+        val (csDoc, csCaret) = docWithCaret(
+            "class Params {\n    public void foo(int a = §\n    }\n}",
+            "csharp",
+            "Params.cs",
+        )
+        assertEquals(
+            "1)",
+            PostProcessor.postProcessCompletion("1)", csDoc, csCaret),
+        )
+
+        // Negative 4: next line is fluent dot continuation
+        val (chainDoc, chainCaret) = docWithCaret(
+            "class Chain {\n    String f(Customer customer) {\n        String first = customer.§\n            .trim();\n        return first;\n    }\n}",
+            "java",
+            "Chain.java",
+        )
+        assertEquals(
+            "firstName()",
+            PostProcessor.postProcessCompletion("firstName()", chainDoc, chainCaret),
+        )
+
+        // Negative 5: Kotlin (non-semicolon language)
+        val (ktDoc, ktCaret) = docWithCaret(
+            "fun f(customer: Customer): String {\n    val first = customer.§\n    return first\n}",
+            "kotlin",
+            "Customer.kt",
+        )
+        assertEquals(
+            "firstName()",
+            PostProcessor.postProcessCompletion("firstName()", ktDoc, ktCaret),
+        )
+
+        // Negative 6: incomplete operand keyword (`new`)
+        val (newDoc, newCaret) = docWithCaret(
+            "class Alloc {\n    Object f() {\n        Object o = §\n        return o;\n    }\n}",
+            "java",
+            "Alloc.java",
+        )
+        assertEquals(
+            "new",
+            PostProcessor.postProcessCompletion("new", newDoc, newCaret),
         )
     }
 }

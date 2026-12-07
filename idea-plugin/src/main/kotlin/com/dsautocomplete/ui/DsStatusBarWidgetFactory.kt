@@ -4,12 +4,15 @@ import com.dsautocomplete.settings.DsEditorSupport
 import com.dsautocomplete.settings.DsRuntimeService
 import com.dsautocomplete.settings.DsSettingsService
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.Computable
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.wm.StatusBar
 import com.intellij.openapi.wm.StatusBarWidget
 import com.intellij.openapi.wm.StatusBarWidgetFactory
+import com.intellij.psi.PsiDocumentManager
 import com.intellij.util.Consumer
 import java.awt.Component
 import java.awt.event.MouseEvent
@@ -47,9 +50,10 @@ class DsStatusBarWidgetFactory : StatusBarWidgetFactory {
             if (app.isDispatchThread) {
                 if (!project.isDisposed) bar.updateWidget(ID())
             } else {
-                app.invokeLater {
-                    if (!project.isDisposed) bar.updateWidget(ID())
-                }
+                app.invokeLater(
+                    { if (!project.isDisposed && statusBar === bar) bar.updateWidget(ID()) },
+                    ModalityState.any(),
+                )
             }
         }
 
@@ -96,7 +100,7 @@ class DsStatusBarWidgetFactory : StatusBarWidgetFactory {
             val thinking = settings.effectiveThinkingLevel()
             val activeLang = activeEditorLanguageId()
             val stats = runtime.telemetry.snapshot()
-            val ttftPart = if (stats.avgTtftMs > 0L) {
+            val ttftPart = if (stats.hasTtftSample) {
                 " · 首字 ${stats.lastTtftMs}ms (均值 ${stats.avgTtftMs}ms)"
             } else {
                 ""
@@ -123,8 +127,20 @@ class DsStatusBarWidgetFactory : StatusBarWidgetFactory {
             } catch (_: Throwable) {
                 null
             } ?: return ""
-            val vf = DsEditorSupport.resolveFile(editor) ?: return ""
-            return DsEditorSupport.resolveLanguageId(null, vf)
+            if (editor.isDisposed) return ""
+            val vf = DsEditorSupport.resolveFile(editor)
+            val psiFile = try {
+                ApplicationManager.getApplication()?.runReadAction(
+                    Computable {
+                        if (project.isDisposed) null
+                        else PsiDocumentManager.getInstance(project).getCachedPsiFile(editor.document)
+                    },
+                )
+            } catch (_: Throwable) {
+                null
+            }
+            if (vf == null && psiFile == null) return ""
+            return DsEditorSupport.resolveLanguageId(psiFile, vf)
         }
     }
 }

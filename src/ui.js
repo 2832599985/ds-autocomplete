@@ -77,14 +77,15 @@ async function applyThinkingLevel(level) {
   vscode.window.showInformationMessage(`DS 思考强度 → ${level.label}`);
 }
 
-function showMissingApiKeyWarning() {
-  vscode.window
-    .showWarningMessage(
-      "DS Autocomplete: 未配置 API key。请先设置 DeepSeek API 密钥。",
+function showMissingApiKeyWarning(promptText = "DS Autocomplete: 未配置 API key。请先通过 SecretStorage (setApiKey) 设置 DeepSeek API 密钥（或配置 dsAutocomplete.apiKey）。") {
+  Promise.resolve(
+    vscode.window.showWarningMessage(
+      promptText,
       "设置 API Key",
       "获取 Key",
       "打开设置"
     )
+  )
     .then((choice) => {
       if (choice === "设置 API Key") {
         setApiKeyAction();
@@ -93,7 +94,8 @@ function showMissingApiKeyWarning() {
       } else if (choice === "打开设置") {
         vscode.commands.executeCommand("workbench.action.openSettings", "dsAutocomplete.apiKey");
       }
-    });
+    })
+    .catch(() => {});
 }
 
 async function withProgressHelper(title, task) {
@@ -133,12 +135,19 @@ async function setApiKeyAction() {
   if (typeof vscode.window.showInputBox !== "function") return;
   const val = await vscode.window.showInputBox({
     password: true,
-    prompt: "输入 DeepSeek API Key (存入 VS Code 安全加密存储，留空按取消)",
-    placeHolder: "sk-...",
+    prompt: "输入 DeepSeek API Key (存入 VS Code 安全加密存储；留空直接回车可清空已存 Key，按 Esc 取消)",
+    placeHolder: "sk-... (留空回车清空，Esc 取消)",
     ignoreFocusOut: true,
   });
-  if (!val || !val.trim()) return;
-  await setSecretApiKey(val.trim());
+  if (val === undefined) return;
+  const trimmed = String(val).trim();
+  if (!trimmed) {
+    await setSecretApiKey("");
+    updateStatusBarModel();
+    vscode.window.showInformationMessage("DS Autocomplete: 已清空安全加密存储中的 API Key");
+    return;
+  }
+  await setSecretApiKey(trimmed);
   updateStatusBarModel();
   vscode.window.showInformationMessage("DS Autocomplete: API Key 已保存至 VS Code 安全加密存储");
 }
@@ -187,6 +196,7 @@ async function fetchModelsAction() {
       return {
         label: cleanLabel,
         description: isCur ? "当前 · " + baseDesc : baseDesc,
+        rawDescription: baseDesc,
         value: id,
         kind: "model",
       };
@@ -197,6 +207,13 @@ async function fetchModelsAction() {
     vscode.window.showWarningMessage("DS Autocomplete: 网关返回的模型列表为空。");
     return;
   }
+
+  state.remoteModels = pickItems.map((it) => ({
+    label: it.label,
+    description: it.rawDescription,
+    value: it.value,
+  }));
+  state.remoteModelsApiBase = String(apiBase || "");
 
   const picked = await vscode.window.showQuickPick(pickItems, {
     placeHolder: `选择模型 (${pickItems.length} 个可用, 当前: ${curModel || "未配置"})`,
@@ -242,6 +259,31 @@ function registerUiCommands(context, secretInitPromise = null) {
           state.refreshSelectionHintIfActive(60);
         }
       }
+      if (
+        e.affectsConfiguration("dsAutocomplete.apiBase") ||
+        e.affectsConfiguration("dsAutocomplete.temperature") ||
+        e.affectsConfiguration("dsAutocomplete.maxTokens")
+      ) {
+        if (state.cache && typeof state.cache.clear === "function") {
+          state.cache.clear();
+        }
+      }
+      if (
+        modelOrThinkChanged ||
+        e.affectsConfiguration("dsAutocomplete.apiBase") ||
+        e.affectsConfiguration("dsAutocomplete.temperature") ||
+        e.affectsConfiguration("dsAutocomplete.maxTokens") ||
+        e.affectsConfiguration("dsAutocomplete.multiLine") ||
+        e.affectsConfiguration("dsAutocomplete.multiLineMode")
+      ) {
+        state.lastSuggestion = null;
+        state.pendingRemainder = null;
+        state.recentSuggestions = [];
+      }
+      if (e.affectsConfiguration("dsAutocomplete.apiBase")) {
+        state.remoteModels = [];
+        state.remoteModelsApiBase = "";
+      }
     })
   );
 
@@ -286,7 +328,9 @@ function registerUiCommands(context, secretInitPromise = null) {
       }));
 
       let matchedModel = false;
+      const seenModels = new Set();
       const modelItems = _availableModels.map((m) => {
+        seenModels.add(m.value);
         const isCur = m.value === curModel || curModel.endsWith("/" + m.value);
         if (isCur) matchedModel = true;
         return {
@@ -296,6 +340,23 @@ function registerUiCommands(context, secretInitPromise = null) {
           kind: "model",
         };
       });
+      const curApiBase = String(config().get("apiBase") || "");
+      const remoteList = Array.isArray(state.remoteModels) &&
+        (!state.remoteModelsApiBase || state.remoteModelsApiBase === curApiBase)
+        ? state.remoteModels
+        : [];
+      for (const rm of remoteList) {
+        if (!rm || !rm.value || seenModels.has(rm.value)) continue;
+        seenModels.add(rm.value);
+        const isCur = rm.value === curModel || curModel.endsWith("/" + rm.value);
+        if (isCur) matchedModel = true;
+        modelItems.push({
+          label: rm.label || rm.value,
+          description: isCur ? "当前 · " + (rm.description || "网关可用模型") : (rm.description || "网关可用模型"),
+          value: rm.value,
+          kind: "model",
+        });
+      }
       if (curModel && !matchedModel) {
         modelItems.unshift({
           label: curModel,
@@ -394,6 +455,7 @@ module.exports = {
   updateStatusBarModel,
   showStatus,
   flashError,
+  showMissingApiKeyWarning,
   applyThinkingLevel,
   registerUiCommands,
 };

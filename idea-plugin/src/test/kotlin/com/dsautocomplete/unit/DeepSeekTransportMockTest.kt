@@ -897,6 +897,99 @@ class DeepSeekTransportMockTest {
         tel.reset()
         assertEquals(0L, tel.snapshot().requests)
         assertEquals(0L, tel.snapshot().avgTtftMs)
+        assertFalse(tel.snapshot().hasTtftSample)
+        assertFalse(tel.snapshot().hasLatencySample)
+
+        // Unset 0ms samples stay hidden, whereas explicitly recorded 0ms samples render
+        val emptySummary = tel.formatStatsSummary(DsConstants.DEFAULT_MODEL, ThinkingLevel.FAST)
+        assertFalse(emptySummary.contains("首字延迟"))
+        assertFalse(emptySummary.contains("总耗时"))
+
+        tel.recordTtft(0L)
+        tel.recordLatency(0L)
+        val zeroSnap = tel.snapshot()
+        assertTrue(zeroSnap.hasTtftSample)
+        assertTrue(zeroSnap.hasLatencySample)
+        val zeroSummary = tel.formatStatsSummary(DsConstants.DEFAULT_MODEL, ThinkingLevel.FAST)
+        assertTrue(zeroSummary.contains("首字延迟 0ms"), zeroSummary)
+        assertTrue(zeroSummary.contains("总耗时 0ms"), zeroSummary)
+    }
+
+    @Test
+    fun http200JsonAndSseErrorPayloadsThrowTransportExceptionAndFlushBeforeDone() {
+        val transport = DeepSeekTransport()
+        val cfg = TransportConfig(apiBase = "$baseUrl/beta/completions", apiKey = "k", model = "m")
+
+        // 1. HTTP 200 application/json {"error": ...}
+        queue.add { ex, _ ->
+            sendJson(ex, 200, """{"error":{"message":"invalid api key"}}""")
+        }
+        val errJson = assertThrows(TransportException::class.java) {
+            transport.requestFIM("p", "s", cfg, "java")
+        }
+        assertEquals("invalid api key", errJson.message)
+
+        // 2. HTTP 200 SSE data: {"error": ...}
+        queue.add { ex, _ ->
+            ex.responseHeaders.set("Content-Type", "text/event-stream; charset=utf-8")
+            ex.sendResponseHeaders(200, 0L)
+            ex.responseBody.use {
+                it.write("data: {\"error\":{\"message\":\"quota exceeded\"}}\n\n".toByteArray(StandardCharsets.UTF_8))
+            }
+        }
+        val errSse = assertThrows(TransportException::class.java) {
+            transport.requestFIM("p", "s", cfg, "java")
+        }
+        assertEquals("quota exceeded", errSse.message)
+
+        // 3. Buffered multi-line dataLines flushed cleanly right before [DONE] (without blank line)
+        queue.add { ex, _ ->
+            ex.responseHeaders.set("Content-Type", "text/event-stream; charset=utf-8")
+            ex.sendResponseHeaders(200, 0L)
+            val raw = "data: {\"choices\":[\n" +
+                "data: {\"text\":\"return 7;\"}\n" +
+                "data: ]}\n" +
+                "data: [DONE]\n\n"
+            ex.responseBody.use { it.write(raw.toByteArray(StandardCharsets.UTF_8)) }
+        }
+        assertEquals("return 7;", transport.requestFIM("int f() {\n    ", "\n}", cfg, "java"))
+    }
+
+    @Test
+    fun requestCommentToCodeSkipsRustAndCsharpAttributes() {
+        queue.add { ex, _ -> writeSse(ex, listOf("pub fn sq(x: i32) -> i32 { x * x }"), mode = "chat") }
+        queue.add { ex, _ -> writeSse(ex, listOf("public void Ok() {}"), mode = "chat") }
+
+        val transport = DeepSeekTransport()
+        val cfg = TransportConfig(apiBase = "$baseUrl/beta/completions", apiKey = "k", model = "m")
+
+        val rustSrc = "impl S {\n    /// 计算平方值\n    #[inline]\n    \n}"
+        val rustCaret = rustSrc.indexOf("    \n}") + 4
+        transport.requestCommentToCode(DocumentSnapshot("file:///s.rs", "s.rs", rustSrc, "rust"), rustCaret, cfg)
+        @Suppress("UNCHECKED_CAST")
+        val rustMsgs = recorded[0].jsonBody!!["messages"] as List<Map<String, Any?>>
+        val rustUser = rustMsgs[1]["content"] as String
+        assertTrue(rustUser.contains("计算平方值"), rustUser)
+        assertTrue(rustUser.contains("#[inline]"), rustUser)
+
+        val csSrc = "class Tests {\n    /// <summary>验证通过</summary>\n    [Fact]\n    \n}"
+        val csCaret = csSrc.indexOf("    \n}") + 4
+        transport.requestCommentToCode(DocumentSnapshot("file:///T.cs", "T.cs", csSrc, "csharp"), csCaret, cfg)
+        @Suppress("UNCHECKED_CAST")
+        val csMsgs = recorded[1].jsonBody!!["messages"] as List<Map<String, Any?>>
+        val csUser = csMsgs[1]["content"] as String
+        assertTrue(csUser.contains("验证通过"), csUser)
+        assertTrue(csUser.contains("[Fact]"), csUser)
+    }
+
+    @Test
+    fun parseNextEditJsonExtractsBalancedObjectWithTrailingBraceProse() {
+        val raw = "For {target}:\n{\"old\": \"a}\", \"new\": \"b{\", \"reason\": \"修复括号\"}\nTrailing {ignore} note"
+        val parsed = DeepSeekTransport.parseNextEditJson(raw)
+        assertNotNull(parsed)
+        assertEquals("a}", parsed!!.oldText)
+        assertEquals("b{", parsed.newText)
+        assertEquals("修复括号", parsed.reason)
     }
 
     private fun resolveIdeaPluginRoot(): Path {

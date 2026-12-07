@@ -3,10 +3,11 @@ package com.dsautocomplete.settings
 import com.dsautocomplete.core.model.CompletionLengthMode
 import com.dsautocomplete.core.model.DsConstants
 import com.dsautocomplete.core.model.ThinkingLevel
-import com.dsautocomplete.core.transport.DeepSeekTransport
+import com.dsautocomplete.core.transport.RemoteModelInfo
 import com.dsautocomplete.core.transport.RequestChannel
 import com.dsautocomplete.core.transport.TransportConfig
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.options.SearchableConfigurable
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.ui.components.JBCheckBox
@@ -70,6 +71,10 @@ class DsSettingsConfigurable : SearchableConfigurable {
     private val apiKeyModifiedByUser = AtomicBoolean(false)
     private val suppressedDocEvents = AtomicBoolean(false)
     private var loadedSafeKey: String = ""
+    private var stagedRemoteModelsBase: String = ""
+    private var stagedRemoteModels: List<RemoteModelInfo> = emptyList()
+    private var syncingLengthMode: Boolean = false
+    private var lastNonLineLengthMode: CompletionLengthMode = CompletionLengthMode.SMART
 
     override fun getId(): String = "com.dsautocomplete.settings"
 
@@ -125,6 +130,39 @@ class DsSettingsConfigurable : SearchableConfigurable {
 
         fetchModelsBtn.addActionListener { runFetchModels() }
         testConnectionBtn.addActionListener { runTestConnection() }
+
+        multiLineCheck.addActionListener {
+            if (syncingLengthMode) return@addActionListener
+            syncingLengthMode = true
+            try {
+                if (!multiLineCheck.isSelected) {
+                    val cur = lengthModeCombo.selectedItem as? CompletionLengthMode
+                    if (cur != null && cur != CompletionLengthMode.LINE) {
+                        lastNonLineLengthMode = cur
+                    }
+                    lengthModeCombo.selectedItem = CompletionLengthMode.LINE
+                } else if (lengthModeCombo.selectedItem == CompletionLengthMode.LINE) {
+                    lengthModeCombo.selectedItem = lastNonLineLengthMode
+                }
+            } finally {
+                syncingLengthMode = false
+            }
+        }
+        lengthModeCombo.addActionListener {
+            if (syncingLengthMode) return@addActionListener
+            val picked = lengthModeCombo.selectedItem as? CompletionLengthMode ?: return@addActionListener
+            syncingLengthMode = true
+            try {
+                if (picked != CompletionLengthMode.LINE) {
+                    lastNonLineLengthMode = picked
+                    if (!multiLineCheck.isSelected) {
+                        multiLineCheck.isSelected = true
+                    }
+                }
+            } finally {
+                syncingLengthMode = false
+            }
+        }
 
         val form = JPanel(GridBagLayout())
         form.border = JBUI.Borders.empty(8)
@@ -223,7 +261,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
             keyChanged ||
             apiBaseField.text.trim() != state.effectiveApiBase() ||
             currentModel != state.effectiveModel() ||
-            selectedLengthMode != CompletionLengthMode.resolve(state.completionLengthMode).value ||
+            selectedLengthMode != state.effectiveCompletionLengthMode().value ||
             selectedThinking != state.effectiveThinkingLevel().value ||
             (maxTokensSpinner.value as Number).toInt() != state.maxTokens ||
             kotlin.math.abs((temperatureSpinner.value as Number).toDouble() - state.temperature.toDouble()) > 1e-4 ||
@@ -239,17 +277,29 @@ class DsSettingsConfigurable : SearchableConfigurable {
     override fun apply() {
         val service = DsSettingsService.getInstance()
         val state = service.state
+        val oldApiBase = state.effectiveApiBase()
+        val oldModel = state.effectiveModel()
+        val oldTemperature = state.temperature
+        val oldMaxTokens = state.maxTokens
+        val oldLengthMode = state.effectiveCompletionLengthMode()
+
+        val selectedLengthMode = (lengthModeCombo.selectedItem as? CompletionLengthMode) ?: CompletionLengthMode.SMART
+        val finalMultiLine = if (selectedLengthMode != CompletionLengthMode.LINE) true else multiLineCheck.isSelected
+        val normalizedApiBase = apiBaseField.text.trim().ifEmpty { DsConstants.DEFAULT_FIM_URL }
+        val normalizedModel = currentModelText().ifEmpty { DsConstants.DEFAULT_MODEL }
+        val normalizedDisabledLangs = disabledLanguagesField.text.trim()
+
         state.enabled = enabledCheck.isSelected
         state.preferIdeLookupOnTab = preferIdeLookupCheck.isSelected
-        state.multiLine = multiLineCheck.isSelected
+        state.multiLine = finalMultiLine
         state.commentToCode = commentToCodeCheck.isSelected
         state.enableJavaPsiContext = javaPsiContextCheck.isSelected
         state.replacePartialWord = replacePartialWordCheck.isSelected
         state.skipInString = skipInStringCheck.isSelected
 
-        state.apiBase = apiBaseField.text.trim().ifEmpty { DsConstants.DEFAULT_FIM_URL }
-        state.model = currentModelText().ifEmpty { DsConstants.DEFAULT_MODEL }
-        state.completionLengthMode = (lengthModeCombo.selectedItem as? CompletionLengthMode)?.value ?: "smart"
+        state.apiBase = normalizedApiBase
+        state.model = normalizedModel
+        state.completionLengthMode = selectedLengthMode.value
         state.chatThinking = (thinkingCombo.selectedItem as? ThinkingLevel)?.value ?: "fast"
         state.maxTokens = (maxTokensSpinner.value as Number).toInt()
         state.temperature = (temperatureSpinner.value as Number).toFloat()
@@ -259,31 +309,84 @@ class DsSettingsConfigurable : SearchableConfigurable {
         state.maxPrefixChars = (maxPrefixCharsSpinner.value as Number).toInt()
         state.maxSuffixChars = (maxSuffixCharsSpinner.value as Number).toInt()
         state.wholeFileMaxChars = (wholeFileMaxCharsSpinner.value as Number).toInt()
-        state.disabledLanguages = disabledLanguagesField.text.trim()
+        state.disabledLanguages = normalizedDisabledLangs
+
+        // Normalize blank/untrimmed inputs back into UI controls so isModified() becomes false immediately.
+        if (multiLineCheck.isSelected != finalMultiLine) {
+            syncingLengthMode = true
+            try {
+                multiLineCheck.isSelected = finalMultiLine
+            } finally {
+                syncingLengthMode = false
+            }
+        }
+        if (apiBaseField.text != normalizedApiBase) {
+            apiBaseField.text = normalizedApiBase
+        }
+        if (disabledLanguagesField.text != normalizedDisabledLangs) {
+            disabledLanguagesField.text = normalizedDisabledLangs
+        }
 
         if (apiKeyModifiedByUser.get()) {
             val enteredKey = String(apiKeyField.password).trim()
             DsCredentialStore.saveApiKey(enteredKey)
-            loadedSafeKey = enteredKey
+            if (enteredKey.isEmpty()) {
+                state.apiKeyFallback = ""
+            }
+            setPasswordTextSilently(enteredKey)
             apiKeyModifiedByUser.set(false)
         }
 
-        DsRuntimeService.getInstance().notifyStatusChanged()
+        val runtime = DsRuntimeService.getInstance()
+        if (stagedRemoteModelsBase == normalizedApiBase && stagedRemoteModels.isNotEmpty()) {
+            runtime.setRemoteModels(normalizedApiBase, stagedRemoteModels)
+        } else if (normalizedApiBase != oldApiBase && runtime.getRemoteModelsForBase(normalizedApiBase).isEmpty()) {
+            runtime.clearRemoteModels()
+        }
+        if (currentModelText() != normalizedModel || normalizedApiBase != oldApiBase) {
+            populateModelCombo(normalizedModel, normalizedApiBase)
+        }
+
+        if (normalizedApiBase != oldApiBase ||
+            normalizedModel != oldModel ||
+            kotlin.math.abs(state.temperature - oldTemperature) > 1e-4f ||
+            state.maxTokens != oldMaxTokens ||
+            state.effectiveCompletionLengthMode() != oldLengthMode
+        ) {
+            runtime.cache.clear()
+        }
+
+        runtime.notifyStatusChanged()
     }
 
     override fun reset() {
         val state = DsSettingsService.getInstance().state
+        stagedRemoteModelsBase = ""
+        stagedRemoteModels = emptyList()
+        fetchModelsBtn.isEnabled = true
+        testConnectionBtn.isEnabled = true
+
         enabledCheck.isSelected = state.enabled
         preferIdeLookupCheck.isSelected = state.preferIdeLookupOnTab
-        multiLineCheck.isSelected = state.multiLine
         commentToCodeCheck.isSelected = state.commentToCode
         javaPsiContextCheck.isSelected = state.enableJavaPsiContext
         replacePartialWordCheck.isSelected = state.replacePartialWord
         skipInStringCheck.isSelected = state.skipInString
 
-        apiBaseField.text = state.effectiveApiBase()
-        populateModelCombo(state.effectiveModel())
-        lengthModeCombo.selectedItem = CompletionLengthMode.resolve(state.completionLengthMode)
+        val effectiveApiBase = state.effectiveApiBase()
+        apiBaseField.text = effectiveApiBase
+        populateModelCombo(state.effectiveModel(), effectiveApiBase)
+
+        val effectiveLengthMode = state.effectiveCompletionLengthMode()
+        lastNonLineLengthMode = CompletionLengthMode.resolve(state.completionLengthMode)
+            .takeIf { it != CompletionLengthMode.LINE } ?: CompletionLengthMode.SMART
+        syncingLengthMode = true
+        try {
+            multiLineCheck.isSelected = state.multiLine
+            lengthModeCombo.selectedItem = effectiveLengthMode
+        } finally {
+            syncingLengthMode = false
+        }
         thinkingCombo.selectedItem = state.effectiveThinkingLevel()
 
         maxTokensSpinner.value = state.maxTokens.coerceIn(16, 4096)
@@ -296,24 +399,42 @@ class DsSettingsConfigurable : SearchableConfigurable {
         wholeFileMaxCharsSpinner.value = state.wholeFileMaxChars.coerceIn(4000, 64000)
         disabledLanguagesField.text = state.disabledLanguages ?: ""
 
-        setPasswordTextSilently(DsCredentialStore.getCachedSafeKey() ?: state.apiKeyFallback ?: "")
+        val cachedKey = DsCredentialStore.getCachedSafeKey()?.takeIf { it.isNotEmpty() }
+            ?: state.apiKeyFallback.orEmpty()
+        setPasswordTextSilently(cachedKey)
         apiKeyModifiedByUser.set(false)
         actionStatusLabel.text = ""
 
         if (!DsCredentialStore.isSafeLoaded()) {
+            val expectedPanel = rootPanel
+            val modality = currentUiModality()
             DsCredentialStore.warmUpAsync {
-                val safeVal = DsCredentialStore.getCachedSafeKey().orEmpty()
-                ApplicationManager.getApplication()?.invokeLater {
-                    if (!apiKeyModifiedByUser.get() && rootPanel != null) {
-                        setPasswordTextSilently(safeVal)
-                    }
-                }
+                val safeVal = DsCredentialStore.getCachedSafeKey()?.takeIf { it.isNotEmpty() }
+                    ?: DsSettingsService.getInstanceOrNull()?.state?.apiKeyFallback.orEmpty()
+                ApplicationManager.getApplication()?.invokeLater(
+                    {
+                        if (rootPanel == null || rootPanel !== expectedPanel) return@invokeLater
+                        if (!apiKeyModifiedByUser.get()) {
+                            setPasswordTextSilently(safeVal)
+                        }
+                    },
+                    modality,
+                )
             }
         }
     }
 
     override fun disposeUIResources() {
         rootPanel = null
+    }
+
+    private fun currentUiModality(): ModalityState {
+        val panel = rootPanel
+        return if (panel != null && panel.isShowing) {
+            ModalityState.stateForComponent(panel)
+        } else {
+            ModalityState.any()
+        }
     }
 
     private fun setPasswordTextSilently(value: String) {
@@ -332,12 +453,17 @@ class DsSettingsConfigurable : SearchableConfigurable {
         return (modelCombo.selectedItem?.toString() ?: "").trim()
     }
 
-    private fun populateModelCombo(selectedModel: String) {
+    private fun populateModelCombo(selectedModel: String, apiBase: String) {
         val ids = linkedSetOf<String>()
         for (opt in DsConstants.availableModels) {
             ids.add(opt.value)
         }
-        for (remote in DsRuntimeService.getInstance().remoteModels) {
+        val remoteList = if (stagedRemoteModelsBase == apiBase && stagedRemoteModels.isNotEmpty()) {
+            stagedRemoteModels
+        } else {
+            DsRuntimeService.getInstance().getRemoteModelsForBase(apiBase)
+        }
+        for (remote in remoteList) {
             if (remote.id.isNotBlank()) ids.add(remote.id)
         }
         if (selectedModel.isNotBlank()) {
@@ -355,6 +481,8 @@ class DsSettingsConfigurable : SearchableConfigurable {
     }
 
     private fun runFetchModels() {
+        val expectedPanel = rootPanel ?: return
+        val modality = currentUiModality()
         val apiBase = apiBaseField.text.trim().ifEmpty { DsConstants.DEFAULT_FIM_URL }
         fetchModelsBtn.isEnabled = false
         actionStatusLabel.text = "正在从 /v1/models 拉取可用模型..."
@@ -363,22 +491,28 @@ class DsSettingsConfigurable : SearchableConfigurable {
             val apiKey = resolveEffectiveUiApiKey()
             val runtime = DsRuntimeService.getInstance()
             val fetched = runtime.transport.fetchRemoteModels(apiBase, apiKey)
-            ApplicationManager.getApplication()?.invokeLater {
-                fetchModelsBtn.isEnabled = true
-                if (fetched.isEmpty()) {
-                    actionStatusLabel.text = "未拉取到模型，请检查 API Base 与 API Key"
-                } else {
-                    runtime.remoteModels.clear()
-                    runtime.remoteModels.addAll(fetched)
-                    val cur = currentModelText().ifEmpty { DsConstants.DEFAULT_MODEL }
-                    populateModelCombo(cur)
-                    actionStatusLabel.text = "已拉取 ${fetched.size} 个可用模型"
-                }
-            }
+            ApplicationManager.getApplication()?.invokeLater(
+                {
+                    if (rootPanel == null || rootPanel !== expectedPanel) return@invokeLater
+                    fetchModelsBtn.isEnabled = true
+                    if (fetched.isEmpty()) {
+                        actionStatusLabel.text = "未拉取到模型，请检查 API Base 与 API Key"
+                    } else {
+                        stagedRemoteModelsBase = apiBase
+                        stagedRemoteModels = fetched
+                        val cur = currentModelText().ifEmpty { DsConstants.DEFAULT_MODEL }
+                        populateModelCombo(cur, apiBase)
+                        actionStatusLabel.text = "已拉取 ${fetched.size} 个可用模型 (点击 Apply/OK 生效)"
+                    }
+                },
+                modality,
+            )
         }
     }
 
     private fun runTestConnection() {
+        val expectedPanel = rootPanel ?: return
+        val modality = currentUiModality()
         val apiBase = apiBaseField.text.trim().ifEmpty { DsConstants.DEFAULT_FIM_URL }
         val model = currentModelText().ifEmpty { DsConstants.DEFAULT_MODEL }
         val timeoutMs = (timeoutSpinner.value as Number).toInt().coerceIn(2000, 30000)
@@ -389,15 +523,19 @@ class DsSettingsConfigurable : SearchableConfigurable {
         AppExecutorUtil.getAppExecutorService().execute {
             val apiKey = resolveEffectiveUiApiKey()
             if (apiKey.isEmpty()) {
-                ApplicationManager.getApplication()?.invokeLater {
-                    testConnectionBtn.isEnabled = true
-                    actionStatusLabel.text = "测试失败: 未配置 API Key"
-                }
+                ApplicationManager.getApplication()?.invokeLater(
+                    {
+                        if (rootPanel == null || rootPanel !== expectedPanel) return@invokeLater
+                        testConnectionBtn.isEnabled = true
+                        actionStatusLabel.text = "测试失败: 未配置 API Key"
+                    },
+                    modality,
+                )
                 return@execute
             }
 
             val startMs = System.currentTimeMillis()
-            val testTransport = DeepSeekTransport()
+            val testTransport = DsRuntimeService.getInstance().transport
             val cfg = TransportConfig(
                 apiBase = apiBase,
                 apiKey = apiKey,
@@ -419,11 +557,11 @@ class DsSettingsConfigurable : SearchableConfigurable {
                     disableStop = true,
                 )
                 val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
-                val ttft = testTransport.telemetry.snapshot().lastTtftMs
+                val snap = testTransport.telemetry.snapshot()
                 if (reply == null) {
                     "连接已取消"
-                } else if (ttft > 0L) {
-                    "连接成功 (首字 ${ttft}ms, 总耗时 ${elapsed}ms)"
+                } else if (snap.hasTtftSample && reply.isNotEmpty()) {
+                    "连接成功 (首字 ${snap.lastTtftMs}ms, 总耗时 ${elapsed}ms)"
                 } else {
                     "连接成功 (耗时 ${elapsed}ms)"
                 }
@@ -432,10 +570,14 @@ class DsSettingsConfigurable : SearchableConfigurable {
                 "连接失败: $msg"
             }
 
-            ApplicationManager.getApplication()?.invokeLater {
-                testConnectionBtn.isEnabled = true
-                actionStatusLabel.text = statusMessage
-            }
+            ApplicationManager.getApplication()?.invokeLater(
+                {
+                    if (rootPanel == null || rootPanel !== expectedPanel) return@invokeLater
+                    testConnectionBtn.isEnabled = true
+                    actionStatusLabel.text = statusMessage
+                },
+                modality,
+            )
         }
     }
 }

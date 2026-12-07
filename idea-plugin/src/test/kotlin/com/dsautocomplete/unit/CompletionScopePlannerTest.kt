@@ -377,4 +377,219 @@ class CompletionScopePlannerTest {
         assertNotNull(stopped)
         assertTrue(stopped!!.contains("}"))
     }
+
+    @Test
+    fun typeContainerAndSwitchHeaderRejectFalsePositivesAndSupportMultiline() {
+        val falsePositiveCases = listOf(
+            Triple("class A {\n    void f() {\n        if (x.getClass() == Foo.class) {\n            §\n        }\n    }\n}", "A.java", "java"),
+            Triple("class A {\n    fun f(x: Any) {\n        if (x::class == String::class) {\n            §\n        }\n    }\n}", "A.kt", "kotlin"),
+            Triple("class A {\n    void f(User record) {\n        if (record != null) {\n            §\n        }\n    }\n}", "A.java", "java"),
+            Triple("fn f(mod_v: i32) {\n    if x % mod == 0 {\n        §\n    }\n}", "a.rs", "rust"),
+            Triple("fn f(mod: &str) {\n    §\n}", "a.rs", "rust"),
+            Triple("class A {\n    void f(Object object) {\n        synchronized (object) {\n            §\n        }\n    }\n}", "A.java", "java"),
+            Triple("function render() {\n    const props = { class: \"btn\",§ };\n}", "a.ts", "typescript"),
+            Triple("class A {\n    void f(boolean ok) {\n        if (ok) { // object check\n            §\n        }\n    }\n}", "A.java", "java"),
+            Triple("class Foo { void bar() { § } }", "Foo.java", "java"),
+            Triple("fun f(when: Int?) {\n    if (when != null) {\n        §\n    }\n}", "a.kt", "kotlin"),
+            Triple("fn f(match: i32) {\n    if (match > 0) {\n        §\n    }\n}", "a.rs", "rust"),
+        )
+        for ((src, fname, lang) in falsePositiveCases) {
+            val (doc, caret) = docWithCursor(src, fname, lang)
+            val plan = CompletionScopePlanner.plan(doc, caret)
+            assertFalse(
+                plan.singleMemberBlock,
+                "False positive singleMemberBlock for $fname:\n$src",
+            )
+        }
+
+        // Multi-line (>3 lines) class header must still be detected as member container
+        val (multiDoc, multiCaret) = docWithCursor(
+            """
+            @Deprecated
+            public class MultiLineService
+                extends BaseService<String>
+                implements InterfaceA,
+                           InterfaceB,
+                           InterfaceC {
+                §
+            }
+            """.trimIndent(),
+            "MultiLineService.java",
+            "java",
+        )
+        val multiPlan = CompletionScopePlanner.plan(multiDoc, multiCaret)
+        assertEquals(CompletionGranularity.SINGLE_BLOCK, multiPlan.granularity)
+        assertTrue(multiPlan.singleMemberBlock)
+    }
+
+    @Test
+    fun isAnnotationOrMemberSigHandlesDirectivesFieldsCallsAndLocalAnnotations() {
+        val directiveAndCallCases = listOf(
+            Triple("import java.util.§", "A.java", "java"),
+            Triple("package com.acme.§", "A.java", "java"),
+            Triple("from typing import §", "a.py", "python"),
+            Triple("use std::collections::§", "a.rs", "rust"),
+            Triple("using System.Text.§", "A.cs", "csharp"),
+            Triple("#include <vec§", "a.cpp", "cpp"),
+            Triple("class A {\n    private final List<String> §\n}", "A.java", "java"),
+            Triple("class A {\n    val items: List<§\n}", "A.kt", "kotlin"),
+            Triple("print(x.§", "a.py", "python"),
+            Triple("console.log(§", "a.ts", "typescript"),
+            Triple("class A {\n    void f() {\n        @SuppressWarnings(\"all\")§\n    }\n}", "A.java", "java"),
+            Triple("class A {\n    /* unfinished comment §\n}", "A.java", "java"),
+            Triple("class A {\n    * doc bullet §\n}", "A.java", "java"),
+            Triple("\"\"\"docstring §", "a.py", "python"),
+        )
+        for ((src, fname, lang) in directiveAndCallCases) {
+            val (doc, caret) = docWithCursor(src, fname, lang)
+            val plan = CompletionScopePlanner.plan(doc, caret)
+            assertFalse(
+                plan.singleMemberBlock,
+                "Expected non-SINGLE_BLOCK for $fname:\n$src",
+            )
+        }
+
+        val (methodSigDoc, methodSigCaret) = docWithCursor(
+            "public class Svc {\n    public String findById(§\n}",
+            "Svc.java",
+            "java",
+        )
+        val methodPlan = CompletionScopePlanner.plan(methodSigDoc, methodSigCaret)
+        assertEquals(CompletionGranularity.SINGLE_BLOCK, methodPlan.granularity)
+        assertTrue(methodPlan.singleMemberBlock)
+    }
+
+    @Test
+    fun lineModeTightensBlankAndMemberLinesAndAllowsTwoLinesOnlyForContinuations() {
+        val (blankMethodDoc, blankMethodCaret) = docWithCursor(
+            "class A {\n    void f() {\n        §\n    }\n}",
+            "A.java",
+            "java",
+        )
+        val blankMethodPlan = CompletionScopePlanner.plan(blankMethodDoc, blankMethodCaret, mode = CompletionLengthMode.LINE)
+        assertFalse(blankMethodPlan.multiLine)
+        assertEquals(1, blankMethodPlan.maxNonEmptyLines)
+        assertEquals(1, blankMethodPlan.maxStatements)
+        assertFalse(blankMethodPlan.singleMemberBlock)
+
+        val (memberDoc, memberCaret) = docWithCursor(
+            "class A {\n    §\n}",
+            "A.java",
+            "java",
+        )
+        val memberPlan = CompletionScopePlanner.plan(memberDoc, memberCaret, mode = CompletionLengthMode.LINE)
+        assertFalse(memberPlan.multiLine)
+        assertEquals(1, memberPlan.maxNonEmptyLines)
+        assertEquals(1, memberPlan.maxStatements)
+        assertFalse(memberPlan.singleMemberBlock)
+
+        val (contDoc, contCaret) = docWithCursor(
+            "class A {\n    void f(List<String> xs) {\n        xs.§\n    }\n}",
+            "A.java",
+            "java",
+        )
+        val contPlan = CompletionScopePlanner.plan(contDoc, contCaret, mode = CompletionLengthMode.LINE)
+        assertTrue(contPlan.multiLine)
+        assertEquals(2, contPlan.maxNonEmptyLines)
+        assertEquals(1, contPlan.maxStatements)
+        assertFalse(contPlan.singleMemberBlock)
+    }
+
+    @Test
+    fun streamAndPostProcessCuttingFixesAcrossCommentsForHeadersAndPython() {
+        // 1. Batched "a();\nb();" in inline mode cuts at first statement in checkStreamScopeStop
+        val (inlineDoc, inlineCaret) = docWithCursor(
+            "class A {\n    void f() {\n        int y = §\n    }\n}",
+            "A.java",
+            "java",
+        )
+        val inlineCtx = BraceReconciler.analyzeCursorBraceContext(inlineDoc, inlineCaret)
+        val inlinePlan = CompletionScopePlanner.plan(inlineDoc, inlineCaret, inlineCtx)
+        assertEquals(
+            "a();",
+            CompletionScopePlanner.checkStreamScopeStop("a();\nb();", "java", inlineCtx, inlinePlan),
+        )
+
+        // 2. For-header across prefix+stream does NOT prematurely fast-stop at ';'
+        val (forDoc, forCaret) = docWithCursor(
+            "class A {\n    void f(int n) {\n        for (int i = 0; §\n    }\n}",
+            "A.java",
+            "java",
+        )
+        val forCtx = BraceReconciler.analyzeCursorBraceContext(forDoc, forCaret)
+        val forPlan = CompletionScopePlanner.plan(forDoc, forCaret, forCtx)
+        assertNull(CompletionScopePlanner.checkStreamScopeStop("i < n;", "java", forCtx, forPlan))
+
+        // 3. DOUBLE_BLANK_LINE_END does NOT abort on comment/annotation-only buffer
+        val (ovrDoc, ovrCaret) = docWithCursor("class A {\n    §\n}", "A.java", "java")
+        val ovrCtx = BraceReconciler.analyzeCursorBraceContext(ovrDoc, ovrCaret)
+        val ovrPlan = CompletionScopePlanner.plan(ovrDoc, ovrCaret, ovrCtx)
+        assertNull(CompletionScopePlanner.checkStreamScopeStop("@Override\n\n", "java", ovrCtx, ovrPlan))
+
+        // 4. Multi-line JSDoc does NOT count ' */' as completed statement, and '// note' cuts cleanly
+        val (tsDoc, tsCaret) = docWithCursor(
+            "export class Api {\n  §\n}",
+            "api.ts",
+            "typescript",
+        )
+        val tsCtx = BraceReconciler.analyzeCursorBraceContext(tsDoc, tsCaret)
+        val tsPlan = CompletionScopePlanner.plan(tsDoc, tsCaret, tsCtx)
+        val tsTrimmed = CompletionScopePlanner.trimPostProcessedToScope(
+            "/**\n * Compute sum.\n */\n  add(a: number, b: number): number {\n    return a + b;\n  }\n  // next method\n  sub(a: number, b: number): number {\n    return a - b;\n  }",
+            tsDoc,
+            tsCaret,
+            tsCtx,
+            tsPlan,
+        )
+        assertTrue(tsTrimmed.contains("add("), tsTrimmed)
+        assertFalse(tsTrimmed.contains("sub("), tsTrimmed)
+
+        // 5. Incomplete expression followed by // comment does NOT cut at comment
+        val (tsMidDoc, tsMidCaret) = docWithCursor(
+            "function f(a: number, b: number) {\n  const x = a + 1;\n  §\n}",
+            "f.ts",
+            "typescript",
+        )
+        val tsMidCtx = BraceReconciler.analyzeCursorBraceContext(tsMidDoc, tsMidCaret)
+        val tsMidPlan = CompletionScopePlanner.plan(tsMidDoc, tsMidCaret, tsMidCtx)
+        val incompleteCommentTrimmed = CompletionScopePlanner.trimPostProcessedToScope(
+            "const y = a +\n  // adjust\n  b;\n  return x + y;",
+            tsMidDoc,
+            tsMidCaret,
+            tsMidCtx,
+            tsMidPlan,
+        )
+        assertTrue(incompleteCommentTrimmed.contains("b;"), incompleteCommentTrimmed)
+
+        // 6. Python docstring in empty def keeps SINGLE_BLOCK; Python singleMemberBlock cuts second def; SQL is not indent-suite
+        val (pyEmptyDoc, pyEmptyCaret) = docWithCursor(
+            "def solve(x: int) -> int:\n    \"\"\"\n    Docstring.\n    \"\"\"\n    §\n",
+            "solve.py",
+            "python",
+        )
+        val pyEmptyPlan = CompletionScopePlanner.plan(pyEmptyDoc, pyEmptyCaret)
+        assertEquals(CompletionGranularity.SINGLE_BLOCK, pyEmptyPlan.granularity)
+
+        val (pyClassDoc, pyClassCaret) = docWithCursor(
+            "class Calc:\n    @staticmethod\n    §\n",
+            "calc.py",
+            "python",
+        )
+        val pyClassCtx = BraceReconciler.analyzeCursorBraceContext(pyClassDoc, pyClassCaret)
+        val pyClassPlan = CompletionScopePlanner.plan(pyClassDoc, pyClassCaret, pyClassCtx)
+        assertTrue(pyClassPlan.singleMemberBlock)
+        val pyCut = CompletionScopePlanner.trimPostProcessedToScope(
+            "def add(a: int, b: int) -> int:\n        return a + b\n\n    @staticmethod\n    def sub(a: int, b: int) -> int:\n        return a - b",
+            pyClassDoc,
+            pyClassCaret,
+            pyClassCtx,
+            pyClassPlan,
+        )
+        assertTrue(pyCut.contains("def add("), pyCut)
+        assertFalse(pyCut.contains("def sub("), pyCut)
+
+        val (sqlDoc, sqlCaret) = docWithCursor("SELECT id\nFROM users\n§", "q.sql", "sql")
+        val sqlPlan = CompletionScopePlanner.plan(sqlDoc, sqlCaret)
+        assertFalse(sqlPlan.singleMemberBlock)
+    }
 }

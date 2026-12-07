@@ -17,9 +17,13 @@ function hashStr(s) {
   return h.toString(36);
 }
 
-function cacheKey(prefix, suffix, model) {
-  // 缓存 key: prefix 末尾 1500 + suffix 开头 400
-  return model + "|" + hashStr(prefix.slice(-1500)) + "|" + hashStr(suffix.slice(0, 400));
+function cacheKey(prefix, suffix, model, multiLineTag = "", apiBase = "") {
+  // 缓存 key: prefix 末尾 1500 + suffix 开头 400 (按模式与网关隔离)
+  const baseKey = hashStr(prefix.slice(-1500)) + "|" + hashStr(suffix.slice(0, 400));
+  if (!multiLineTag && !apiBase) {
+    return model + "|" + baseKey;
+  }
+  return model + "|" + String(multiLineTag) + "|" + hashStr(String(apiBase)) + "|" + baseKey;
 }
 
 function cacheGet(key) {
@@ -45,6 +49,8 @@ function cacheSet(key, text, meta = null) {
     if (meta.linePrefix !== undefined) entry.linePrefix = meta.linePrefix;
     if (meta.suffixHead !== undefined) entry.suffixHead = meta.suffixHead;
     if (meta.model !== undefined) entry.model = meta.model;
+    if (meta.multiLineTag !== undefined) entry.multiLineTag = meta.multiLineTag;
+    if (meta.apiBase !== undefined) entry.apiBase = meta.apiBase;
   }
   state.cache.delete(key);
   state.cache.set(key, entry);
@@ -60,7 +66,7 @@ function cacheSet(key, text, meta = null) {
  */
 function cacheGetSliding(query) {
   if (!query || typeof query.linePrefix !== "string" || state.cache.size === 0) return null;
-  const { model, uri, line, linePrefix, suffixHead } = query;
+  const { model, uri, line, linePrefix, suffixHead, multiLineTag, apiBase } = query;
   const now = Date.now();
   const entries = Array.from(state.cache.entries());
   for (let i = entries.length - 1; i >= 0; i--) {
@@ -74,6 +80,8 @@ function cacheGetSliding(query) {
     if (entry.model !== model || entry.uri !== uri || entry.line !== line || entry.suffixHead !== suffixHead) {
       continue;
     }
+    if (multiLineTag !== undefined && entry.multiLineTag !== multiLineTag) continue;
+    if (apiBase !== undefined && entry.apiBase !== apiBase) continue;
     if (linePrefix.length <= entry.linePrefix.length || !linePrefix.startsWith(entry.linePrefix)) {
       continue;
     }

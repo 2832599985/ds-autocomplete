@@ -53,6 +53,11 @@ object DsSelectionHelper {
         return editor.document.isWritable
     }
 
+    fun hasNonBlankSelection(editor: Editor?): Boolean {
+        if (editor == null || editor.isDisposed || !editor.selectionModel.hasSelection()) return false
+        return !editor.selectionModel.selectedText.isNullOrBlank()
+    }
+
     fun extractTrimmedSelection(
         editor: Editor,
         psiFile: PsiFile?,
@@ -196,8 +201,11 @@ object DsSelectionHelper {
         if (instruction.isEmpty()) return
 
         val settings = DsSettingsService.getInstance().state
-        val maxTokens = minOf(32000, maxOf(8000, selection.selectedText.length / 2 + 4000))
-        val timeoutMs = maxOf(settings.requestTimeoutMs, 45000)
+        val thinking = settings.effectiveThinkingLevel()
+        val configuredBudget = if (settings.chatMaxTokens > 0) settings.chatMaxTokens else thinking.defaultMaxTokens
+        val sizeFloor = selection.selectedText.length / 2 + 4000
+        val maxTokens = minOf(32000, maxOf(configuredBudget, sizeFloor))
+        val timeoutMs = maxOf(settings.requestTimeoutMs, thinking.minTimeoutMs, 45000)
 
         runTransformTask(
             project = project,
@@ -243,8 +251,11 @@ object DsSelectionHelper {
         isWholeFile: Boolean,
     ) {
         val settings = DsSettingsService.getInstance().state
-        val maxTokens = minOf(32000, maxOf(8000, (selection.selectedText.length * 0.8).toInt() + 4000))
-        val timeoutMs = maxOf(settings.requestTimeoutMs, 60000)
+        val thinking = settings.effectiveThinkingLevel()
+        val configuredBudget = if (settings.chatMaxTokens > 0) settings.chatMaxTokens else thinking.defaultMaxTokens
+        val sizeFloor = (selection.selectedText.length * 0.8).toInt() + 4000
+        val maxTokens = minOf(32000, maxOf(configuredBudget, sizeFloor))
+        val timeoutMs = maxOf(settings.requestTimeoutMs, thinking.minTimeoutMs, 60000)
 
         runTransformTask(
             project = project,
@@ -313,11 +324,12 @@ object DsSelectionHelper {
         val runtime = DsRuntimeService.getInstance()
         val settings = DsSettingsService.getInstance().state
         val releaseTransform = runtime.acquireTransform(selection.uri)
-        runtime.showTransientStatus(transientText)
+        val clearStatus = runtime.showTransientStatus(transientText)
 
         object : Task.Backgroundable(project, taskTitle, true) {
             override fun run(indicator: ProgressIndicator) {
                 indicator.isIndeterminate = true
+                var handedOffToEdt = false
                 try {
                     val apiKey = DsCredentialStore.resolveApiKey(settings.apiKeyFallback)
                     if (apiKey.isEmpty()) {
@@ -353,18 +365,25 @@ object DsSelectionHelper {
                         return
                     }
 
-                    applyReplacementOnEdt(
-                        project = project,
-                        editor = editor,
-                        startOffset = selection.startOffset,
-                        endOffset = selection.endOffset,
-                        expectedOriginalText = selection.selectedText,
-                        replacementText = finalCode,
-                        commandTitle = commandTitle,
-                        successMessage = successMessage,
-                        conflictMessage = conflictMessage,
-                        uri = selection.uri,
-                    )
+                    handedOffToEdt = true
+                    try {
+                        applyReplacementOnEdt(
+                            project = project,
+                            editor = editor,
+                            startOffset = selection.startOffset,
+                            endOffset = selection.endOffset,
+                            expectedOriginalText = selection.selectedText,
+                            replacementText = finalCode,
+                            commandTitle = commandTitle,
+                            successMessage = successMessage,
+                            conflictMessage = conflictMessage,
+                            uri = selection.uri,
+                            onEdtComplete = releaseTransform,
+                        )
+                    } catch (t: Throwable) {
+                        handedOffToEdt = false
+                        throw t
+                    }
                 } catch (t: Throwable) {
                     if (!indicator.isCanceled) {
                         runtime.telemetry.bumpErrors()
@@ -372,8 +391,10 @@ object DsSelectionHelper {
                         DsEditorSupport.notify(project, "执行失败: $msg", NotificationType.ERROR)
                     }
                 } finally {
-                    releaseTransform()
-                    runtime.clearTransientStatus()
+                    if (!handedOffToEdt) {
+                        releaseTransform()
+                    }
+                    clearStatus()
                 }
             }
         }.queue()
@@ -390,40 +411,50 @@ object DsSelectionHelper {
         successMessage: String,
         conflictMessage: String,
         uri: String = "",
+        onEdtComplete: (() -> Unit)? = null,
     ) {
         val normalized = PostProcessor.normalizeForIdeaDocument(replacementText)
-        ApplicationManager.getApplication()?.invokeLater {
-            if (project.isDisposed || editor.isDisposed) return@invokeLater
-            val doc = editor.document
-            if (!doc.isWritable) {
-                DsEditorSupport.notify(project, "当前文档为只读，无法应用修改", NotificationType.WARNING)
-                return@invokeLater
-            }
-            if (startOffset < 0 || endOffset > doc.textLength || startOffset > endOffset) {
-                DsEditorSupport.notify(project, conflictMessage, NotificationType.WARNING)
-                return@invokeLater
-            }
-            val currentText = doc.getText(TextRange(startOffset, endOffset))
-            if (currentText != expectedOriginalText) {
-                DsEditorSupport.notify(project, conflictMessage, NotificationType.WARNING)
-                return@invokeLater
-            }
+        val app = ApplicationManager.getApplication()
+        if (app == null) {
+            onEdtComplete?.invoke()
+            return
+        }
+        app.invokeLater {
+            try {
+                if (project.isDisposed || editor.isDisposed) return@invokeLater
+                val doc = editor.document
+                if (!doc.isWritable) {
+                    DsEditorSupport.notify(project, "当前文档为只读，无法应用修改", NotificationType.WARNING)
+                    return@invokeLater
+                }
+                if (startOffset < 0 || endOffset > doc.textLength || startOffset > endOffset) {
+                    DsEditorSupport.notify(project, conflictMessage, NotificationType.WARNING)
+                    return@invokeLater
+                }
+                val currentText = doc.getText(TextRange(startOffset, endOffset))
+                if (currentText != expectedOriginalText) {
+                    DsEditorSupport.notify(project, conflictMessage, NotificationType.WARNING)
+                    return@invokeLater
+                }
 
-            WriteCommandAction.runWriteCommandAction(
-                project,
-                commandTitle,
-                "com.dsautocomplete",
-                Runnable {
-                    doc.replaceString(startOffset, endOffset, normalized)
-                    editor.selectionModel.removeSelection()
-                    val newCaret = (startOffset + normalized.length).coerceIn(0, doc.textLength)
-                    editor.caretModel.moveToOffset(newCaret)
-                },
-            )
-            if (uri.isNotEmpty()) {
-                DsRuntimeService.getInstance().clearLastSuggestionIfUri(uri)
+                WriteCommandAction.runWriteCommandAction(
+                    project,
+                    commandTitle,
+                    "com.dsautocomplete",
+                    Runnable {
+                        doc.replaceString(startOffset, endOffset, normalized)
+                        editor.selectionModel.removeSelection()
+                        val newCaret = (startOffset + normalized.length).coerceIn(0, doc.textLength)
+                        editor.caretModel.moveToOffset(newCaret)
+                    },
+                )
+                if (uri.isNotEmpty()) {
+                    DsRuntimeService.getInstance().clearLastSuggestionIfUri(uri)
+                }
+                DsEditorSupport.notify(project, successMessage, NotificationType.INFORMATION)
+            } finally {
+                onEdtComplete?.invoke()
             }
-            DsEditorSupport.notify(project, successMessage, NotificationType.INFORMATION)
         }
     }
 }

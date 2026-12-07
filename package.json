@@ -65,7 +65,7 @@
         },
         "dsAutocomplete.model": {
           "type": "string",
-          "default": "deepseek-v4-flash",
+          "default": "deepseek-v4.1-flash",
           "examples": [
             "deepseek-v4.1-flash",
             "deepseek-v4-flash",
@@ -307,7 +307,7 @@
         "command": "dsAutocomplete.nextEdit",
         "key": "ctrl+alt+e",
         "mac": "ctrl+alt+e",
-        "when": "editorTextFocus"
+        "when": "editorTextFocus && !editorReadonly"
       },
       {
         "command": "dsAutocomplete.inlineEdit",
