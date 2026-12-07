@@ -810,6 +810,7 @@ function parsePreviewUriParams(uri) {
 
 function clearInlinePreview(docUri) {
   if (!docUri) return false;
+  if (state.activePreviewUris) state.activePreviewUris.delete(docUri);
   const existing = activePreviews.get(docUri);
   if (!existing) return false;
   activePreviews.delete(docUri);
@@ -822,6 +823,7 @@ function clearInlinePreview(docUri) {
 function clearAllInlinePreviews() {
   const prevEntries = Array.from(activePreviews.values());
   activePreviews.clear();
+  if (state.activePreviewUris) state.activePreviewUris.clear();
   clearDecorationsForUri(null);
   for (const dec of [removedLineDeco, addedAnchorDeco, summaryLineDeco]) {
     if (dec && typeof dec.dispose === "function") {
@@ -926,6 +928,7 @@ function showInlineDiffPreview(opts) {
   };
 
   activePreviews.set(docUri, session);
+  if (state.activePreviewUris) state.activePreviewUris.add(docUri);
   applySessionDecorations(session);
   firePreviewEmitters(session);
   updatePreviewContextKey();
@@ -1073,7 +1076,14 @@ function makeCodeLens(range, commandObj) {
   return { range, command: commandObj, isResolved: true };
 }
 
+function installClearInlinePreviewHook() {
+  state.clearInlinePreviewHook = (docUri) =>
+    docUri ? clearInlinePreview(docUri) : clearAllInlinePreviews();
+}
+installClearInlinePreviewHook();
+
 function registerInlineDiffPreviewFeatures(context, selectors) {
+  installClearInlinePreviewHook();
   clearAllInlinePreviews();
 
   if (typeof vscode.EventEmitter === "function") {

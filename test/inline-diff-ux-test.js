@@ -249,6 +249,7 @@ class FakeEditor {
 }
 
 const commandHandlers = {};
+let capturedInlineProvider = null;
 let codeLensRegs = [];
 let contentProviders = new Map();
 let docChangeListeners = [];
@@ -323,7 +324,10 @@ const mockVscode = {
     fs: { isWritableFileSystem: () => true },
   },
   languages: {
-    registerInlineCompletionItemProvider: () => ({ dispose() {} }),
+    registerInlineCompletionItemProvider: (_sel, provider) => {
+      capturedInlineProvider = provider;
+      return { dispose() {} };
+    },
     registerCodeActionsProvider: () => ({ dispose() {} }),
     registerHoverProvider: () => ({ dispose() {} }),
     registerCodeLensProvider: (sel, provider) => {
@@ -395,6 +399,11 @@ Module.prototype.require = function (id) {
 const ext = origRequire.call(module, path.join(ROOT, "extension.js"));
 const previewMod = origRequire.call(module, path.join(ROOT, "src", "inlineDiffPreview.js"));
 const transformMod = origRequire.call(module, path.join(ROOT, "src", "inlineTransform.js"));
+const { state } = origRequire.call(module, path.join(ROOT, "src", "state.js"));
+const { formatCrossFileDiffHistories } = origRequire.call(module, path.join(ROOT, "src", "contextEngine.js"));
+const nextEditMod = origRequire.call(module, path.join(ROOT, "src", "nextEdit.js"));
+const transportMod = origRequire.call(module, path.join(ROOT, "src", "transport.js"));
+const fs = require("fs");
 
 let server = null;
 let serverRequests = [];
@@ -982,6 +991,195 @@ test(S3, "D3-06", "pure insertion preview, selectHunks cancel vs empty pick, and
   previewMod.clearAllInlinePreviews();
   assert.strictEqual(previewMod.getActiveInlinePreview(doc.uri.toString()), null);
   assert.strictEqual(contextKeys["dsAutocomplete.inlinePreviewActive"], false);
+});
+
+test(S3, "D3-07", "partial hunk accept records exact changed hunk diff trajectory without duplicate user edit and feeds Auto-NES", async () => {
+  resetAll({ inlineEditPreview: true, cursorPrediction: true });
+  state.recentEdits = [];
+  nextEditMod.clearActiveNes();
+
+  const origLines = [
+    "public class OrderService {",
+    "    private final Repo repo;",
+    "    public OrderService(Repo repo) { this.repo = repo; }",
+    "    public void first() {",
+    "        int alpha = 1;",
+    "    }",
+    "    public void second() {",
+    "        int beta = 2;",
+    "    }",
+    "}",
+  ];
+  const propLines = [
+    "public class OrderService {",
+    "    private final Repo repo;",
+    "    public OrderService(Repo repo) { this.repo = repo; }",
+    "    public void first() {",
+    "        int alpha = 100;",
+    "    }",
+    "    public void second() {",
+    "        int beta = 200;",
+    "    }",
+    "}",
+  ];
+  const doc = new FakeDocument(origLines.join("\n"), "java", { name: "OrderService.java" });
+  const ed = new FakeEditor(doc, new Selection(new Position(0, 0), new Position(9, 1)));
+  // Simulate real VS Code TextEditor.edit firing onDidChangeTextDocument synchronously while partialAcceptInFlight=true
+  const baseEdit = ed.edit.bind(ed);
+  ed.edit = async (cb) => {
+    const prevText = doc.text;
+    const ok = await baseEdit(cb);
+    for (const fn of docChangeListeners) {
+      fn({
+        document: doc,
+        contentChanges: [
+          {
+            range: new Range(new Position(0, 0), new Position(9, 1)),
+            rangeLength: prevText.length,
+            text: doc.text,
+          },
+        ],
+      });
+    }
+    return ok;
+  };
+  setActiveEditor(ed);
+
+  enqueueChatSSE([propLines.join("\n")]);
+  await commandHandlers["dsAutocomplete.inlineEdit"]("scale constants");
+  assert.strictEqual(contextKeys["dsAutocomplete.inlinePreviewActive"], true);
+
+  // Pick ONLY hunk #1 (line 7: int beta = 2 -> int beta = 200), skipping hunk #0 (line 4)
+  showQuickPickHandler = (items) => {
+    assert.strictEqual(items.length, 2);
+    return [items[1]];
+  };
+  await commandHandlers["dsAutocomplete.selectHunksInlinePreview"]();
+  assert.strictEqual(contextKeys["dsAutocomplete.inlinePreviewActive"], false);
+
+  // Only 1 ai_transform entry (no spurious "user" entry), anchored at exact hunk line 7!
+  assert.strictEqual(state.recentEdits.length, 1);
+  assert.strictEqual(state.recentEdits[0].source, "ai_transform");
+  assert.strictEqual(state.recentEdits[0].line, 7);
+  assert.strictEqual(state.recentEdits[0].oldText, "int beta = 2;");
+  assert.strictEqual(state.recentEdits[0].text, "int beta = 200;");
+
+  const diffHist = formatCrossFileDiffHistories(8, 1200);
+  assert(diffHist.includes("OrderService.java:第8行 [AI修改]"));
+  assert(diffHist.includes("- int beta = 2;"));
+  assert(diffHist.includes("+ int beta = 200;"));
+  assert(!diffHist.includes("alpha = 100"));
+
+  // Subsequent Auto-NES prompt receives the exact partial-hunk diff trajectory
+  ed.selection = new Selection(new Position(7, 0), new Position(7, 0));
+  enqueueChatSSE(['{"file":"","old":"","new":"","reason":""}']);
+  await nextEditMod.runAutoNes(ed, "edit_pause");
+  const lastReq = serverRequests[serverRequests.length - 1];
+  assert(lastReq.jsonBody.messages[1].content.includes("- int beta = 2;"));
+  assert(lastReq.jsonBody.messages[1].content.includes("+ int beta = 200;"));
+});
+
+test(S3, "D3-08", "preview suppresses ghost completions, enforces bidirectional NES mutual exclusion, Escape widget guards, and nesApiBase breaker reset", async () => {
+  resetAll({ inlineEditPreview: true });
+  nextEditMod.clearActiveNes();
+
+  const doc = new FakeDocument("int v = 1;\nint w = 2;\n", "java", { name: "Coexist.java" });
+  const ed = new FakeEditor(doc, new Selection(new Position(0, 0), new Position(0, 10)));
+  setActiveEditor(ed);
+
+  // 1. NES active -> opening Inline Diff Preview clears NES
+  nextEditMod.activateNesSession(
+    {
+      phase: nextEditMod.NesPhase.READY_TO_APPLY,
+      uri: doc.uri.toString(),
+      targetDoc: doc,
+      fileName: "Coexist.java",
+      range: new Range(new Position(0, 0), new Position(0, 10)),
+      displayRange: new Range(new Position(0, 0), new Position(0, 10)),
+      oldText: "int v = 1;",
+      newText: "int v = 9;",
+      reason: "sync",
+      version: doc.version,
+      isDelete: false,
+      importSpec: null,
+      createdAt: Date.now(),
+    },
+    ed
+  );
+  assert.strictEqual(contextKeys["dsAutocomplete.nesActive"], true);
+
+  enqueueChatSSE(["int v = 5;"]);
+  await commandHandlers["dsAutocomplete.inlineEdit"]("set 5");
+  assert.strictEqual(contextKeys["dsAutocomplete.inlinePreviewActive"], true);
+  assert.strictEqual(contextKeys["dsAutocomplete.nesActive"], false);
+  assert.strictEqual(state.activeNes, null);
+
+  // 2. While Inline Diff Preview is open (selection cleared by user moving caret), ghost-text completion is suppressed
+  ed.selection = new Selection(new Position(1, 10), new Position(1, 10));
+  const reqBefore = serverRequests.length;
+  assert(capturedInlineProvider, "inline completion provider should be registered");
+  const ghostItems = await capturedInlineProvider.provideInlineCompletionItems(
+    doc,
+    new Position(1, 10),
+    { triggerKind: 0 },
+    makeCancelToken()
+  );
+  assert.deepStrictEqual(ghostItems, []);
+  assert.strictEqual(serverRequests.length, reqBefore);
+
+  // 3. Reverse direction: activating NES while Inline Diff Preview is open dismisses Inline Diff Preview
+  nextEditMod.activateNesSession(
+    {
+      phase: nextEditMod.NesPhase.READY_TO_APPLY,
+      uri: doc.uri.toString(),
+      targetDoc: doc,
+      fileName: "Coexist.java",
+      range: new Range(new Position(1, 0), new Position(1, 10)),
+      displayRange: new Range(new Position(1, 0), new Position(1, 10)),
+      oldText: "int w = 2;",
+      newText: "int w = 8;",
+      reason: "sync2",
+      version: doc.version,
+      isDelete: false,
+      importSpec: null,
+      createdAt: Date.now(),
+    },
+    ed
+  );
+  assert.strictEqual(contextKeys["dsAutocomplete.nesActive"], true);
+  assert.strictEqual(contextKeys["dsAutocomplete.inlinePreviewActive"], false);
+  assert.strictEqual(previewMod.getActiveInlinePreview(doc.uri.toString()), null);
+  nextEditMod.clearActiveNes();
+
+  // 4. package.json Escape keybinding precedence & widget safety guards
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
+  const kbs = pkg.contributes.keybindings;
+  const rejectKb = kbs.find((k) => k.command === "dsAutocomplete.rejectInlinePreview");
+  const escapeInlineKb = kbs.find((k) => k.command === "dsAutocomplete.escapeInline");
+  assert(rejectKb && rejectKb.when.includes("!suggestWidgetVisible"));
+  assert(rejectKb.when.includes("!findWidgetVisible"));
+  assert(rejectKb.when.includes("!parameterHintsVisible"));
+  assert(rejectKb.when.includes("!inSnippetMode"));
+  assert(rejectKb.when.includes("!editorHasMultipleSelections"));
+  assert(escapeInlineKb && escapeInlineKb.when.includes("!dsAutocomplete.inlinePreviewActive"));
+
+  // 5. Changing dsAutocomplete.nesApiBase resets tripped circuit breaker
+  state.circuitBreakers.set("http://127.0.0.1:9999", {
+    apiBase: "http://127.0.0.1:9999",
+    state: "OPEN",
+    consecutiveFailures: 3,
+    backoffStep: 1,
+    openUntil: Date.now() + 60000,
+    cooldownMs: 6000,
+    lastError: "HTTP 503",
+    lastFailureAt: Date.now(),
+    probeInFlight: false,
+  });
+  assert.strictEqual(transportMod.isCircuitOpen("http://127.0.0.1:9999"), true);
+  for (const fn of configListeners) {
+    fn({ affectsConfiguration: (k) => k === "dsAutocomplete.nesApiBase" });
+  }
+  assert.strictEqual(transportMod.isCircuitOpen("http://127.0.0.1:9999"), false);
 });
 
 // ── Runner ───────────────────────────────────────────────────────────────────

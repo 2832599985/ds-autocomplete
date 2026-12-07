@@ -727,6 +727,40 @@ class RecentEditsTracker {
         }
     }
 
+    private data class ChangedDiffSlice(
+        val effectiveLine: Int,
+        val oldSlice: String,
+        val newSlice: String,
+    )
+
+    private fun extractChangedDiffSlice(line: Int, oldText: String, newText: String): ChangedDiffSlice {
+        val oldNorm = oldText.replace("\r\n", "\n").replace('\r', '\n')
+        val newNorm = newText.replace("\r\n", "\n").replace('\r', '\n')
+        if (oldNorm.isEmpty() || newNorm.isEmpty() || oldNorm == newNorm) {
+            return ChangedDiffSlice(effectiveLine = line, oldSlice = oldNorm, newSlice = newNorm)
+        }
+        val oldLines = oldNorm.split('\n')
+        val newLines = newNorm.split('\n')
+        var prefix = 0
+        val maxPrefix = minOf(oldLines.size, newLines.size)
+        while (prefix < maxPrefix && oldLines[prefix] == newLines[prefix]) {
+            prefix++
+        }
+        var suffix = 0
+        val maxSuffix = minOf(oldLines.size - prefix, newLines.size - prefix)
+        while (
+            suffix < maxSuffix &&
+            oldLines[oldLines.size - 1 - suffix] == newLines[newLines.size - 1 - suffix]
+        ) {
+            suffix++
+        }
+        return ChangedDiffSlice(
+            effectiveLine = line + prefix,
+            oldSlice = oldLines.subList(prefix, oldLines.size - suffix).joinToString("\n"),
+            newSlice = newLines.subList(prefix, newLines.size - suffix).joinToString("\n"),
+        )
+    }
+
     fun recordStructuredEdit(
         uri: String,
         fileName: String,
@@ -737,8 +771,10 @@ class RecentEditsTracker {
         source: String = "user",
         nowMs: Long = System.currentTimeMillis(),
     ) {
-        val cleanOld = compactDiffSnippet(oldText)
-        val cleanNew = compactDiffSnippet(newText)
+        val diffSlice = extractChangedDiffSlice(line, oldText, newText)
+        val effectiveLine = diffSlice.effectiveLine
+        val cleanOld = compactDiffSnippet(diffSlice.oldSlice)
+        val cleanNew = compactDiffSnippet(diffSlice.newSlice)
         if (cleanOld.isEmpty() && cleanNew.isEmpty()) return
         val effectiveDelete = isDelete || (cleanNew.isEmpty() && cleanOld.isNotEmpty())
         val resolvedName = fileName.ifBlank {
@@ -748,7 +784,7 @@ class RecentEditsTracker {
             val last = edits.lastOrNull()
             if (last != null &&
                 last.uri == uri &&
-                last.line == line &&
+                last.line == effectiveLine &&
                 !last.isDelete &&
                 !effectiveDelete &&
                 last.source == source
@@ -756,7 +792,7 @@ class RecentEditsTracker {
                 val mergedOld = last.oldText.ifEmpty { cleanOld }
                 edits[edits.lastIndex] = RecentEdit(
                     uri = uri,
-                    line = line,
+                    line = effectiveLine,
                     text = cleanNew,
                     ts = nowMs,
                     fileName = resolvedName,
@@ -768,7 +804,7 @@ class RecentEditsTracker {
                 edits.add(
                     RecentEdit(
                         uri = uri,
-                        line = line,
+                        line = effectiveLine,
                         text = if (effectiveDelete) "- ${cleanOld.ifEmpty { "[deleted]" }}" else cleanNew,
                         ts = nowMs,
                         fileName = resolvedName,

@@ -1938,6 +1938,7 @@ function trackEdit(docOrEvent, changesArg) {
   if (typeof document.lineAt !== "function") return; // mock 部分事件无完整文档
   if (!isEditableCodeDocument(document)) return;
   if (isSensitiveOrIgnoredDocument(document)) return;
+  if (state.partialAcceptInFlight) return;
   const uri = document.uri.toString();
   if (state.activeTransformEditors && state.activeTransformEditors.has(uri)) return;
 
@@ -2003,6 +2004,34 @@ function trackEdit(docOrEvent, changesArg) {
  * Bridges Inline Transform (Ctrl+Alt+K / Optimize / FixBugs) directly into recentEdits
  * so subsequent Tab completions & Auto-NES retain full memory of AI edits.
  */
+function extractChangedDiffLines(startLine, oldText, newText) {
+  const oldNorm = String(oldText || "").replace(/\r\n?/g, "\n");
+  const newNorm = String(newText || "").replace(/\r\n?/g, "\n");
+  const oldLines = oldNorm ? oldNorm.split("\n") : [];
+  const newLines = newNorm ? newNorm.split("\n") : [];
+  if (oldLines.length === 0 || newLines.length === 0 || oldNorm === newNorm) {
+    return { effectiveLine: startLine, oldLines, newLines };
+  }
+  let prefix = 0;
+  const maxPrefix = Math.min(oldLines.length, newLines.length);
+  while (prefix < maxPrefix && oldLines[prefix] === newLines[prefix]) {
+    prefix++;
+  }
+  let suffix = 0;
+  const maxSuffix = Math.min(oldLines.length - prefix, newLines.length - prefix);
+  while (
+    suffix < maxSuffix &&
+    oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+  return {
+    effectiveLine: startLine + prefix,
+    oldLines: oldLines.slice(prefix, oldLines.length - suffix),
+    newLines: newLines.slice(prefix, newLines.length - suffix),
+  };
+}
+
 function recordTransformDiff(document, range, oldText, newText) {
   if (!document || !document.uri || !isEditableCodeDocument(document)) return;
   if (isSensitiveOrIgnoredDocument(document)) return;
@@ -2016,17 +2045,14 @@ function recordTransformDiff(document, range, oldText, newText) {
       : range && range.start && typeof range.start.line === "number"
         ? range.start.line
         : 0;
-  const compactOld = String(oldText || "")
-    .replace(/\r\n?/g, "\n")
-    .split("\n")
+  const { effectiveLine, oldLines, newLines } = extractChangedDiffLines(startLine, oldText, newText);
+  const compactOld = oldLines
     .map((l) => l.trim())
     .filter(Boolean)
     .slice(0, 3)
     .join(" / ")
     .slice(0, 140);
-  const compactNew = String(newText || "")
-    .replace(/\r\n?/g, "\n")
-    .split("\n")
+  const compactNew = newLines
     .map((l) => l.trim())
     .filter(Boolean)
     .slice(0, 3)
@@ -2037,7 +2063,7 @@ function recordTransformDiff(document, range, oldText, newText) {
   state.recentEdits.push({
     uri,
     filename,
-    line: startLine,
+    line: effectiveLine,
     text: compactNew || `[deleted]`,
     oldText: compactOld !== compactNew ? compactOld : "",
     isDelete: !compactNew,

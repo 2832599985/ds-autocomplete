@@ -459,7 +459,7 @@
       {
         "command": "dsAutocomplete.escapeInline",
         "key": "escape",
-        "when": "editorTextFocus && inlineSuggestionVisible && !dsAutocomplete.nesActive && !suggestWidgetVisible && !inSnippetMode && !findWidgetVisible && !parameterHintsVisible && !editorHasMultipleSelections"
+        "when": "editorTextFocus && inlineSuggestionVisible && !dsAutocomplete.nesActive && !dsAutocomplete.inlinePreviewActive && !suggestWidgetVisible && !inSnippetMode && !findWidgetVisible && !parameterHintsVisible && !editorHasMultipleSelections"
       },
       {
         "command": "dsAutocomplete.nextEdit",
@@ -476,7 +476,7 @@
       {
         "command": "dsAutocomplete.rejectInlinePreview",
         "key": "escape",
-        "when": "editorTextFocus && dsAutocomplete.inlinePreviewActive"
+        "when": "editorTextFocus && dsAutocomplete.inlinePreviewActive && !suggestWidgetVisible && !inSnippetMode && !findWidgetVisible && !parameterHintsVisible && !editorHasMultipleSelections"
       }
     ],
     "menus": {

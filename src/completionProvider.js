@@ -1062,7 +1062,11 @@ class DeepSeekCompletionProvider {
       return [];
     }
     const docUri = document.uri && typeof document.uri.toString === "function" ? document.uri.toString() : "";
-    if (docUri && state.activeTransformEditors && state.activeTransformEditors.has(docUri)) {
+    if (
+      docUri &&
+      ((state.activeTransformEditors && state.activeTransformEditors.has(docUri)) ||
+        (state.activePreviewUris && state.activePreviewUris.has(docUri)))
+    ) {
       return [];
     }
 
@@ -2535,7 +2539,12 @@ function registerCompletionFeature(context, selectors) {
       const doc = editor.document;
       if (!isEditableCodeDocument(doc) || isSensitiveOrIgnoredDocument(doc)) return;
       const docUri = doc.uri.toString();
-      if (state.activeTransformEditors && state.activeTransformEditors.has(docUri)) return;
+      if (
+        (state.activeTransformEditors && state.activeTransformEditors.has(docUri)) ||
+        (state.activePreviewUris && state.activePreviewUris.has(docUri))
+      ) {
+        return;
+      }
       const disabled = cfg.get("disabledLanguages") || [];
       if (disabled.includes(doc.languageId) || !isLanguageAllowedByDynamicSetting(doc.languageId)) return;
       if (cfg.get("tabInPeek") === false && isPeekViewEditor(editor, doc)) return;

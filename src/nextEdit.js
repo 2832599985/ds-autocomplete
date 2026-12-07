@@ -730,6 +730,16 @@ function parseNesPredictionPayload(raw, editableRegionOld = "") {
 // ── NES Session Activation, Tab Accept/Jump, and Esc Dismiss ───────────
 
 function activateNesSession(session, editor = null) {
+  if (typeof state.clearInlinePreviewHook === "function") {
+    const activeUri =
+      editor && editor.document && editor.document.uri ? editor.document.uri.toString() : "";
+    try {
+      if (activeUri) state.clearInlinePreviewHook(activeUri);
+      if (session && session.uri && session.uri !== activeUri) {
+        state.clearInlinePreviewHook(session.uri);
+      }
+    } catch {}
+  }
   clearActiveNes({ keepTimer: true, keepStatus: true });
   state.activeNes = session;
   statBump("nesShown");

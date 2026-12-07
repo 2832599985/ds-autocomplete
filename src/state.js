@@ -139,10 +139,12 @@ const state = {
   hoverProviderActive: false,
   activeHintTarget: null,
   inlinePreviewActive: false,
+  activePreviewUris: new Set(),
 
-  // Hooks populated by inlineTransform.js / nextEdit.js so ui.js does not require them (acyclic DAG)
+  // Hooks populated by inlineTransform.js / inlineDiffPreview.js / nextEdit.js so ui.js does not require them (acyclic DAG)
   refreshSelectionHintIfActive: null,
   clearActiveNesHook: null,
+  clearInlinePreviewHook: null,
 };
 
 function disposeSingleSlot(slot) {
@@ -277,8 +279,10 @@ function resetTransientState() {
   state.hoverProviderActive = false;
   state.activeHintTarget = null;
   state.inlinePreviewActive = false;
+  if (state.activePreviewUris) state.activePreviewUris.clear();
   state.refreshSelectionHintIfActive = null;
   state.clearActiveNesHook = null;
+  state.clearInlinePreviewHook = null;
 }
 
 module.exports = {

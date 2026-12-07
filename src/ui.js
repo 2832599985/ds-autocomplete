@@ -565,9 +565,14 @@ function registerUiCommands(context, secretInitPromise = null) {
         state.pendingRemainder = null;
         state.recentSuggestions = [];
       }
-      if (e.affectsConfiguration("dsAutocomplete.apiBase")) {
-        state.remoteModels = [];
-        state.remoteModelsApiBase = "";
+      if (
+        e.affectsConfiguration("dsAutocomplete.apiBase") ||
+        e.affectsConfiguration("dsAutocomplete.nesApiBase")
+      ) {
+        if (e.affectsConfiguration("dsAutocomplete.apiBase")) {
+          state.remoteModels = [];
+          state.remoteModelsApiBase = "";
+        }
         resetCircuitBreaker();
         updateStatusBarModel();
       }

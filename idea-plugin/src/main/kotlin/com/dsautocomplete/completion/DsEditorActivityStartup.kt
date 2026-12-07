@@ -1,5 +1,6 @@
 package com.dsautocomplete.completion
 
+import com.dsautocomplete.actions.DsInlineDiffPreview
 import com.dsautocomplete.core.postprocess.PostProcessor
 import com.dsautocomplete.core.privacy.DsIgnoreFilter
 import com.dsautocomplete.settings.DsCredentialStore
@@ -558,6 +559,7 @@ class DsEditorActivityStartup : ProjectActivity {
             if (editor.editorKind != EditorKind.MAIN_EDITOR && editor.editorKind != EditorKind.UNTYPED) return
             if (editor.caretModel.caretCount > 1 || editor.selectionModel.hasSelection()) return
             if (DsNesService.hasActiveNesForEditor(editor)) return
+            if (DsInlineDiffPreview.hasActivePreview(editor)) return
             if (DsNesService.isInlineGhostDisplaying(editor)) return
 
             val project = resolveProjectForEditor(editor) ?: return
@@ -621,6 +623,9 @@ class DsEditorActivityStartup : ProjectActivity {
             return
         }
         if (activeEditor.caretModel.caretCount > 1 || DsNesService.hasActiveNesForEditor(activeEditor)) {
+            return
+        }
+        if (DsInlineDiffPreview.hasActivePreview(activeEditor)) {
             return
         }
         if (DsNesService.isInlineGhostDisplaying(activeEditor)) {

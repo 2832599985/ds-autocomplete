@@ -3,9 +3,16 @@ package com.dsautocomplete.unit
 import com.dsautocomplete.actions.CommentStyleDetector
 import com.dsautocomplete.actions.DsInlineDiffPreview
 import com.dsautocomplete.actions.DsSelectionHelper
+import com.dsautocomplete.completion.DsNesService
+import com.dsautocomplete.core.cache.RecentEditsTracker
+import com.dsautocomplete.core.transport.CircuitState
+import com.dsautocomplete.core.transport.DeepSeekTransport
 import com.dsautocomplete.core.transport.MiniJson
+import com.dsautocomplete.core.transport.RequestChannel
 import com.dsautocomplete.core.transport.TransportConfig
 import com.dsautocomplete.settings.DsRuntimeService
+import com.dsautocomplete.settings.DsSettingsConfigurable
+import com.dsautocomplete.settings.DsSettingsState
 import com.intellij.openapi.application.Application
 import com.intellij.openapi.progress.util.AbstractProgressIndicatorBase
 import com.sun.net.httpserver.HttpExchange
@@ -415,6 +422,141 @@ class InlineDiffAndCommentStyleTest {
         for (p in existing) {
             val content = Files.readString(p, StandardCharsets.UTF_8)
             assertFalse(emojiRe.containsMatchIn(content), "Unexpected emoji in $p")
+        }
+    }
+
+    @Test
+    fun partialHunkAcceptRecordsExactChangedHunkTrajectoryForAutoNes() {
+        val orig = listOf(
+            "public class OrderService {",
+            "    private final Repo repo;",
+            "    public OrderService(Repo repo) { this.repo = repo; }",
+            "    public void first() {",
+            "        int alpha = 1;",
+            "    }",
+            "    public void second() {",
+            "        int beta = 2;",
+            "    }",
+            "}",
+        ).joinToString("\n")
+        val proposed = listOf(
+            "public class OrderService {",
+            "    private final Repo repo;",
+            "    public OrderService(Repo repo) { this.repo = repo; }",
+            "    public void first() {",
+            "        int alpha = 100;",
+            "    }",
+            "    public void second() {",
+            "        int beta = 200;",
+            "    }",
+            "}",
+        ).joinToString("\n")
+
+        val diff = DsInlineDiffPreview.computeLineDiffHunks(orig, proposed)
+        assertEquals(2, diff.hunks.size)
+
+        // Accept ONLY hunk #1 (line 7: int beta = 2 -> int beta = 200), keeping lines 0..6 unchanged
+        val partialReplacement = DsInlineDiffPreview.applySelectedHunks(orig, proposed, setOf(diff.hunks[1].id))
+        val tracker = RecentEditsTracker()
+        tracker.recordStructuredEdit(
+            uri = "file:///workspace/OrderService.java",
+            fileName = "OrderService.java",
+            line = 0,
+            oldText = orig,
+            newText = partialReplacement,
+            isDelete = false,
+            source = "ai_transform",
+            nowMs = 1_000L,
+        )
+
+        val recorded = tracker.getAllRecent(nowMs = 1_500L)
+        assertEquals(1, recorded.size)
+        assertEquals(7, recorded[0].line)
+        assertEquals("int beta = 2;", recorded[0].oldText)
+        assertEquals("int beta = 200;", recorded[0].text)
+        assertFalse(recorded[0].isDelete)
+
+        val diffHistories = tracker.formatCrossFileDiffHistories(nowMs = 1_500L)
+        assertTrue(diffHistories.contains("OrderService.java:第8行 [AI修改]"), diffHistories)
+        assertTrue(diffHistories.contains("- int beta = 2;"), diffHistories)
+        assertTrue(diffHistories.contains("+ int beta = 200;"), diffHistories)
+        assertFalse(diffHistories.contains("alpha = 100"), diffHistories)
+
+        val prompt = DeepSeekTransport.buildAutoNesPrompts(
+            fileName = "OrderService.java",
+            documentText = partialReplacement,
+            caretLine = 7,
+            diffHistories = diffHistories,
+            promptFormat = "json",
+            triggerSource = "edit_pause",
+        )
+        assertTrue(prompt.userMsg.contains("- int beta = 2;"))
+        assertTrue(prompt.userMsg.contains("+ int beta = 200;"))
+
+        // Pure middle-line deletion hunk inside a multi-line selection marks effectiveDelete=true at exact deleted line
+        val withMiddleDeleted = orig.lines().filterIndexed { idx, _ -> idx != 7 }.joinToString("\n")
+        tracker.recordStructuredEdit(
+            uri = "file:///workspace/OrderService.java",
+            fileName = "OrderService.java",
+            line = 0,
+            oldText = orig,
+            newText = withMiddleDeleted,
+            isDelete = false,
+            source = "ai_transform",
+            nowMs = 2_000L,
+        )
+        val latest = tracker.getAllRecent(nowMs = 2_500L).last()
+        assertEquals(7, latest.line)
+        assertTrue(latest.isDelete)
+        assertEquals("int beta = 2;", latest.oldText)
+    }
+
+    @Test
+    fun runtimeDisposeCleansNesAndConfigurableResetsCircuitBreakerOnNesApiBaseChange() {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/v1/chat/completions") { ex ->
+            ex.sendResponseHeaders(503, -1)
+            ex.close()
+        }
+        server.start()
+        val nesEndpoint = "http://127.0.0.1:${server.address.port}"
+        val runtime = DsRuntimeService()
+        try {
+            val badCfg = TransportConfig(
+                apiBase = nesEndpoint,
+                apiKey = "test-key",
+                model = "deepseek-v4.1-flash",
+                timeoutMs = 3000,
+            )
+            repeat(3) {
+                try {
+                    runtime.transport.requestChat("s", "u", badCfg, channel = RequestChannel.NES)
+                } catch (_: Throwable) {
+                }
+            }
+            assertEquals(CircuitState.OPEN, runtime.transport.getCircuitStatus(nesEndpoint).state)
+
+            val settingsState = DsSettingsState().apply {
+                nesApiBase = nesEndpoint
+            }
+            val configurable = DsSettingsConfigurable().apply {
+                settingsStateProvider = { settingsState }
+                runtimeProvider = { runtime }
+            }
+            configurable.createComponent()
+            settingsState.nesApiBase = "http://127.0.0.1:18080"
+            configurable.reset()
+            // Simulate user editing nesApiBase in Settings UI -> Apply resets tripped circuit breaker
+            settingsState.nesApiBase = nesEndpoint
+            configurable.apply()
+            assertEquals(CircuitState.CLOSED, runtime.transport.getCircuitStatus(nesEndpoint).state)
+
+            // Dispose cleans up NES & inline previews safely without throwing in headless mode
+            runtime.dispose()
+            assertNull(DsNesService.getActiveSession())
+        } finally {
+            server.stop(0)
+            runtime.dispose()
         }
     }
 }

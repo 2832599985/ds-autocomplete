@@ -1,5 +1,6 @@
 package com.dsautocomplete.completion
 
+import com.dsautocomplete.actions.DsInlineDiffPreview
 import com.dsautocomplete.core.cache.AdaptiveDebounce
 import com.dsautocomplete.core.cache.InFlightCompletionCoalescer
 import com.dsautocomplete.core.context.AutoImportSpec
@@ -501,6 +502,10 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
         val effectiveModel = settings.effectiveModel()
         val configuredLengthMode = settings.effectiveCompletionLengthMode()
 
+        if (DsInlineDiffPreview.hasActivePreview(request.editor)) {
+            return InlineCompletionSuggestion.Empty
+        }
+
         // Clear any stale in-place NES decoration when inline ghost text takes over
         if (DsNesService.hasActiveNesForEditor(request.editor)) {
             DsNesService.clearActiveNes()
@@ -543,7 +548,7 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                 return@readAction null
             }
             val uri = DsEditorSupport.resolveUri(vf, psiFile)
-            if (runtime.isTransforming(uri)) {
+            if (runtime.isTransforming(uri) || DsInlineDiffPreview.hasActivePreview(editor)) {
                 return@readAction null
             }
 

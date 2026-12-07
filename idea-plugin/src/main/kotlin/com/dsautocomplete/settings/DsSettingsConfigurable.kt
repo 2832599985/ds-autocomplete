@@ -392,6 +392,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
     override fun apply() {
         val state = settingsStateProvider()
         val oldApiBase = state.effectiveApiBase()
+        val oldNesApiBase = state.effectiveNesApiBase()
         val oldModel = state.effectiveModel()
         val oldTemperature = state.temperature
         val oldMaxTokens = state.maxTokens
@@ -490,7 +491,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
             populateModelCombo(normalizedModel, normalizedApiBase)
         }
 
-        if (normalizedApiBase != oldApiBase) {
+        if (normalizedApiBase != oldApiBase || state.effectiveNesApiBase() != oldNesApiBase) {
             runtime.transport.resetCircuitBreaker()
         }
         if (!state.negativeCacheEnabled) {

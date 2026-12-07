@@ -1,5 +1,7 @@
 package com.dsautocomplete.settings
 
+import com.dsautocomplete.actions.DsInlineDiffPreview
+import com.dsautocomplete.completion.DsNesService
 import com.dsautocomplete.core.cache.InFlightCompletionCoalescer
 import com.dsautocomplete.core.cache.NegativeCompletionCache
 import com.dsautocomplete.core.cache.PrefixSlidingCache
@@ -854,7 +856,9 @@ class DsRuntimeService : Disposable {
         recentEdits.clear()
         lastSpeculativePrefetchAtMs.set(0L)
         lastKeystrokeAtMs.set(0L)
-        lastSuggestion.set(null)
+        clearActiveSuggestions()
+        DsInlineDiffPreview.dismissAllPreviews()
+        DsNesService.disposeForPluginUnload()
         transientGeneration.incrementAndGet()
         transientStatus.set(null)
         remoteModelsState.set(null)

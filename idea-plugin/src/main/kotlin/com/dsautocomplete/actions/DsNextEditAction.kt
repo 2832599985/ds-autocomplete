@@ -308,7 +308,9 @@ class DsAcceptNesTabAction : AnAction() {
                 } else {
                     false
                 }
-                multiLineSel || DsIdeCompletionConflictDetector.isIdeLookupOrTemplateActive(editor)
+                multiLineSel ||
+                    DsIdeCompletionConflictDetector.isIdeLookupOrTemplateActive(editor) ||
+                    DsIdeCompletionConflictDetector.hasActiveParameterInfo(editor)
             }
         e.presentation.isEnabled = enabled
         e.presentation.isVisible = enabled
@@ -333,7 +335,8 @@ class DsDismissNesEscapeAction : AnAction() {
             DsNesService.hasActiveNesForEditor(editor) &&
             !runReadActionBlocking {
                 editor.caretModel.caretCount > 1 ||
-                    DsIdeCompletionConflictDetector.isIdeLookupOrTemplateActive(editor)
+                    DsIdeCompletionConflictDetector.isIdeLookupOrTemplateActive(editor) ||
+                    DsIdeCompletionConflictDetector.hasActiveParameterInfo(editor)
             }
         e.presentation.isEnabled = enabled
         e.presentation.isVisible = enabled

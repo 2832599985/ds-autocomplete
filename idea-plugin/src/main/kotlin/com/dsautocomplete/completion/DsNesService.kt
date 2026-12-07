@@ -93,20 +93,30 @@ object DsNesService {
     private val activeInlays = mutableListOf<Inlay<*>>()
     private val autoNesFutureRef = AtomicReference<ScheduledFuture<*>?>(null)
     private val renderLock = Any()
-    private var clearHookRegistered = false
+    @Volatile
+    private var hookedRuntime: DsRuntimeService? = null
 
     private fun ensureClearHookRegistered() {
-        if (clearHookRegistered) return
-        synchronized(renderLock) {
-            if (clearHookRegistered) return
-            clearHookRegistered = true
-            try {
-                DsRuntimeService.getInstance().addSuggestionClearListener {
-                    clearActiveNes()
-                }
-            } catch (_: Throwable) {
-            }
+        val runtime = try {
+            DsRuntimeService.getInstance()
+        } catch (_: Throwable) {
+            return
         }
+        if (hookedRuntime === runtime) return
+        synchronized(renderLock) {
+            if (hookedRuntime === runtime) return
+            runtime.addSuggestionClearListener {
+                clearActiveNes()
+            }
+            hookedRuntime = runtime
+        }
+    }
+
+    fun disposeForPluginUnload() {
+        synchronized(renderLock) {
+            hookedRuntime = null
+        }
+        clearActiveNes(cancelScheduledTimer = true)
     }
 
     fun getActiveSession(): ActiveNesSession? = activeSessionRef.get()
@@ -195,6 +205,7 @@ object DsNesService {
 
     fun activateSessionOnEdt(session: ActiveNesSession) {
         ensureClearHookRegistered()
+        DsInlineDiffPreview.dismissPreviewForEditor(session.hostEditor)
         clearActiveNes(cancelScheduledTimer = false)
         if (session.project.isDisposed || session.hostEditor.isDisposed) return
         activeSessionRef.set(session)
