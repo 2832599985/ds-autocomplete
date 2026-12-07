@@ -5,7 +5,9 @@ import com.intellij.credentialStore.Credentials
 import com.intellij.credentialStore.generateServiceName
 import com.intellij.ide.passwordSafe.PasswordSafe
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.util.concurrency.AppExecutorUtil
+import java.util.concurrent.CancellationException
 import java.util.concurrent.ExecutorService
 
 /**
@@ -21,8 +23,14 @@ object DsCredentialStore {
     private const val ACCOUNT_KEY = "apiKey"
 
     private val lock = Any()
-    private val writeExecutor: ExecutorService =
+    private val executorLock = Any()
+
+    @Volatile
+    private var writeExecutor: ExecutorService? = null
+
+    internal var executorFactory: () -> ExecutorService = {
         AppExecutorUtil.createBoundedApplicationPoolExecutor("DsCredentialStore", 1)
+    }
 
     @Volatile
     private var cacheLoaded: Boolean = false
@@ -32,6 +40,45 @@ object DsCredentialStore {
 
     private val credentialAttributes: CredentialAttributes by lazy {
         CredentialAttributes(generateServiceName(SERVICE_SUBSYSTEM, ACCOUNT_KEY))
+    }
+
+    internal fun getOrCreateWriteExecutor(): ExecutorService {
+        writeExecutor?.takeIf { !it.isShutdown }?.let { return it }
+        synchronized(executorLock) {
+            val current = writeExecutor
+            if (current != null && !current.isShutdown) {
+                return current
+            }
+            val created = executorFactory()
+            writeExecutor = created
+            return created
+        }
+    }
+
+    internal fun hasActiveWriteExecutor(): Boolean =
+        synchronized(executorLock) {
+            val current = writeExecutor
+            current != null && !current.isShutdown
+        }
+
+    /**
+     * Shuts down and clears the lazy credential write executor so dynamic plugin unload or test
+     * disposal leaves zero lingering worker threads and future writes lazily recreate a fresh pool.
+     */
+    fun shutdownForDispose() {
+        val toShutdown = synchronized(executorLock) {
+            val current = writeExecutor
+            writeExecutor = null
+            current
+        } ?: return
+        try {
+            toShutdown.shutdownNow()
+        } catch (e: ProcessCanceledException) {
+            throw e
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+        }
     }
 
     fun warmUpAsync(onLoaded: (() -> Unit)? = null) {
@@ -83,6 +130,7 @@ object DsCredentialStore {
             cacheLoaded = true
         }
         val app = ApplicationManager.getApplication() ?: return
+        val executor = getOrCreateWriteExecutor()
         val writeTask = Runnable {
             try {
                 val safe = PasswordSafe.instance
@@ -91,15 +139,30 @@ object DsCredentialStore {
                 } else {
                     safe.set(credentialAttributes, Credentials(ACCOUNT_KEY, trimmed))
                 }
+            } catch (e: ProcessCanceledException) {
+                throw e
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Throwable) {
                 // Keep in-memory cache even if credential backend is temporarily unavailable.
             }
         }
         if (app.isDispatchThread) {
-            writeExecutor.execute(writeTask)
+            try {
+                executor.execute(writeTask)
+            } catch (e: ProcessCanceledException) {
+                throw e
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+            }
         } else {
             try {
-                writeExecutor.submit(writeTask).get()
+                executor.submit(writeTask).get()
+            } catch (e: ProcessCanceledException) {
+                throw e
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
             } catch (_: Throwable) {
@@ -112,6 +175,10 @@ object DsCredentialStore {
             if (cacheLoaded) return
             val loaded = try {
                 PasswordSafe.instance.getPassword(credentialAttributes)?.trim().orEmpty()
+            } catch (e: ProcessCanceledException) {
+                throw e
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Throwable) {
                 ""
             }

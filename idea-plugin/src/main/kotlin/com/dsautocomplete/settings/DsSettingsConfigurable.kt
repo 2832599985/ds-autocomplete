@@ -9,10 +9,12 @@ import com.dsautocomplete.core.transport.TransportConfig
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.options.SearchableConfigurable
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBPasswordField
+import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextField
 import com.intellij.util.concurrency.AppExecutorUtil
 import com.intellij.util.ui.JBUI
@@ -21,6 +23,7 @@ import java.awt.Component
 import java.awt.FlowLayout
 import java.awt.GridBagConstraints
 import java.awt.GridBagLayout
+import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.swing.DefaultComboBoxModel
 import javax.swing.DefaultListCellRenderer
@@ -29,6 +32,7 @@ import javax.swing.JComponent
 import javax.swing.JList
 import javax.swing.JPanel
 import javax.swing.JSpinner
+import javax.swing.ScrollPaneConstants
 import javax.swing.SpinnerNumberModel
 import javax.swing.event.DocumentEvent
 import javax.swing.event.DocumentListener
@@ -38,12 +42,14 @@ import javax.swing.event.DocumentListener
  * Uses clean plain-text Swing/GridBagLayout with zero emoji characters.
  */
 class DsSettingsConfigurable : SearchableConfigurable {
-    private var rootPanel: JPanel? = null
+    private var rootPanel: JComponent? = null
 
     private val enabledCheck = JBCheckBox("启用行内代码自动补全 (Ghost Text)")
     private val preferIdeLookupCheck = JBCheckBox("原生代码联想弹窗 / Live Template 激活时让出 Tab (优先 IDEA 语法补全)")
     private val multiLineCheck = JBCheckBox("启用多行代码补全")
     private val commentToCodeCheck = JBCheckBox("注释转代码 (在注释下方触发 Chat 生成)")
+    private val previewBeforeApplyCheck = JBCheckBox("AI 修改与生成注释应用前显示行内 Diff 预览")
+    private val negativeCacheEnabledCheck = JBCheckBox("启用空结果/拒绝位置短时负缓存（减少无效请求）")
     private val javaPsiContextCheck = JBCheckBox("启用 Java PSI 类型上下文增强")
     private val replacePartialWordCheck = JBCheckBox("补全时替换光标处残缺词缀")
     private val skipInStringCheck = JBCheckBox("跳过字符串字面量内部补全")
@@ -75,6 +81,9 @@ class DsSettingsConfigurable : SearchableConfigurable {
     private var stagedRemoteModels: List<RemoteModelInfo> = emptyList()
     private var syncingLengthMode: Boolean = false
     private var lastNonLineLengthMode: CompletionLengthMode = CompletionLengthMode.SMART
+
+    internal var settingsStateProvider: () -> DsSettingsState = { DsSettingsService.getInstance().state }
+    internal var runtimeProvider: () -> DsRuntimeService = { DsRuntimeService.getInstance() }
 
     override fun getId(): String = "com.dsautocomplete.settings"
 
@@ -205,6 +214,8 @@ class DsSettingsConfigurable : SearchableConfigurable {
         addFullRow(preferIdeLookupCheck)
         addFullRow(multiLineCheck)
         addFullRow(commentToCodeCheck)
+        addFullRow(previewBeforeApplyCheck)
+        addFullRow(negativeCacheEnabledCheck)
         addFullRow(javaPsiContextCheck)
         addFullRow(replacePartialWordCheck)
         addFullRow(skipInStringCheck)
@@ -238,13 +249,22 @@ class DsSettingsConfigurable : SearchableConfigurable {
 
         val wrapper = JPanel(BorderLayout())
         wrapper.add(form, BorderLayout.NORTH)
-        rootPanel = wrapper
+        val scrollPane = JBScrollPane(
+            wrapper,
+            ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED,
+            ScrollPaneConstants.HORIZONTAL_SCROLLBAR_AS_NEEDED,
+        ).apply {
+            border = JBUI.Borders.empty()
+            viewportBorder = null
+            verticalScrollBar.unitIncrement = 16
+        }
+        rootPanel = scrollPane
         reset()
-        return wrapper
+        return scrollPane
     }
 
     override fun isModified(): Boolean {
-        val state = DsSettingsService.getInstance().state
+        val state = settingsStateProvider()
         val currentModel = currentModelText()
         val currentKey = String(apiKeyField.password).trim()
         val keyChanged = apiKeyModifiedByUser.get() && currentKey != loadedSafeKey
@@ -255,6 +275,8 @@ class DsSettingsConfigurable : SearchableConfigurable {
             preferIdeLookupCheck.isSelected != state.preferIdeLookupOnTab ||
             multiLineCheck.isSelected != state.multiLine ||
             commentToCodeCheck.isSelected != state.commentToCode ||
+            previewBeforeApplyCheck.isSelected != state.previewBeforeApply ||
+            negativeCacheEnabledCheck.isSelected != state.negativeCacheEnabled ||
             javaPsiContextCheck.isSelected != state.enableJavaPsiContext ||
             replacePartialWordCheck.isSelected != state.replacePartialWord ||
             skipInStringCheck.isSelected != state.skipInString ||
@@ -275,8 +297,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
     }
 
     override fun apply() {
-        val service = DsSettingsService.getInstance()
-        val state = service.state
+        val state = settingsStateProvider()
         val oldApiBase = state.effectiveApiBase()
         val oldModel = state.effectiveModel()
         val oldTemperature = state.temperature
@@ -293,6 +314,8 @@ class DsSettingsConfigurable : SearchableConfigurable {
         state.preferIdeLookupOnTab = preferIdeLookupCheck.isSelected
         state.multiLine = finalMultiLine
         state.commentToCode = commentToCodeCheck.isSelected
+        state.previewBeforeApply = previewBeforeApplyCheck.isSelected
+        state.negativeCacheEnabled = negativeCacheEnabledCheck.isSelected
         state.enableJavaPsiContext = javaPsiContextCheck.isSelected
         state.replacePartialWord = replacePartialWordCheck.isSelected
         state.skipInString = skipInStringCheck.isSelected
@@ -348,7 +371,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
             apiKeyModifiedByUser.set(false)
         }
 
-        val runtime = DsRuntimeService.getInstance()
+        val runtime = runtimeProvider()
         if (stagedRemoteModelsBase == normalizedApiBase && stagedRemoteModels.isNotEmpty()) {
             runtime.setRemoteModels(normalizedApiBase, stagedRemoteModels)
         } else if (normalizedApiBase != oldApiBase && runtime.getRemoteModelsForBase(normalizedApiBase).isEmpty()) {
@@ -378,7 +401,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
     }
 
     override fun reset() {
-        val state = DsSettingsService.getInstance().state
+        val state = settingsStateProvider()
         stagedRemoteModelsBase = ""
         stagedRemoteModels = emptyList()
         fetchModelsBtn.isEnabled = true
@@ -387,6 +410,8 @@ class DsSettingsConfigurable : SearchableConfigurable {
         enabledCheck.isSelected = state.enabled
         preferIdeLookupCheck.isSelected = state.preferIdeLookupOnTab
         commentToCodeCheck.isSelected = state.commentToCode
+        previewBeforeApplyCheck.isSelected = state.previewBeforeApply
+        negativeCacheEnabledCheck.isSelected = state.negativeCacheEnabled
         javaPsiContextCheck.isSelected = state.enableJavaPsiContext
         replacePartialWordCheck.isSelected = state.replacePartialWord
         skipInStringCheck.isSelected = state.skipInString
@@ -444,9 +469,16 @@ class DsSettingsConfigurable : SearchableConfigurable {
 
     override fun disposeUIResources() {
         rootPanel = null
+        loadedSafeKey = ""
+        stagedRemoteModels = emptyList()
+        stagedRemoteModelsBase = ""
+        apiKeyModifiedByUser.set(false)
+        setPasswordTextSilently("")
+        actionStatusLabel.text = ""
     }
 
     private fun currentUiModality(): ModalityState {
+        if (ApplicationManager.getApplication() == null) return ModalityState.nonModal()
         val panel = rootPanel
         return if (panel != null && panel.isShowing) {
             ModalityState.stateForComponent(panel)
@@ -454,6 +486,21 @@ class DsSettingsConfigurable : SearchableConfigurable {
             ModalityState.any()
         }
     }
+
+    internal fun seedTransientUiStateForTest(
+        safeKey: String,
+        modelsBase: String,
+        models: List<RemoteModelInfo>,
+    ) {
+        setPasswordTextSilently(safeKey)
+        stagedRemoteModelsBase = modelsBase
+        stagedRemoteModels = models
+    }
+
+    internal fun loadedSafeKeyForTest(): String = loadedSafeKey
+    internal fun stagedRemoteModelsBaseForTest(): String = stagedRemoteModelsBase
+    internal fun stagedRemoteModelsForTest(): List<RemoteModelInfo> = stagedRemoteModels
+    internal fun rootPanelForTest(): JComponent? = rootPanel
 
     private fun setPasswordTextSilently(value: String) {
         loadedSafeKey = value
@@ -479,7 +526,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
         val remoteList = if (stagedRemoteModelsBase == apiBase && stagedRemoteModels.isNotEmpty()) {
             stagedRemoteModels
         } else {
-            DsRuntimeService.getInstance().getRemoteModelsForBase(apiBase)
+            runtimeProvider().getRemoteModelsForBase(apiBase)
         }
         for (remote in remoteList) {
             if (remote.id.isNotBlank()) ids.add(remote.id)
@@ -495,7 +542,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
     private fun resolveEffectiveUiApiKey(): String {
         val typed = String(apiKeyField.password).trim()
         if (typed.isNotEmpty()) return typed
-        return DsCredentialStore.resolveApiKey(DsSettingsService.getInstance().state.apiKeyFallback)
+        return DsCredentialStore.resolveApiKey(settingsStateProvider().apiKeyFallback)
     }
 
     private fun runFetchModels() {
@@ -507,7 +554,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
 
         AppExecutorUtil.getAppExecutorService().execute {
             val apiKey = resolveEffectiveUiApiKey()
-            val runtime = DsRuntimeService.getInstance()
+            val runtime = runtimeProvider()
             val fetched = runtime.transport.fetchRemoteModels(apiBase, apiKey)
             ApplicationManager.getApplication()?.invokeLater(
                 {
@@ -553,7 +600,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
             }
 
             val startMs = System.currentTimeMillis()
-            val testTransport = DsRuntimeService.getInstance().transport
+            val testTransport = runtimeProvider().transport
             val cfg = TransportConfig(
                 apiBase = apiBase,
                 apiKey = apiKey,
@@ -583,6 +630,10 @@ class DsSettingsConfigurable : SearchableConfigurable {
                 } else {
                     "连接成功 (耗时 ${elapsed}ms)"
                 }
+            } catch (e: ProcessCanceledException) {
+                throw e
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
                 val msg = (t.message ?: t.javaClass.simpleName).replace('\n', ' ').take(72)
                 "连接失败: $msg"
