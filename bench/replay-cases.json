@@ -1,0 +1,571 @@
+{
+  "schemaVersion": 1,
+  "description": "Shared multi-language replay quality benchmark corpus for DS Autocomplete (VS Code JS + IntelliJ IDEA Kotlin parity)",
+  "cases": [
+    {
+      "id": "R01",
+      "category": "anti_dup_main",
+      "languageId": "java",
+      "fileName": "ArrayListDemo2.java",
+      "documentText": "import java.util.ArrayList;\nimport java.util.List;\n\npublic class ArrayListDemo2 {\n    public static void main(String[] args) {\n        List<String> list = new ArrayList<>();\n        list.add(\"a\");\n    }\n}\n\nclass mod2 {\n    <CURSOR>\n}\n",
+      "mode": "auto",
+      "mockRawCompletion": "public static void main(String[] args) {\n    System.out.println(\"dup\");\n}",
+      "assertions": {
+        "expectEmpty": true,
+        "forbidDuplicateMain": true
+      }
+    },
+    {
+      "id": "R02",
+      "category": "anti_dup_main",
+      "languageId": "java",
+      "fileName": "ArrayListDemo2.java",
+      "documentText": "import java.util.ArrayList;\nimport java.util.List;\n\npublic class ArrayListDemo2 {\n    public static void main(String[] args) {\n        List<String> list = new ArrayList<>();\n        list.add(\"a\");\n    }\n}\n\nclass mod2 {\n    p<CURSOR>\n}\n",
+      "mode": "smart",
+      "mockRawCompletion": "ublic static void main(String[] args) {\n    System.out.println(\"dup\");\n}",
+      "assertions": {
+        "expectEmpty": true,
+        "forbidDuplicateMain": true
+      }
+    },
+    {
+      "id": "R03",
+      "category": "anti_dup_main",
+      "languageId": "kotlin",
+      "fileName": "OrderServiceApp.kt",
+      "documentText": "fun main(args: Array<String>) {\n    println(\"boot\")\n}\n\nclass OrderHelper {\n    <CURSOR>\n}\n",
+      "mode": "auto",
+      "mockRawCompletion": "fun main() {\n    println(\"duplicate\")\n}",
+      "assertions": {
+        "expectEmpty": true,
+        "forbidDuplicateMain": true
+      }
+    },
+    {
+      "id": "R04",
+      "category": "anti_dup_main",
+      "languageId": "java",
+      "fileName": "ArrayListDemo2.java",
+      "documentText": "import java.util.ArrayList;\nimport java.util.List;\n\npublic class ArrayListDemo2 {\n    public static void main(String[] args) {\n        List<String> list = new ArrayList<>();\n        list.add(\"a\");\n    }\n}\n\nclass mod2 {\n    <CURSOR>\n}\n",
+      "mode": "auto",
+      "mockRawCompletion": "public int countItems(List<String> items) {\n    return items == null ? 0 : items.size();\n}",
+      "assertions": {
+        "expectNonEmpty": true,
+        "forbidDuplicateMain": true,
+        "requireBalancedBraces": true,
+        "mustContain": [
+          "countItems(List<String> items)",
+          "return items == null ? 0 : items.size();"
+        ],
+        "mustNotContain": [
+          "void main("
+        ]
+      }
+    },
+    {
+      "id": "R05",
+      "category": "brace_balance",
+      "languageId": "java",
+      "fileName": "OrderService.java",
+      "documentText": "import org.springframework.stereotype.Service;\n\n@Service\npublic class OrderService {\n    public String validateOrderId(String orderId) {\n        if (orderId == null || orderId.isBlank()) {\n            <CURSOR>\n        }\n        return orderId.trim();\n    }\n}\n",
+      "mode": "auto",
+      "mockRawCompletion": "throw new IllegalArgumentException(\"orderId required\");\n        }\n    }",
+      "assertions": {
+        "expectNonEmpty": true,
+        "requireBalancedBraces": true,
+        "mustContain": [
+          "throw new IllegalArgumentException(\"orderId required\");"
+        ],
+        "mustNotContain": [
+          "}"
+        ]
+      }
+    },
+    {
+      "id": "R06",
+      "category": "brace_balance",
+      "languageId": "typescript",
+      "fileName": "UserApiClient.ts",
+      "documentText": "export async function fetchUserName(id: string): Promise<string> {<CURSOR>\n}\n",
+      "mode": "always",
+      "mockRawCompletion": "{\n  const res = await fetch(\"/api/users/\" + id);\n  return res.statusText;\n}",
+      "assertions": {
+        "expectNonEmpty": true,
+        "requireBalancedBraces": true,
+        "mustContain": [
+          "const res = await fetch(\"/api/users/\" + id);",
+          "return res.statusText;"
+        ],
+        "mustNotContain": [
+          "{ {"
+        ]
+      }
+    },
+    {
+      "id": "R07",
+      "category": "brace_balance",
+      "languageId": "java",
+      "fileName": "RetryHandler.java",
+      "documentText": "public class RetryHandler {\n    public int maxAttempts(boolean strict) {\n        if (strict) {\n            <CURSOR>\n    }\n}\n",
+      "mode": "auto",
+      "mockRawCompletion": "return 1;",
+      "assertions": {
+        "expectNonEmpty": true,
+        "requireBalancedBraces": true,
+        "mustContain": [
+          "return 1;",
+          "}"
+        ],
+        "maxLines": 2
+      }
+    },
+    {
+      "id": "R08",
+      "category": "brace_balance",
+      "languageId": "javascript",
+      "fileName": "RegexParser.js",
+      "documentText": "function extractToken(input) {\n  <CURSOR>\n}\n",
+      "mode": "always",
+      "mockRawCompletion": "  const match = /\\{([a-z]+)\\}/.exec(input);\n  return match ? match[1] : \"\";\n}",
+      "assertions": {
+        "expectNonEmpty": true,
+        "requireBalancedBraces": true,
+        "mustContain": [
+          "/\\{([a-z]+)\\}/.exec(input);",
+          "return match ? match[1] : \"\";"
+        ],
+        "mustNotContain": [
+          "\n}"
+        ]
+      }
+    },
+    {
+      "id": "R09",
+      "category": "auto_pair",
+      "languageId": "java",
+      "fileName": "QueueWorker.java",
+      "documentText": "import java.util.ArrayList;\nimport java.util.List;\n\npublic class QueueWorker {\n    public void enqueue() {\n        List<String> items = new ArrayList<>();\n        items.add(<CURSOR>);\n    }\n}\n",
+      "mode": "auto",
+      "mockRawCompletion": "\"ready\");",
+      "assertions": {
+        "expectNonEmpty": true,
+        "requireBalancedBraces": true,
+        "mustContain": [
+          "\"ready\""
+        ],
+        "mustNotContain": [
+          ");"
+        ],
+        "maxLines": 1
+      }
+    },
+    {
+      "id": "R10",
+      "category": "auto_pair",
+      "languageId": "python",
+      "fileName": "greeter.py",
+      "documentText": "def build_banner(name: str) -> str:\n    msg = \"Hello <CURSOR>\"\n    return msg\n",
+      "mode": "auto",
+      "mockRawCompletion": "world\"",
+      "assertions": {
+        "expectNonEmpty": true,
+        "mustContain": [
+          "world"
+        ],
+        "mustNotContain": [
+          "\""
+        ],
+        "maxLines": 1
+      }
+    },
+    {
+      "id": "R11",
+      "category": "auto_pair",
+      "languageId": "typescript",
+      "fileName": "ArrayUtils.ts",
+      "documentText": "export function headOrNull(items: string[]): string | null {\n  if (items.length === 0) return null;\n  return items[<CURSOR>];\n}\n",
+      "mode": "auto",
+      "mockRawCompletion": "0]",
+      "assertions": {
+        "expectNonEmpty": true,
+        "requireBalancedBraces": true,
+        "mustContain": [
+          "0"
+        ],
+        "mustNotContain": [
+          "]"
+        ],
+        "maxLines": 1
+      }
+    },
+    {
+      "id": "R12",
+      "category": "indent_align",
+      "languageId": "python",
+      "fileName": "metrics.py",
+      "documentText": "def sum_positive(nums):\n    <CURSOR>\n",
+      "mode": "auto",
+      "mockRawCompletion": "    total = 0\n    for n in nums:\n        if n > 0:\n            total += n\n    return total",
+      "assertions": {
+        "expectNonEmpty": true,
+        "mustContain": [
+          "total = 0",
+          "        if n > 0:",
+          "    return total"
+        ],
+        "mustNotContain": [
+          "        total = 0"
+        ]
+      }
+    },
+    {
+      "id": "R13",
+      "category": "indent_align",
+      "languageId": "java",
+      "fileName": "UserController.java",
+      "documentText": "import org.springframework.web.bind.annotation.GetMapping;\nimport org.springframework.web.bind.annotation.PathVariable;\nimport org.springframework.web.bind.annotation.RestController;\n\n@RestController\npublic class UserController {\n    @GetMapping(\"/users/{id}\")\n    public String findUser(@PathVariable String id) {<CURSOR>\n    }\n}\n",
+      "mode": "auto",
+      "mockRawCompletion": "return \"user:\" + id;",
+      "assertions": {
+        "expectNonEmpty": true,
+        "requireBalancedBraces": true,
+        "mustContain": [
+          "\n        return \"user:\" + id;"
+        ]
+      }
+    },
+    {
+      "id": "R14",
+      "category": "indent_align",
+      "languageId": "go",
+      "fileName": "sum_slice.go",
+      "documentText": "package mathutil\n\nfunc SumSlice(nums []int) int {\n\t<CURSOR>\n}\n",
+      "mode": "always",
+      "mockRawCompletion": "\ttotal := 0\n\tfor _, n := range nums {\n\t\ttotal += n\n\t}\n\treturn total",
+      "assertions": {
+        "expectNonEmpty": true,
+        "requireBalancedBraces": true,
+        "mustContain": [
+          "total := 0",
+          "\t\ttotal += n",
+          "\treturn total"
+        ],
+        "mustNotContain": [
+          "\t\ttotal := 0"
+        ]
+      }
+    },
+    {
+      "id": "R15",
+      "category": "indent_align",
+      "languageId": "typescript",
+      "fileName": "Pipeline.ts",
+      "documentText": "export function activeIds(users: Array<{ id: number; active: boolean }>): number[] {\n  return users\n  <CURSOR>\n}\n",
+      "mode": "auto",
+      "mockRawCompletion": "    .filter((u) => u.active)\n    .map((u) => u.id);",
+      "assertions": {
+        "expectNonEmpty": true,
+        "requireBalancedBraces": true,
+        "mustContain": [
+          "  .filter((u) => u.active)",
+          "    .map((u) => u.id);"
+        ]
+      }
+    },
+    {
+      "id": "R16",
+      "category": "dup_import_ann",
+      "languageId": "java",
+      "fileName": "CatalogController.java",
+      "documentText": "import org.springframework.web.bind.annotation.GetMapping;\nimport org.springframework.web.bind.annotation.PathVariable;\nimport org.springframework.web.bind.annotation.RestController;\n\n@RestController\npublic class CatalogController {\n    @GetMapping(\"/catalog/{code}\")\n    <CURSOR>\n}\n",
+      "mode": "auto",
+      "mockRawCompletion": "@GetMapping(\"/catalog/{code}\")\n    public String getItem(@PathVariable String code) {\n        return code;\n    }",
+      "assertions": {
+        "expectNonEmpty": true,
+        "requireBalancedBraces": true,
+        "mustContain": [
+          "public String getItem(@PathVariable String code)"
+        ],
+        "mustNotContain": [
+          "@GetMapping"
+        ]
+      }
+    },
+    {
+      "id": "R17",
+      "category": "dup_import_ann",
+      "languageId": "java",
+      "fileName": "SessionModel.java",
+      "documentText": "public class SessionModel {\n    private final String token = \"t\";\n\n    @Override\n    <CURSOR>\n}\n",
+      "mode": "auto",
+      "mockRawCompletion": "@Override\n    public String toString() {\n        return token;\n    }",
+      "assertions": {
+        "expectNonEmpty": true,
+        "requireBalancedBraces": true,
+        "mustContain": [
+          "public String toString()"
+        ],
+        "mustNotContain": [
+          "@Override"
+        ]
+      }
+    },
+    {
+      "id": "R18",
+      "category": "dup_import_ann",
+      "languageId": "typescript",
+      "fileName": "UserApi.ts",
+      "documentText": "import { Config } from \"./config\";\nimport { HttpClient } from \"./http\";\n<CURSOR>\n\nexport class UserApi {}\n",
+      "mode": "auto",
+      "mockRawCompletion": "import { HttpClient } from \"./http\";\nimport { UserDto } from \"./dto\";",
+      "assertions": {
+        "expectNonEmpty": true,
+        "requireBalancedBraces": true,
+        "mustContain": [
+          "import { UserDto } from \"./dto\";"
+        ],
+        "mustNotContain": [
+          "HttpClient"
+        ]
+      }
+    },
+    {
+      "id": "R19",
+      "category": "scope_boundary",
+      "languageId": "java",
+      "fileName": "PaymentService.java",
+      "documentText": "import org.springframework.stereotype.Service;\n\n@Service\npublic class PaymentService {\n    public String resolveCurrency(String region) {\n        if (\"EU\".equals(region)) return \"EUR\";\n        String code = region.<CURSOR>\n    }\n}\n",
+      "mode": "auto",
+      "mockRawCompletion": "trim().toUpperCase();\n        System.out.println(code);\n        return code;",
+      "assertions": {
+        "expectNonEmpty": true,
+        "requireBalancedBraces": true,
+        "maxLines": 1,
+        "mustContain": [
+          "trim().toUpperCase();"
+        ],
+        "mustNotContain": [
+          "System.out.println",
+          "return code;"
+        ]
+      }
+    },
+    {
+      "id": "R20",
+      "category": "scope_boundary",
+      "languageId": "python",
+      "fileName": "calculator.py",
+      "documentText": "class Calculator:\n    <CURSOR>\n",
+      "mode": "smart",
+      "mockRawCompletion": "    def add(self, a: int, b: int) -> int:\n        return a + b\n\n    def subtract(self, a: int, b: int) -> int:\n        return a - b",
+      "assertions": {
+        "expectNonEmpty": true,
+        "mustContain": [
+          "def add(self, a: int, b: int) -> int:",
+          "return a + b"
+        ],
+        "mustNotContain": [
+          "subtract"
+        ]
+      }
+    },
+    {
+      "id": "R21",
+      "category": "scope_boundary",
+      "languageId": "javascript",
+      "fileName": "pricing.js",
+      "documentText": "function totalWithTax(subtotal, rate) {\n  const base = Math.max(0, subtotal);\n  <CURSOR>\n}\n",
+      "mode": "auto",
+      "mockRawCompletion": "  const tax = base * rate;\n  return base + tax;\n  const dead1 = 1;\n  const dead2 = 2;",
+      "assertions": {
+        "expectNonEmpty": true,
+        "requireBalancedBraces": true,
+        "maxLines": 2,
+        "mustContain": [
+          "const tax = base * rate;",
+          "return base + tax;"
+        ],
+        "mustNotContain": [
+          "dead1",
+          "dead2"
+        ]
+      }
+    },
+    {
+      "id": "R22",
+      "category": "scope_boundary",
+      "languageId": "kotlin",
+      "fileName": "DiscountRules.kt",
+      "documentText": "fun computeDiscount(total: Int): Int {\n    val rate = <CURSOR>\n}\n",
+      "mode": "never",
+      "mockRawCompletion": "if (total > 100) 20 else 0\n    return total - rate",
+      "assertions": {
+        "expectNonEmpty": true,
+        "requireBalancedBraces": true,
+        "maxLines": 1,
+        "mustContain": [
+          "if (total > 100) 20 else 0"
+        ],
+        "mustNotContain": [
+          "return total - rate"
+        ]
+      }
+    },
+    {
+      "id": "R23",
+      "category": "scope_boundary",
+      "languageId": "java",
+      "fileName": "RequestBuilder.java",
+      "documentText": "public class RequestBuilder {\n    private String host;\n    private int port;\n\n    <CURSOR>\n}\n",
+      "mode": "always",
+      "mockRawCompletion": "public RequestBuilder host(String host) {\n        this.host = host;\n        return this;\n    }\n\n    public RequestBuilder port(int port) {\n        this.port = port;\n        return this;\n    }",
+      "assertions": {
+        "expectNonEmpty": true,
+        "requireBalancedBraces": true,
+        "mustContain": [
+          "host(String host)",
+          "port(int port)",
+          "return this;"
+        ]
+      }
+    },
+    {
+      "id": "R24",
+      "category": "streaming_clean",
+      "languageId": "kotlin",
+      "fileName": "StreamFilter.kt",
+      "documentText": "fun filterActive(items: List<String>): List<String> {\n    <CURSOR>\n}\n",
+      "mode": "auto",
+      "mockRawCompletion": "```kotlin\r\n<｜fim▁begin｜><cursor>return items.filter { it.isNotBlank() }</cursor><｜fim▁end｜><｜end▁of▁sentence｜>\r\n</｜DSML｜function_calls>\r\n<invoke name=\"leak\"/>\r\n```",
+      "assertions": {
+        "expectNonEmpty": true,
+        "requireBalancedBraces": true,
+        "maxLines": 1,
+        "mustContain": [
+          "return items.filter { it.isNotBlank() }"
+        ],
+        "mustNotContain": [
+          "DSML",
+          "fim",
+          "```",
+          "<cursor>",
+          "\r"
+        ]
+      }
+    },
+    {
+      "id": "R25",
+      "category": "streaming_clean",
+      "languageId": "javascript",
+      "fileName": "RepeatGuard.js",
+      "documentText": "function initDefaults() {\n  <CURSOR>\n}\n",
+      "mode": "always",
+      "mockRawCompletion": "  const step = 1;\n  const dup = 2;\n  const dup = 2;\n  const dup = 2;\n  const dup = 2;",
+      "assertions": {
+        "expectNonEmpty": true,
+        "requireBalancedBraces": true,
+        "maxLines": 2,
+        "mustContain": [
+          "const step = 1;",
+          "const dup = 2;"
+        ]
+      }
+    },
+    {
+      "id": "R26",
+      "category": "streaming_clean",
+      "languageId": "python",
+      "fileName": "pipeline.py",
+      "documentText": "def process(data):\n    <CURSOR>\n",
+      "mode": "always",
+      "mockRawCompletion": "    cleaned = data.strip()\n\n\n\n    broken = call(\n        arg = 1<|endoftext|>",
+      "assertions": {
+        "expectNonEmpty": true,
+        "maxLines": 1,
+        "mustContain": [
+          "cleaned = data.strip()"
+        ],
+        "mustNotContain": [
+          "endoftext",
+          "broken = call("
+        ]
+      }
+    },
+    {
+      "id": "R27",
+      "category": "streaming_clean",
+      "languageId": "java",
+      "fileName": "SqlTemplates.java",
+      "documentText": "public class SqlTemplates {\n    public String query() {\n        return \"\"\"\n            SELECT id,\n            <CURSOR>\n            \"\"\";\n    }\n}\n",
+      "mode": "auto",
+      "mockRawCompletion": "            name\n            FROM users\n            \"\"\";",
+      "assertions": {
+        "expectNonEmpty": true,
+        "requireBalancedBraces": true,
+        "mustContain": [
+          "FROM users"
+        ],
+        "mustNotContain": [
+          "\"\"\""
+        ]
+      }
+    },
+    {
+      "id": "R28",
+      "category": "semicolon_heal",
+      "languageId": "java",
+      "fileName": "InvoiceCalc.java",
+      "documentText": "public class InvoiceCalc {\n    public int computeTotal(int qty, int price) {\n        int total = <CURSOR>\n        return total;\n    }\n}\n",
+      "mode": "auto",
+      "mockRawCompletion": "qty * price",
+      "assertions": {
+        "expectNonEmpty": true,
+        "requireBalancedBraces": true,
+        "maxLines": 1,
+        "mustContain": [
+          "qty * price;"
+        ]
+      }
+    },
+    {
+      "id": "R29",
+      "category": "semicolon_heal",
+      "languageId": "java",
+      "fileName": "LoopIndexGuard.java",
+      "documentText": "import java.util.List;\n\npublic class LoopIndexGuard {\n    public void scan(List<String> items) {\n        for (int i = 0; i < <CURSOR>) {\n            System.out.println(items.get(i));\n        }\n    }\n}\n",
+      "mode": "auto",
+      "mockRawCompletion": "items.size()",
+      "assertions": {
+        "expectNonEmpty": true,
+        "requireBalancedBraces": true,
+        "maxLines": 1,
+        "mustContain": [
+          "items.size()"
+        ],
+        "mustNotContain": [
+          ";"
+        ]
+      }
+    },
+    {
+      "id": "R30",
+      "category": "semicolon_heal",
+      "languageId": "go",
+      "fileName": "Accumulator.go",
+      "documentText": "package calc\n\nfunc AddTwice(a int, b int) int {\n\ttotal := <CURSOR>\n\treturn total\n}\n",
+      "mode": "auto",
+      "mockRawCompletion": "a + b * 2",
+      "assertions": {
+        "expectNonEmpty": true,
+        "requireBalancedBraces": true,
+        "maxLines": 1,
+        "mustContain": [
+          "a + b * 2"
+        ],
+        "mustNotContain": [
+          ";"
+        ]
+      }
+    }
+  ]
+}
