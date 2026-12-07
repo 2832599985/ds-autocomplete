@@ -13,10 +13,12 @@ import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.DataContext
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.progress.Task
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.ui.popup.JBPopupFactory
 import com.intellij.openapi.ui.popup.ListPopup
@@ -24,8 +26,15 @@ import com.intellij.openapi.ui.popup.ListSeparator
 import com.intellij.openapi.ui.popup.PopupStep
 import com.intellij.openapi.ui.popup.util.BaseListPopupStep
 import com.intellij.ui.awt.RelativePoint
+import com.intellij.ui.components.JBScrollPane
+import com.intellij.ui.components.JBTextArea
 import java.awt.Component
+import java.awt.Dimension
+import java.awt.Font
 import java.awt.Point
+import java.awt.event.ActionEvent
+import javax.swing.AbstractAction
+import javax.swing.Action
 import javax.swing.Icon
 import javax.swing.JComponent
 
@@ -170,6 +179,7 @@ object DsControlCenter {
             "从 /v1/models 拉取模型列表" to { fetchModelsInteractive(project) },
             "设置 API Key (安全存储)" to { promptSetApiKey(project) },
             "查看运行统计与延迟" to { showStatsDialog(project) },
+            "查看实时诊断与跳过原因" to { showDiagnosticsDialog(project) },
             "打开插件设置" to { openSettings(project) },
         )
         tools.forEachIndexed { idx, (label, handler) ->
@@ -292,11 +302,87 @@ object DsControlCenter {
 
     fun showStatsDialog(project: Project?) {
         val state = DsSettingsService.getInstance().state
-        val summary = DsRuntimeService.getInstance().telemetry.formatStatsSummary(
+        val runtime = DsRuntimeService.getInstance()
+        val circuit = runtime.transport.getCircuitStatus(state.effectiveApiBase())
+        val circuitLine = when (circuit.state) {
+            com.dsautocomplete.core.transport.CircuitState.OPEN ->
+                "\n链路状态: OPEN (剩余冷却 ${((circuit.remainingCooldownMs + 999L) / 1000L).coerceAtLeast(1L)}s)"
+            com.dsautocomplete.core.transport.CircuitState.HALF_OPEN ->
+                "\n链路状态: HALF_OPEN (探测中)"
+            com.dsautocomplete.core.transport.CircuitState.CLOSED ->
+                "\n链路状态: CLOSED"
+        }
+        val summary = runtime.telemetry.formatStatsSummary(
             model = state.effectiveModel(),
             thinking = state.effectiveThinkingLevel(),
-        )
+        ) + circuitLine
         Messages.showInfoMessage(project, sanitizePlainText(summary), "DS Autocomplete 运行统计")
+    }
+
+    fun buildDiagnosticsReportText(): String {
+        val state = DsSettingsService.getInstance().state
+        val runtime = DsRuntimeService.getInstance()
+        val rawReport = runtime.telemetry.formatDiagnosticsReport(
+            model = state.effectiveModel(),
+            thinking = state.effectiveThinkingLevel(),
+            apiBase = state.effectiveApiBase(),
+            circuitEndpoints = runtime.transport.getCircuitDiagnosticSnapshots(),
+        )
+        return sanitizePlainText(rawReport)
+    }
+
+    fun showDiagnosticsDialog(project: Project?) {
+        val dialog = DsDiagnosticsDialog(project)
+        dialog.show()
+    }
+
+    private class DsDiagnosticsDialog(
+        private val project: Project?,
+    ) : DialogWrapper(project, true) {
+        private val reportArea = JBTextArea().apply {
+            isEditable = false
+            lineWrap = false
+            font = Font(Font.MONOSPACED, Font.PLAIN, 12)
+            text = buildDiagnosticsReportText()
+            caretPosition = 0
+        }
+
+        init {
+            title = "DS Autocomplete 实时诊断与跳过原因"
+            setOKButtonText("关闭")
+            init()
+        }
+
+        override fun createCenterPanel(): JComponent {
+            return JBScrollPane(reportArea).apply {
+                preferredSize = Dimension(760, 440)
+            }
+        }
+
+        override fun createActions(): Array<Action> = arrayOf(okAction)
+
+        override fun createLeftSideActions(): Array<Action> {
+            val copyAction = object : AbstractAction("复制报告") {
+                override fun actionPerformed(e: ActionEvent?) {
+                    try {
+                        CopyPasteManager.copyTextToClipboard(reportArea.text)
+                    } catch (_: Throwable) {
+                    }
+                    DsEditorSupport.notify(project, "已复制实时诊断报告到剪贴板")
+                }
+            }
+            val resetAction = object : AbstractAction("重置统计") {
+                override fun actionPerformed(e: ActionEvent?) {
+                    val runtime = DsRuntimeService.getInstance()
+                    runtime.telemetry.reset()
+                    runtime.notifyStatusChanged()
+                    reportArea.text = buildDiagnosticsReportText()
+                    reportArea.caretPosition = 0
+                    DsEditorSupport.notify(project, "已重置 DS Autocomplete 运行统计与诊断事件")
+                }
+            }
+            return arrayOf(copyAction, resetAction)
+        }
     }
 
     fun openSettings(project: Project?) {

@@ -20,7 +20,7 @@ const {
 } = require("./constants");
 const { state } = require("./state");
 const { config, getApiKey } = require("./config");
-const { statBump, recordTtft } = require("./stats");
+const { statBump, recordTtft, recordLatency, recordDiagnosticEvent } = require("./stats");
 const { scanCodeBrackets, analyzeCursorBraceContext } = require("./lexer");
 const {
   CompletionGranularity,
@@ -34,7 +34,291 @@ const {
 
 const WARMUP_COOLDOWN_MS = 30000;
 const WARMUP_TIMEOUT_MS = 1500;
+const CIRCUIT_FAILURE_THRESHOLD = 3;
+const CIRCUIT_COOLDOWN_STEPS_MS = [3000, 6000, 12000, 20000];
+const RETRY_AFTER_OPEN_MAX_MS = 15000;
+const RETRY_DELAY_MIN_MS = 200;
+const RETRY_DELAY_MAX_MS = 3000;
+const JITTER_RETRY_MIN_MS = 600;
+const JITTER_RETRY_MAX_MS = 900;
 const activeChannelReqs = { autocomplete: new Set(), command: new Set() };
+
+function getCircuitNow() {
+  return typeof state.circuitNowProvider === "function" ? state.circuitNowProvider() : Date.now();
+}
+
+function setCircuitNowProvider(fn) {
+  state.circuitNowProvider = typeof fn === "function" ? fn : null;
+}
+
+function normalizeApiBase(apiBase) {
+  const raw = String(apiBase || "").trim() || DEFAULT_FIM_URL;
+  try {
+    const u = new URL(raw);
+    const pathname = u.pathname.replace(/\/+$/, "");
+    return `${u.protocol}//${u.host}${pathname}${u.search}`;
+  } catch {
+    return raw.replace(/\/+$/, "");
+  }
+}
+
+function parseRetryAfterMs(headerVal) {
+  const raw = Array.isArray(headerVal) ? headerVal[0] : headerVal;
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw >= 0 ? Math.round(raw * 1000) : null;
+  }
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!/^\d+(?:\.\d+)?$/.test(trimmed)) return null;
+  const sec = Number(trimmed);
+  return Number.isFinite(sec) && sec >= 0 ? Math.round(sec * 1000) : null;
+}
+
+function formatCircuitStatus(entry, normBase, now) {
+  if (!entry) {
+    return {
+      apiBase: normBase,
+      state: "CLOSED",
+      consecutiveFailures: 0,
+      failureCount: 0,
+      backoffStep: 0,
+      openUntil: 0,
+      cooldownMs: 0,
+      remainingMs: 0,
+      remainingCooldownMs: 0,
+      lastError: "",
+      lastFailureAt: 0,
+      probeInFlight: false,
+    };
+  }
+  let effState = entry.state || "CLOSED";
+  let remainingMs = 0;
+  if (effState === "OPEN") {
+    if (now < entry.openUntil) {
+      remainingMs = entry.openUntil - now;
+    } else {
+      effState = "HALF_OPEN";
+      remainingMs = 0;
+    }
+  }
+  return {
+    apiBase: entry.apiBase || normBase,
+    state: effState,
+    consecutiveFailures: entry.consecutiveFailures || 0,
+    failureCount: entry.consecutiveFailures || 0,
+    backoffStep: entry.backoffStep || 0,
+    openUntil: entry.openUntil || 0,
+    cooldownMs: entry.cooldownMs || 0,
+    remainingMs,
+    remainingCooldownMs: remainingMs,
+    lastError: entry.lastError || "",
+    lastFailureAt: entry.lastFailureAt || 0,
+    probeInFlight: Boolean(entry.probeInFlight),
+  };
+}
+
+function getOrCreateBreaker(normBase) {
+  if (!state.circuitBreakers) state.circuitBreakers = new Map();
+  let entry = state.circuitBreakers.get(normBase);
+  if (!entry) {
+    entry = {
+      apiBase: normBase,
+      state: "CLOSED",
+      consecutiveFailures: 0,
+      backoffStep: 0,
+      openUntil: 0,
+      cooldownMs: 0,
+      lastError: "",
+      lastFailureAt: 0,
+      probeInFlight: false,
+    };
+    state.circuitBreakers.set(normBase, entry);
+  }
+  return entry;
+}
+
+function isCircuitOpen(apiBase) {
+  if (!state.circuitBreakers) return false;
+  const normBase = normalizeApiBase(apiBase);
+  const entry = state.circuitBreakers.get(normBase);
+  if (!entry || entry.state !== "OPEN") return false;
+  return getCircuitNow() < entry.openUntil;
+}
+
+function getCircuitStatus(apiBase) {
+  const normBase = normalizeApiBase(apiBase);
+  const entry = state.circuitBreakers ? state.circuitBreakers.get(normBase) : null;
+  return formatCircuitStatus(entry, normBase, getCircuitNow());
+}
+
+function getCircuitSummary() {
+  const now = getCircuitNow();
+  const endpoints = [];
+  let openCount = 0;
+  let halfOpenCount = 0;
+  if (state.circuitBreakers && typeof state.circuitBreakers.entries === "function") {
+    for (const [normBase, entry] of state.circuitBreakers.entries()) {
+      const st = formatCircuitStatus(entry, normBase, now);
+      if (st.state === "OPEN") openCount++;
+      else if (st.state === "HALF_OPEN") halfOpenCount++;
+      endpoints.push(st);
+    }
+  }
+  return {
+    openCount,
+    halfOpenCount,
+    totalTracked: endpoints.length,
+    endpoints,
+  };
+}
+
+function circuitStateSummary() {
+  return getCircuitSummary();
+}
+
+function resetCircuitBreaker(apiBase) {
+  if (!state.circuitBreakers) return;
+  if (apiBase !== undefined && apiBase !== null && String(apiBase).trim() !== "") {
+    state.circuitBreakers.delete(normalizeApiBase(apiBase));
+  } else {
+    state.circuitBreakers.clear();
+  }
+}
+
+function isTransientCircuitError(err) {
+  if (!err) return false;
+  const sc = err.statusCode;
+  if (sc === 401 || sc === 403) return false;
+  if (sc === 429) return true;
+  if (typeof sc === "number" && sc >= 500 && sc < 600) return true;
+  return isRetryableNetworkError(err);
+}
+
+function describeTransportError(err) {
+  if (!err) return "unknown error";
+  if (err.message && String(err.message).trim()) return String(err.message).trim();
+  if (err.code) return String(err.code);
+  if (Array.isArray(err.errors) && err.errors.length > 0) {
+    const inner = err.errors[0];
+    if (inner && (inner.message || inner.code)) return String(inner.message || inner.code);
+  }
+  if (typeof err.statusCode === "number" && err.statusCode > 0) return `HTTP ${err.statusCode}`;
+  return "network error";
+}
+
+function beforeTransportRequest(apiBase, channel) {
+  const normBase = normalizeApiBase(apiBase);
+  const ch = channel === "command" ? "command" : "autocomplete";
+  const entry = state.circuitBreakers ? state.circuitBreakers.get(normBase) : null;
+  if (!entry) {
+    return { allowed: true, isHalfOpenProbe: false, normBase };
+  }
+  const now = getCircuitNow();
+  if (entry.state === "OPEN") {
+    if (now < entry.openUntil) {
+      if (ch === "command") {
+        return { allowed: true, isHalfOpenProbe: false, normBase };
+      }
+      statBump("circuitOpenSkips");
+      recordDiagnosticEvent({
+        ts: now,
+        outcome: "skipped",
+        reason: "circuit_open",
+        detail: `${normBase} remaining=${entry.openUntil - now}ms`,
+      });
+      return { allowed: false, isHalfOpenProbe: false, normBase };
+    }
+    entry.state = "HALF_OPEN";
+    if (ch === "autocomplete") {
+      entry.probeInFlight = true;
+      return { allowed: true, isHalfOpenProbe: true, normBase };
+    }
+    return { allowed: true, isHalfOpenProbe: false, normBase };
+  }
+  if (entry.state === "HALF_OPEN") {
+    if (ch === "autocomplete") {
+      if (entry.probeInFlight) {
+        statBump("circuitOpenSkips");
+        recordDiagnosticEvent({
+          ts: now,
+          outcome: "skipped",
+          reason: "circuit_half_open_busy",
+          detail: normBase,
+        });
+        return { allowed: false, isHalfOpenProbe: false, normBase };
+      }
+      entry.probeInFlight = true;
+      return { allowed: true, isHalfOpenProbe: true, normBase };
+    }
+    return { allowed: true, isHalfOpenProbe: false, normBase };
+  }
+  return { allowed: true, isHalfOpenProbe: false, normBase };
+}
+
+function recordCircuitOutcome(normBase, isHalfOpenProbe, { succeeded = false, cancelled = false, error = null }) {
+  const entry = state.circuitBreakers ? state.circuitBreakers.get(normBase) : null;
+  if (cancelled) {
+    if (entry && isHalfOpenProbe) entry.probeInFlight = false;
+    return;
+  }
+  if (succeeded) {
+    if (entry) {
+      entry.state = "CLOSED";
+      entry.consecutiveFailures = 0;
+      entry.backoffStep = 0;
+      entry.openUntil = 0;
+      entry.cooldownMs = 0;
+      entry.lastError = "";
+      entry.probeInFlight = false;
+    }
+    return;
+  }
+  if (entry && isHalfOpenProbe) {
+    entry.probeInFlight = false;
+  }
+  if (!isTransientCircuitError(error)) {
+    return;
+  }
+  const b = getOrCreateBreaker(normBase);
+  const now = getCircuitNow();
+  b.probeInFlight = false;
+  b.consecutiveFailures += 1;
+  b.lastFailureAt = now;
+  b.lastError = describeTransportError(error).slice(0, 120);
+
+  const has429RetryAfter =
+    error &&
+    error.statusCode === 429 &&
+    typeof error.retryAfterMs === "number" &&
+    Number.isFinite(error.retryAfterMs) &&
+    error.retryAfterMs > 0;
+  const fromHalfOpen = b.state === "HALF_OPEN" || isHalfOpenProbe;
+  const wasOpen = b.state === "OPEN";
+  const shouldOpen =
+    fromHalfOpen ||
+    wasOpen ||
+    has429RetryAfter ||
+    b.consecutiveFailures >= CIRCUIT_FAILURE_THRESHOLD;
+
+  if (shouldOpen) {
+    const stepIdx = Math.min(b.backoffStep, CIRCUIT_COOLDOWN_STEPS_MS.length - 1);
+    const stepCooldown = CIRCUIT_COOLDOWN_STEPS_MS[stepIdx];
+    const cooldownMs =
+      has429RetryAfter && !fromHalfOpen && !wasOpen
+        ? Math.min(RETRY_AFTER_OPEN_MAX_MS, Math.round(error.retryAfterMs))
+        : stepCooldown;
+    b.state = "OPEN";
+    b.cooldownMs = cooldownMs;
+    b.openUntil = now + cooldownMs;
+    b.backoffStep = Math.min(b.backoffStep + 1, CIRCUIT_COOLDOWN_STEPS_MS.length - 1);
+    recordDiagnosticEvent({
+      ts: now,
+      outcome: "circuit_open",
+      reason: error && error.statusCode === 429 ? "http_429" : "transient_failure",
+      detail: `${normBase} cooldown=${cooldownMs}ms err=${b.lastError}`,
+    });
+  }
+}
 
 // 顺替指定通道在途请求: 标记 _superseded 后 destroy, 其 finish 会 resolve(null) 而不是 reject "socket hang up"
 function supersedeChannel(channel) {
@@ -54,6 +338,7 @@ function supersedeChannel(channel) {
 function supersedeActiveRequest() {
   supersedeChannel("autocomplete");
   supersedeChannel("command");
+  resetCircuitBreaker();
   if (state.agents) {
     for (const key of ["http", "https"]) {
       const a = state.agents[key];
@@ -92,6 +377,7 @@ function collectErrorBody(res, finish) {
     } catch {}
     const err = new Error(msg);
     err.statusCode = res.statusCode;
+    err.retryAfterMs = parseRetryAfterMs(res && res.headers && res.headers["retry-after"]);
     finish(err, true);
   });
   res.on("aborted", () => finish(makeAbortError(), true));
@@ -553,6 +839,14 @@ function requestFIM(prompt, suffix, cancelToken, languageId = "", braceCtx = nul
   const key = getApiKey();
   if (!key) return Promise.reject(new Error("No API key"));
 
+  const skipCircuit = Boolean(opts && opts._skipCircuit);
+  const apiBase = cfg.get("apiBase");
+  let guard = null;
+  if (!skipCircuit) {
+    guard = beforeTransportRequest(apiBase, "autocomplete");
+    if (!guard.allowed) return Promise.resolve(null);
+  }
+
   const supersedePrevious = !opts || opts.supersedePrevious !== false;
   const scopePlan = opts && opts.scopePlan ? opts.scopePlan : null;
   const cfgMulti = resolveEffectiveMultiLine(cfg);
@@ -571,7 +865,6 @@ function requestFIM(prompt, suffix, cancelToken, languageId = "", braceCtx = nul
   const lastNl = promptStr.lastIndexOf("\n");
   const beforeOnLine = lastNl >= 0 ? promptStr.slice(lastNl + 1) : promptStr;
 
-  const apiBase = cfg.get("apiBase");
   const isChatFim = isChatFimBase(apiBase);
   const targetUrl = isChatFim ? resolveChatUrl(apiBase) : (String(apiBase || "").trim() || DEFAULT_FIM_URL);
 
@@ -626,7 +919,7 @@ function requestFIM(prompt, suffix, cancelToken, languageId = "", braceCtx = nul
   let accumulated = "";
   let tokenCount = 0;
 
-  return sendSseStream({
+  const streamPromise = sendSseStream({
     url: targetUrl,
     apiKey: key,
     body,
@@ -678,13 +971,60 @@ function requestFIM(prompt, suffix, cancelToken, languageId = "", braceCtx = nul
       return false;
     },
   });
+
+  return streamPromise.then(
+    (res) => {
+      const cancelled = Boolean((cancelToken && cancelToken.isCancellationRequested) || res === null);
+      if (!cancelled) {
+        recordLatency(Date.now() - reqStart);
+      }
+      if (guard) {
+        recordCircuitOutcome(guard.normBase, guard.isHalfOpenProbe, {
+          succeeded: !cancelled,
+          cancelled,
+        });
+      }
+      return res;
+    },
+    (err) => {
+      const cancelled = Boolean(cancelToken && cancelToken.isCancellationRequested);
+      if (guard) {
+        recordCircuitOutcome(guard.normBase, guard.isHalfOpenProbe, {
+          succeeded: false,
+          cancelled,
+          error: err,
+        });
+      }
+      throw err;
+    }
+  );
 }
 
 function isRetryableNetworkError(err) {
   if (!err) return false;
-  if (err.code === "ECONNRESET" || err.code === "ETIMEDOUT" || err.code === "ECONNABORTED") return true;
-  const msg = String(err.message).toLowerCase();
-  return ["econnreset", "etimedout", "timeout", "socket hang up", "aborted"].some((m) => msg.includes(m));
+  if (
+    err.code === "ECONNRESET" ||
+    err.code === "ETIMEDOUT" ||
+    err.code === "ECONNABORTED" ||
+    err.code === "ECONNREFUSED" ||
+    err.code === "EPIPE"
+  ) {
+    return true;
+  }
+  if (Array.isArray(err.errors) && err.errors.some((inner) => isRetryableNetworkError(inner))) {
+    return true;
+  }
+  const msg = String(err.message || "").toLowerCase();
+  return ["econnreset", "etimedout", "econnrefused", "epipe", "timeout", "socket hang up", "aborted"].some((m) =>
+    msg.includes(m)
+  );
+}
+
+function computeRetryDelayMs(err) {
+  if (err && typeof err.retryAfterMs === "number" && Number.isFinite(err.retryAfterMs)) {
+    return Math.max(RETRY_DELAY_MIN_MS, Math.min(RETRY_DELAY_MAX_MS, Math.round(err.retryAfterMs)));
+  }
+  return JITTER_RETRY_MIN_MS + Math.floor(Math.random() * (JITTER_RETRY_MAX_MS - JITTER_RETRY_MIN_MS + 1));
 }
 
 // 可取消的等待: cancelToken 触发时立即返回, 不干等到超时
@@ -699,10 +1039,23 @@ function cancellableSleep(ms, cancelToken) {
 }
 
 async function evaluateFIM(prompt, suffix, cancelToken, languageId = "", braceCtx = null, opts = null) {
-  const maxRetry = 1;
+  const cfg = config();
+  const apiBase = cfg.get("apiBase");
+  const guard = beforeTransportRequest(apiBase, "autocomplete");
+  if (!guard.allowed) {
+    return null;
+  }
+  const maxRetry = guard.isHalfOpenProbe ? 0 : 1;
+  const innerOpts = opts ? { ...opts, _skipCircuit: true } : { _skipCircuit: true };
   for (let attempt = 0; attempt <= maxRetry; attempt++) {
     try {
-      return await requestFIM(prompt, suffix, cancelToken, languageId, braceCtx, opts);
+      const res = await requestFIM(prompt, suffix, cancelToken, languageId, braceCtx, innerOpts);
+      const cancelled = Boolean((cancelToken && cancelToken.isCancellationRequested) || res === null);
+      recordCircuitOutcome(guard.normBase, guard.isHalfOpenProbe, {
+        succeeded: !cancelled,
+        cancelled,
+      });
+      return res;
     } catch (err) {
       const retryable =
         err.statusCode === 429 ||
@@ -710,10 +1063,20 @@ async function evaluateFIM(prompt, suffix, cancelToken, languageId = "", braceCt
         isRetryableNetworkError(err);
       if (attempt < maxRetry && retryable && !(cancelToken && cancelToken.isCancellationRequested)) {
         statBump("retries");
-        await cancellableSleep(800, cancelToken);
-        if (cancelToken && cancelToken.isCancellationRequested) return null;
+        const delayMs = computeRetryDelayMs(err);
+        await cancellableSleep(delayMs, cancelToken);
+        if (cancelToken && cancelToken.isCancellationRequested) {
+          recordCircuitOutcome(guard.normBase, guard.isHalfOpenProbe, { cancelled: true });
+          return null;
+        }
         continue;
       }
+      const cancelled = Boolean(cancelToken && cancelToken.isCancellationRequested);
+      recordCircuitOutcome(guard.normBase, guard.isHalfOpenProbe, {
+        succeeded: false,
+        cancelled,
+        error: err,
+      });
       throw err;
     }
   }
@@ -820,6 +1183,11 @@ function requestChat(systemMsgArg, userMsgArg, cancelTokenArg, optsArg) {
   const key = getApiKey();
   if (!key) return Promise.reject(new Error("No API key"));
 
+  const apiBase = cfg.get("apiBase");
+  const channel = opts.channel === "command" ? "command" : "autocomplete";
+  const guard = beforeTransportRequest(apiBase, channel);
+  if (!guard.allowed) return Promise.resolve(null);
+
   const thinkCfg = resolveThinkingConfig(cfg.get("chatThinking"));
   const chatBudget = cfg.get("chatMaxTokens") || thinkCfg.defaultMaxTokens;
   const maxTokens = (typeof opts.maxTokens === "number" && opts.maxTokens > 0)
@@ -875,7 +1243,7 @@ function requestChat(systemMsgArg, userMsgArg, cancelTokenArg, optsArg) {
       onProgress({ ttftMs, chars: accumulated.length, chunk: chunkToSend });
     } catch {}
   };
-  const chatUrl = resolveChatUrl(cfg.get("apiBase"));
+  const chatUrl = resolveChatUrl(apiBase);
 
   return sendSseStream({
     url: chatUrl,
@@ -883,7 +1251,7 @@ function requestChat(systemMsgArg, userMsgArg, cancelTokenArg, optsArg) {
     body,
     timeoutMs,
     cancelToken,
-    channel: opts.channel || "autocomplete",
+    channel,
     supersedePrevious: opts.supersedePrevious !== false,
     getAccumulated: () => accumulated,
     transformResult: (value) => {
@@ -912,7 +1280,28 @@ function requestChat(systemMsgArg, userMsgArg, cancelTokenArg, optsArg) {
       }
       return false;
     },
-  });
+  }).then(
+    (res) => {
+      const cancelled = Boolean((cancelToken && cancelToken.isCancellationRequested) || res === null);
+      if (!cancelled) {
+        recordLatency(Date.now() - reqStart);
+      }
+      recordCircuitOutcome(guard.normBase, guard.isHalfOpenProbe, {
+        succeeded: !cancelled,
+        cancelled,
+      });
+      return res;
+    },
+    (err) => {
+      const cancelled = Boolean(cancelToken && cancelToken.isCancellationRequested);
+      recordCircuitOutcome(guard.normBase, guard.isHalfOpenProbe, {
+        succeeded: false,
+        cancelled,
+        error: err,
+      });
+      throw err;
+    }
+  );
 }
 
 /**
@@ -996,6 +1385,17 @@ function warmUpConnection(cfgOrBase, apiKey) {
 
 module.exports = {
   DEFAULT_FIM_URL,
+  CIRCUIT_FAILURE_THRESHOLD,
+  CIRCUIT_COOLDOWN_STEPS_MS,
+  RETRY_AFTER_OPEN_MAX_MS,
+  normalizeApiBase,
+  parseRetryAfterMs,
+  setCircuitNowProvider,
+  isCircuitOpen,
+  getCircuitStatus,
+  getCircuitSummary,
+  circuitStateSummary,
+  resetCircuitBreaker,
   supersedeChannel,
   supersedeActiveRequest,
   collectErrorBody,
@@ -1011,6 +1411,7 @@ module.exports = {
   isStreamBracketsUnclosed,
   tryEarlyStopStream,
   isRetryableNetworkError,
+  computeRetryDelayMs,
   cancellableSleep,
   requestFIM,
   evaluateFIM,
