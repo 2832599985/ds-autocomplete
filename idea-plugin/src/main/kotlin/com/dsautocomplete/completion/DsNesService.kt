@@ -42,6 +42,7 @@ import com.intellij.openapi.util.TextRange
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.ui.JBColor
 import com.intellij.util.concurrency.AppExecutorUtil
+import com.intellij.util.ui.GraphicsUtil
 import java.awt.Color
 import java.awt.Font
 import java.awt.Graphics
@@ -600,9 +601,7 @@ object DsNesService {
         private val kind: BadgeKind,
     ) : EditorCustomElementRenderer {
         override fun calcWidthInPixels(inlay: Inlay<*>): Int {
-            val font = inlay.editor.colorsScheme.getFont(EditorFontType.PLAIN)
-            val fm = inlay.editor.contentComponent.getFontMetrics(font)
-            return (fm.stringWidth(label) + 16).coerceAtLeast(32)
+            return (DsInlayTextPainter.measureWidth(inlay.editor, label, EditorFontType.ITALIC) + 16).coerceAtLeast(32)
         }
 
         override fun paint(inlay: Inlay<*>, g: Graphics, targetRegion: Rectangle, textAttributes: TextAttributes) {
@@ -622,6 +621,7 @@ object DsNesService {
             }
             val oldColor = g.color
             val oldFont = g.font
+            val aaConfig = GraphicsUtil.setupAAPainting(g)
             try {
                 g.color = bg
                 g.fillRoundRect(
@@ -632,11 +632,11 @@ object DsNesService {
                     6,
                     6,
                 )
-                g.font = font
                 g.color = fg
                 val baseline = targetRegion.y + ((targetRegion.height - fm.height) / 2) + fm.ascent
-                g.drawString(label, targetRegion.x + 8, baseline)
+                DsInlayTextPainter.drawText(editor, g, label, EditorFontType.ITALIC, targetRegion.x + 8, baseline)
             } finally {
+                aaConfig.restore()
                 g.color = oldColor
                 g.font = oldFont
             }
@@ -648,9 +648,7 @@ object DsNesService {
     ) : EditorCustomElementRenderer {
         override fun calcWidthInPixels(inlay: Inlay<*>): Int {
             val editor = inlay.editor
-            val font = editor.colorsScheme.getFont(EditorFontType.PLAIN)
-            val fm = editor.contentComponent.getFontMetrics(font)
-            val maxW = lines.maxOfOrNull { fm.stringWidth("+ $it") } ?: 80
+            val maxW = lines.maxOfOrNull { DsInlayTextPainter.measureWidth(editor, "+ $it", EditorFontType.PLAIN) } ?: 80
             return maxW + 24
         }
 
@@ -672,11 +670,10 @@ object DsNesService {
             try {
                 g.color = bg
                 g.fillRect(targetRegion.x, targetRegion.y, targetRegion.width, targetRegion.height)
-                g.font = font
                 g.color = fg
                 for (i in lines.indices) {
                     val y = targetRegion.y + i * lineH + ((lineH - fm.height) / 2) + fm.ascent
-                    g.drawString("+ ${lines[i]}", targetRegion.x + 12, y)
+                    DsInlayTextPainter.drawText(editor, g, "+ ${lines[i]}", EditorFontType.PLAIN, targetRegion.x + 12, y)
                 }
             } finally {
                 g.color = oldColor

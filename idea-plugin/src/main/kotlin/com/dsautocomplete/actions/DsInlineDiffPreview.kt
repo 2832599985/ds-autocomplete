@@ -34,6 +34,7 @@ import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.util.ui.JBUI
+import com.intellij.util.ui.UIUtil
 import com.intellij.util.ui.WrapLayout
 import java.awt.BorderLayout
 import java.awt.Color
@@ -903,10 +904,12 @@ object DsInlineDiffPreview {
         }
 
         val scheme = EditorColorsManager.getInstance().globalScheme
-        val editorFont = Font(
-            scheme.editorFontName,
-            Font.PLAIN,
-            JBUI.scale(scheme.editorFontSize).coerceIn(11, 18),
+        val editorFont = UIUtil.getFontWithFallback(
+            Font(
+                scheme.editorFontName,
+                Font.PLAIN,
+                JBUI.scale(scheme.editorFontSize).coerceIn(11, 18),
+            ),
         )
         val previewArea = JTextPane().apply {
             isEditable = false

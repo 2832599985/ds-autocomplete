@@ -1,6 +1,7 @@
 package com.dsautocomplete.unit
 
 import com.dsautocomplete.completion.DsEditorActivityStartup
+import com.dsautocomplete.completion.DsInlayTextPainter
 import com.dsautocomplete.completion.DsNesService
 import com.dsautocomplete.completion.DsSyntaxHighlighter
 import com.dsautocomplete.completion.NesPhase
@@ -40,6 +41,8 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.awt.Color
+import java.awt.Font
+import java.awt.image.BufferedImage
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
@@ -1073,5 +1076,49 @@ class CursorParityFeaturesTest {
         )
         assertFalse(diverged.shouldEmitTail)
         assertNull(diverged.updatedPending)
+    }
+
+    @Test
+    fun inlayTextPainterResolvesCjkFallbackRunsAndDrawsWithoutMissingGlyphs() {
+        val latinOnlyFont = object : Font(Font.MONOSPACED, Font.PLAIN, 13) {
+            override fun canDisplay(codePoint: Int): Boolean = codePoint < 0x80 && super.canDisplay(codePoint)
+        }
+        val cjkSamples = listOf('采', '纳', '取', '消', '确', '认', '删', '除', '，', '·')
+        for (ch in cjkSamples) {
+            val resolved = DsInlayTextPainter.resolveDisplayableFallbackFont(ch.code, latinOnlyFont)
+            assertTrue(resolved.canDisplay(ch.code), "Fallback font must display '$ch' (U+${ch.code.toString(16)})")
+        }
+
+        val labels = listOf(
+            "  [Tab 确认删除 · Esc 取消] (删除无用的 javax.xml.crypto.Data 导入，避免与业务类 Data 冲突)",
+            "  + TestClass1 testClass1 = new TestClass1();  [Tab 采纳 · Esc 取消]",
+        )
+        val img = BufferedImage(1200, 64, BufferedImage.TYPE_INT_ARGB)
+        val g = img.createGraphics()
+        try {
+            for (label in labels) {
+                val runs = DsInlayTextPainter.splitFontRuns(label, latinOnlyFont) { cp ->
+                    DsInlayTextPainter.resolveDisplayableFallbackFont(cp, latinOnlyFont)
+                }
+                assertEquals(label, runs.joinToString("") { it.text })
+                assertTrue(runs.any { it.font === latinOnlyFont }, "Expected primary font runs for ASCII segments")
+                assertTrue(runs.any { it.font !== latinOnlyFont }, "Expected fallback font runs for CJK segments")
+                assertTrue(runs.none { it.text.isBlank() }, "Spaces should coalesce into adjacent runs: $runs")
+
+                var curX = 8
+                for (run in runs) {
+                    val cp = run.text.codePointAt(0)
+                    if (!Character.isWhitespace(cp)) {
+                        assertTrue(run.font.canDisplay(cp), "Run font must display '${run.text}'")
+                    }
+                    g.font = run.font
+                    g.drawString(run.text, curX, 32)
+                    curX += g.getFontMetrics(run.font).stringWidth(run.text)
+                }
+                assertTrue(curX > 8, "Measured rendered width must be positive")
+            }
+        } finally {
+            g.dispose()
+        }
     }
 }

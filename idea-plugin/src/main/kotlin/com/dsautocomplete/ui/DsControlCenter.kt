@@ -31,6 +31,8 @@ import com.intellij.psi.PsiDocumentManager
 import com.intellij.ui.awt.RelativePoint
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextArea
+import com.intellij.util.ui.JBUI
+import com.intellij.util.ui.UIUtil
 import java.awt.Component
 import java.awt.Dimension
 import java.awt.Font
@@ -569,7 +571,7 @@ object DsControlCenter {
         private val reportArea = JBTextArea().apply {
             isEditable = false
             lineWrap = false
-            font = Font(Font.MONOSPACED, Font.PLAIN, 12)
+            font = UIUtil.getFontWithFallback(Font(Font.MONOSPACED, Font.PLAIN, JBUI.scale(12)))
             text = buildDiagnosticsReportText()
             caretPosition = 0
         }
