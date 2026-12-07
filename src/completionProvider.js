@@ -22,13 +22,15 @@ const {
   getLanguageSelectors,
   isLanguageAllowedByDynamicSetting,
 } = require("./config");
-const { startRequest, endRequest, statBump } = require("./stats");
+const { startRequest, endRequest, statBump, recordDiagnosticEvent } = require("./stats");
 const {
   cacheKey,
   cacheGet,
   cacheGetFastHit,
   cacheGetSliding,
   cacheSet,
+  negativeCacheSet,
+  negativeCacheGet,
   InFlightCompletionCoalescer,
   rememberSuggestion,
   recoverSuggestion,
@@ -44,7 +46,7 @@ const {
   makeCompletionItem,
   makeCorrectionAwareItem,
 } = require("./postProcess");
-const { evaluateFIM, requestCommentToCode } = require("./transport");
+const { evaluateFIM, requestCommentToCode, isCircuitOpen } = require("./transport");
 const { updateStatusBarModel, showStatus, flashError } = require("./ui");
 
 // ══════════════════════════════════════════════════════════════════════
@@ -55,6 +57,13 @@ const { updateStatusBarModel, showStatus, flashError } = require("./ui");
 const INDENT_SUITE_LANGS = new Set(["python", "nim", "coffeescript"]);
 const SPECULATIVE_COOLDOWN_MS = 1500;
 const STATUS_LOADING_DELAY_MS = 280;
+
+function getDiagFileName(document) {
+  if (!document) return "";
+  if (document.fileName) return String(document.fileName).split(/[\\/]/).pop() || "";
+  const uriStr = document.uri && typeof document.uri.toString === "function" ? document.uri.toString() : "";
+  return uriStr ? (uriStr.split("/").pop() || "") : "";
+}
 
 function normalizeLF(s) {
   const str = String(s || "");
@@ -873,8 +882,18 @@ class DeepSeekCompletionProvider {
 
     if (shouldSkip(document, position)) {
       dbg("shouldSkip → []");
+      recordDiagnosticEvent({
+        outcome: "skipped",
+        reason: "should_skip",
+        fileName: getDiagFileName(document),
+        line: position.line,
+      });
       return [];
     }
+
+    const isAutoTrigger = context.triggerKind !== vscode.InlineCompletionTriggerKind.Explicit;
+    const negCacheEnabled = cfg.get("negativeCacheEnabled") !== false;
+    const diagFile = getDiagFileName(document);
 
     const model = cfg.get("model");
     const apiBase = String(cfg.get("apiBase") || "");
@@ -922,6 +941,12 @@ class DeepSeekCompletionProvider {
         if (finalFast) {
           if (this._debounceTimer) { clearTimeout(this._debounceTimer); this._debounceTimer = null; }
           if (this._pendingResolve) { endRequest("ignored"); this._pendingResolve([]); this._pendingResolve = null; }
+          recordDiagnosticEvent({
+            outcome: "shown",
+            reason: fastHit.isExactLine ? "fast_cache" : "sliding_cache",
+            fileName: diagFile,
+            line: position.line,
+          });
           return [buildAndRecordItem(finalFast, document, position, cfg, "fastCache")];
         }
       }
@@ -962,11 +987,41 @@ class DeepSeekCompletionProvider {
               effectiveMultiLine,
               multiLineMode
             );
-            if (finalAd) return [buildAndRecordItem(finalAd, document, position, cfg, "coalesce")];
+            if (finalAd) {
+              statBump("coalesceHits");
+              recordDiagnosticEvent({
+                outcome: "shown",
+                reason: "coalesce",
+                fileName: diagFile,
+                line: position.line,
+              });
+              return [buildAndRecordItem(finalAd, document, position, cfg, "coalesce")];
+            }
           }
           return [];
         }
         if (adoptedRaw === null) return [];
+      }
+    }
+
+    if (isAutoTrigger && !isCommentPre && negCacheEnabled) {
+      const negReason = negativeCacheGet({
+        model,
+        uri: docUri,
+        line: position.line,
+        linePrefix: linePrefixPre,
+        suffixHead: suffixHeadPre,
+      });
+      if (negReason) {
+        dbg(`negativeCache hit (${negReason}) → []`);
+        recordDiagnosticEvent({
+          outcome: "skipped",
+          reason: "negative_cache",
+          detail: negReason,
+          fileName: diagFile,
+          line: position.line,
+        });
+        return [];
       }
     }
 
@@ -1095,6 +1150,12 @@ class DeepSeekCompletionProvider {
             multiLineMode
           );
           if (final) {
+            recordDiagnosticEvent({
+              outcome: "shown",
+              reason: "cache",
+              fileName: diagFile,
+              line: position.line,
+            });
             safeResolve([buildAndRecordItem(final, document, position, cfg, "cache")]);
             return;
           }
@@ -1124,6 +1185,13 @@ class DeepSeekCompletionProvider {
                 multiLineMode
               );
               if (finalAd) {
+                statBump("coalesceHits");
+                recordDiagnosticEvent({
+                  outcome: "shown",
+                  reason: "coalesce",
+                  fileName: diagFile,
+                  line: position.line,
+                });
                 safeResolve([buildAndRecordItem(finalAd, document, position, cfg, "coalesce")]);
                 return;
               }
@@ -1197,12 +1265,57 @@ class DeepSeekCompletionProvider {
             slot.complete(null);
           }
 
-          if (callerCancelled || token.isCancellationRequested || !finalPre) {
-            stopLoading({ refreshTooltip: Boolean(finalPre && !callerCancelled && !token.isCancellationRequested) });
+          if (callerCancelled || token.isCancellationRequested || slotToken.isCancellationRequested) {
+            stopLoading({ refreshTooltip: false });
             safeResolve([]);
             return;
           }
 
+          if (!finalPre) {
+            const emptyApiResult = typeof result === "string" && !result.trim();
+            const postFiltered = typeof result === "string" && result.trim().length > 0;
+            if (emptyApiResult) {
+              if (isAutoTrigger && negCacheEnabled) {
+                negativeCacheSet({ model, uri: docUri, line: position.line, linePrefix, suffixHead }, "empty");
+              }
+              recordDiagnosticEvent({
+                outcome: "skipped",
+                reason: "empty_response",
+                fileName: diagFile,
+                line: position.line,
+              });
+            } else if (postFiltered) {
+              if (isAutoTrigger && negCacheEnabled) {
+                negativeCacheSet({ model, uri: docUri, line: position.line, linePrefix, suffixHead }, "postprocess_drop");
+              }
+              recordDiagnosticEvent({
+                outcome: "skipped",
+                reason: "postprocess_filtered",
+                detail: `raw=${result.length}c`,
+                fileName: diagFile,
+                line: position.line,
+              });
+            } else if (result === null && !isCircuitOpen(apiBase)) {
+              recordDiagnosticEvent({
+                outcome: "skipped",
+                reason: "empty_response",
+                fileName: diagFile,
+                line: position.line,
+              });
+            }
+            stopLoading({ refreshTooltip: false });
+            safeResolve([]);
+            return;
+          }
+
+          recordDiagnosticEvent({
+            outcome: "shown",
+            reason: "api",
+            ttftMs: state.stats.lastTtftMs || null,
+            latencyMs: state.stats.lastLatencyMs || null,
+            fileName: diagFile,
+            line: position.line,
+          });
           stopLoading({ refreshTooltip: true });
           safeResolve([buildAndRecordItem(finalPre, document, position, cfg, "API")]);
         } catch (err) {
@@ -1213,6 +1326,13 @@ class DeepSeekCompletionProvider {
             return;
           }
           stopLoading({ refreshTooltip: false });
+          recordDiagnosticEvent({
+            outcome: "skipped",
+            reason: "error",
+            detail: err && err.message ? err.message : "unknown error",
+            fileName: diagFile,
+            line: position.line,
+          });
           if (err.message !== "canceled") {
             console.error("[DS Autocomplete]", err.message, err.stack?.slice(0, 300));
             flashError(`DS: ${String(err.message).slice(0, 40)}`);
@@ -1428,10 +1548,41 @@ function registerCompletionFeature(context, selectors) {
           }
         } catch {}
         if (!typingAlong) {
+          const rejAnchor = state.ghostAnchor;
           endRequest("rejected");
           dbg("ghost rejected (cursor moved away from ghost end)");
           state.ghostAnchor = null;
           state.lastSuggestion = null;
+          const liveCfg = config();
+          if (rejAnchor && liveCfg.get("negativeCacheEnabled") !== false) {
+            try {
+              const doc0 = editor.document;
+              const startLineText = safeLineAt(doc0, rejAnchor.startLine).text;
+              const rejLinePrefix = startLineText.slice(0, rejAnchor.startCharacter);
+              const anchorOff = doc0.offsetAt(new vscode.Position(rejAnchor.startLine, rejAnchor.startCharacter));
+              const maxSuf = liveCfg.get("maxSuffixChars");
+              const sufLen = typeof maxSuf === "number" && Number.isFinite(maxSuf) && maxSuf >= 0
+                ? Math.min(200, maxSuf)
+                : 200;
+              const rejSuffixHead = doc0.getText().slice(anchorOff, anchorOff + sufLen);
+              negativeCacheSet(
+                {
+                  model: liveCfg.get("model"),
+                  uri: rejAnchor.uri,
+                  line: rejAnchor.startLine,
+                  linePrefix: rejLinePrefix,
+                  suffixHead: rejSuffixHead,
+                },
+                "rejected"
+              );
+              recordDiagnosticEvent({
+                outcome: "rejected",
+                reason: "user_moved_cursor",
+                fileName: getDiagFileName(doc0),
+                line: rejAnchor.startLine,
+              });
+            } catch {}
+          }
         }
       }
 

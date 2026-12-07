@@ -1,6 +1,7 @@
 package com.dsautocomplete.settings
 
 import com.dsautocomplete.core.cache.InFlightCompletionCoalescer
+import com.dsautocomplete.core.cache.NegativeCompletionCache
 import com.dsautocomplete.core.cache.PrefixSlidingCache
 import com.dsautocomplete.core.cache.RecentEditsTracker
 import com.dsautocomplete.core.context.JavaPsiContextExtractor
@@ -214,10 +215,25 @@ class DsRuntimeService : Disposable {
         }
     }
 
+    private val sharedAppScheduler: ScheduledExecutorService? = try {
+        if (ApplicationManager.getApplication() != null) {
+            AppExecutorUtil.getAppScheduledExecutorService()
+        } else {
+            null
+        }
+    } catch (e: ProcessCanceledException) {
+        throw e
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Throwable) {
+        null
+    }
+
     val telemetry: DsTelemetry = DsTelemetry()
-    val transport: DeepSeekTransport = DeepSeekTransport(telemetry)
+    val transport: DeepSeekTransport = DeepSeekTransport(telemetry, cancelWatcherScheduler = sharedAppScheduler)
     val cache: PrefixSlidingCache = PrefixSlidingCache()
-    val coalescer: InFlightCompletionCoalescer = InFlightCompletionCoalescer()
+    val negativeCache: NegativeCompletionCache = NegativeCompletionCache()
+    val coalescer: InFlightCompletionCoalescer = InFlightCompletionCoalescer(scheduler = sharedAppScheduler)
     val recentEdits: RecentEditsTracker = RecentEditsTracker()
 
     private val neighborDocCache = NeighborDocCache(maxEntries = 24)
@@ -540,9 +556,10 @@ class DsRuntimeService : Disposable {
         disposeEpoch.incrementAndGet()
         cancelAndClearPendingFutures(pendingScheduledFutures, mayInterrupt = false)
         cancelAndClearPendingFutures(pendingWarmUpFutures, mayInterrupt = true)
-        coalescer.cancelAll()
-        transport.supersedeAll()
+        coalescer.close()
+        transport.close()
         cache.clear()
+        negativeCache.clear()
         neighborDocCache.clear()
         javaPsiContextCache.clear()
         recentEdits.clear()

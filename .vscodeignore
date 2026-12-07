@@ -1,6 +1,7 @@
 node_modules
 .git
 *.vsix
+bench/
 test/
 scripts/
 idea-plugin/

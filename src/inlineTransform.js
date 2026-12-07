@@ -21,6 +21,7 @@ const { state } = require("./state");
 const { config, getApiKey, isEditorReadonly, getLanguageSelectors } = require("./config");
 const { stripTrailingLineComment, stripDocCommentTags, verifyCodePreserved } = require("./lexer");
 const { requestChat } = require("./transport");
+const { stripTransformLeakage } = require("./postProcess");
 const { updateStatusBarModel, showStatus, flashError, showMissingApiKeyWarning } = require("./ui");
 const {
   computeLineDiffHunks,
@@ -378,7 +379,8 @@ function isTransformCommentLine(trimmed) {
 }
 
 function cleanTransformOutput(raw, document, editRange, selectedText, isBlockSelection) {
-  let out = String(raw || "")
+  const docLang = document && document.languageId ? document.languageId : "";
+  let out = stripTransformLeakage(raw, docLang)
     .replace(/\r\n?/g, "\n")
     .replace(RE_DSML_TAIL, "")
     .replace(RE_CURSOR_TAG, "")

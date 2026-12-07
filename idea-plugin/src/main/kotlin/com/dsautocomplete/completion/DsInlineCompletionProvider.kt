@@ -61,6 +61,7 @@ import kotlinx.coroutines.withContext
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import javax.swing.JComponent
 import kotlin.coroutines.resume
@@ -360,6 +361,12 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
         } ?: return InlineCompletionSuggestion.Empty
 
         if (PolyglotContextEngine.shouldSkip(initial.snapshot, initial.caretOffset, contextOpts)) {
+            runtime.telemetry.recordDiagnosticEvent(
+                outcome = "skipped",
+                reason = "should_skip",
+                fileName = initial.snapshot.fileName,
+                line = initial.lineNumber,
+            )
             return InlineCompletionSuggestion.Empty
         }
 
@@ -415,6 +422,12 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                     } else {
                         runtime.telemetry.bumpSlidingHits()
                     }
+                    runtime.telemetry.recordDiagnosticEvent(
+                        outcome = "shown",
+                        reason = if (fastHit.isExactLine) "fast_cache" else "sliding_cache",
+                        fileName = initial.snapshot.fileName,
+                        line = initial.lineNumber,
+                    )
                     return emitSuggestion(runtime, initial.snapshot.uri, initial.caretOffset, finalText)
                 }
             }
@@ -448,11 +461,45 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                         )
                         if (finalText.isNotEmpty()) {
                             if (shouldSuppressAfterFetch(request.editor, isDirectManualCall, settings.preferIdeLookupOnTab)) {
+                                runtime.telemetry.recordDiagnosticEvent(
+                                    outcome = "skipped",
+                                    reason = "suppressed_by_ide",
+                                    fileName = initial.snapshot.fileName,
+                                    line = initial.lineNumber,
+                                )
                                 return InlineCompletionSuggestion.Empty
                             }
+                            runtime.telemetry.bumpCoalesceHits()
+                            runtime.telemetry.recordDiagnosticEvent(
+                                outcome = "shown",
+                                reason = "coalesce",
+                                fileName = initial.snapshot.fileName,
+                                line = initial.lineNumber,
+                            )
                             return emitSuggestion(runtime, initial.snapshot.uri, initial.caretOffset, finalText)
                         }
                     }
+                }
+            }
+
+            if (settings.negativeCacheEnabled) {
+                val negReason = runtime.negativeCache.getReason(
+                    model = cacheModelKey,
+                    uri = initial.snapshot.uri,
+                    line = initial.lineNumber,
+                    linePrefix = initial.linePrefix,
+                    suffixHead = initial.suffixHead,
+                )
+                if (negReason != null) {
+                    runtime.telemetry.bumpNegativeCacheHits()
+                    runtime.telemetry.recordDiagnosticEvent(
+                        outcome = "skipped",
+                        reason = "negative_cache",
+                        detail = negReason,
+                        fileName = initial.snapshot.fileName,
+                        line = initial.lineNumber,
+                    )
+                    return InlineCompletionSuggestion.Empty
                 }
             }
         }
@@ -534,6 +581,12 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                 )
                 if (finalText.isNotEmpty()) {
                     runtime.telemetry.bumpCacheHits()
+                    runtime.telemetry.recordDiagnosticEvent(
+                        outcome = "shown",
+                        reason = "exact_cache",
+                        fileName = initial.snapshot.fileName,
+                        line = initial.lineNumber,
+                    )
                     return emitSuggestion(runtime, initial.snapshot.uri, initial.caretOffset, finalText)
                 }
             }
@@ -666,6 +719,9 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                 } else {
                     val cancelRequested = AtomicBoolean(false)
                     val streamCancelRef = AtomicReference<(() -> Unit)?>(null)
+                    val rawWasBlank = AtomicBoolean(false)
+                    val postProcessDropped = AtomicBoolean(false)
+                    val rawDropLen = AtomicInteger(0)
                     val resultFuture = CompletableFuture<String?>()
                     val registration = runtime.coalescer.register(
                         model = cacheModelKey,
@@ -715,6 +771,14 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                                 } else {
                                     null
                                 }
+                                if (!cancelRequested.get() && processed == null && raw != null) {
+                                    if (raw.isBlank()) {
+                                        rawWasBlank.set(true)
+                                    } else {
+                                        rawDropLen.set(raw.length)
+                                        postProcessDropped.set(true)
+                                    }
+                                }
                                 if (!processed.isNullOrBlank() && !cancelRequested.get()) {
                                     runtime.cache.put(
                                         key = cacheKey,
@@ -742,6 +806,44 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
 
                     val fimProcessed = awaitFutureWithCoalescerCancel(resultFuture, registration)
                     if (isCancelled() || fimProcessed.isNullOrBlank()) {
+                        if (!isCancelled()) {
+                            if (rawWasBlank.get()) {
+                                if (!isDirectManualCall && !snap.isComment && settings.negativeCacheEnabled) {
+                                    runtime.negativeCache.record(
+                                        model = cacheModelKey,
+                                        uri = snap.snapshot.uri,
+                                        line = snap.lineNumber,
+                                        linePrefix = initial.linePrefix,
+                                        suffixHead = initial.suffixHead,
+                                        reason = "empty",
+                                    )
+                                }
+                                runtime.telemetry.recordDiagnosticEvent(
+                                    outcome = "skipped",
+                                    reason = "empty_response",
+                                    fileName = snap.snapshot.fileName,
+                                    line = snap.lineNumber,
+                                )
+                            } else if (postProcessDropped.get()) {
+                                if (!isDirectManualCall && !snap.isComment && settings.negativeCacheEnabled) {
+                                    runtime.negativeCache.record(
+                                        model = cacheModelKey,
+                                        uri = snap.snapshot.uri,
+                                        line = snap.lineNumber,
+                                        linePrefix = initial.linePrefix,
+                                        suffixHead = initial.suffixHead,
+                                        reason = "postprocess_drop",
+                                    )
+                                }
+                                runtime.telemetry.recordDiagnosticEvent(
+                                    outcome = "skipped",
+                                    reason = "postprocess_filtered",
+                                    detail = "raw=${rawDropLen.get()}c",
+                                    fileName = snap.snapshot.fileName,
+                                    line = snap.lineNumber,
+                                )
+                            }
+                        }
                         ""
                     } else {
                         fimProcessed
@@ -755,8 +857,23 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                 return InlineCompletionSuggestion.Empty
             }
             if (shouldSuppressAfterFetch(request.editor, isDirectManualCall, settings.preferIdeLookupOnTab)) {
+                runtime.telemetry.recordDiagnosticEvent(
+                    outcome = "skipped",
+                    reason = "suppressed_by_ide",
+                    fileName = snap.snapshot.fileName,
+                    line = snap.lineNumber,
+                )
                 return InlineCompletionSuggestion.Empty
             }
+            val telemetrySnap = runtime.telemetry.snapshot()
+            runtime.telemetry.recordDiagnosticEvent(
+                outcome = "shown",
+                reason = if (snap.isComment) "comment_to_code" else "api",
+                ttftMs = if (telemetrySnap.hasTtftSample) telemetrySnap.lastTtftMs else null,
+                latencyMs = if (telemetrySnap.hasLatencySample) telemetrySnap.lastLatencyMs else null,
+                fileName = snap.snapshot.fileName,
+                line = snap.lineNumber,
+            )
             return emitSuggestion(runtime, snap.snapshot.uri, snap.caretOffset, finalText)
         } catch (ce: CancellationException) {
             throw ce
@@ -764,6 +881,13 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
             if (!isCancelled()) {
                 runtime.telemetry.bumpErrors()
                 val shortErr = (t.message ?: t.javaClass.simpleName).replace('\n', ' ').take(40)
+                runtime.telemetry.recordDiagnosticEvent(
+                    outcome = "skipped",
+                    reason = "error",
+                    detail = shortErr,
+                    fileName = snap.snapshot.fileName,
+                    line = snap.lineNumber,
+                )
                 runtime.showTransientStatus("DS: $shortErr", autoClearMs = 4500L)
             }
             return InlineCompletionSuggestion.Empty

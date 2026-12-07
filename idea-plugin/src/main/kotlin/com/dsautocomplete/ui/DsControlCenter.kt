@@ -327,6 +327,7 @@ object DsControlCenter {
             thinking = state.effectiveThinkingLevel(),
             apiBase = state.effectiveApiBase(),
             circuitEndpoints = runtime.transport.getCircuitDiagnosticSnapshots(),
+            negativeCacheSize = runtime.negativeCache.size(),
         )
         return sanitizePlainText(rawReport)
     }
@@ -375,6 +376,7 @@ object DsControlCenter {
                 override fun actionPerformed(e: ActionEvent?) {
                     val runtime = DsRuntimeService.getInstance()
                     runtime.telemetry.reset()
+                    runtime.negativeCache.clear()
                     runtime.notifyStatusChanged()
                     reportArea.text = buildDiagnosticsReportText()
                     reportArea.caretPosition = 0

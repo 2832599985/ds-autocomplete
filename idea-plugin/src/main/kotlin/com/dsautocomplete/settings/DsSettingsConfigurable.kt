@@ -381,6 +381,13 @@ class DsSettingsConfigurable : SearchableConfigurable {
             populateModelCombo(normalizedModel, normalizedApiBase)
         }
 
+        if (normalizedApiBase != oldApiBase) {
+            runtime.transport.resetCircuitBreaker()
+        }
+        if (!state.negativeCacheEnabled) {
+            runtime.negativeCache.clear()
+        }
+
         if (normalizedApiBase != oldApiBase ||
             normalizedModel != oldModel ||
             kotlin.math.abs(state.temperature - oldTemperature) > 1e-4f ||
@@ -388,6 +395,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
             state.effectiveCompletionLengthMode() != oldLengthMode
         ) {
             runtime.cache.clear()
+            runtime.negativeCache.clear()
         }
 
         val resolvedKey = String(apiKeyField.password).trim().ifEmpty {

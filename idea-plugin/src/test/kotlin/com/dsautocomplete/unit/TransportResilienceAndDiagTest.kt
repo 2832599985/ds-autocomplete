@@ -362,6 +362,9 @@ class TransportResilienceAndDiagTest {
         injectedTransportExec.shutdownNow()
 
         // Default owned cancel-watcher scheduler shuts down on close() without thread accumulation
+        val baselineTransportThreads = Thread.getAllStackTraces().keys
+            .filter { it.name.contains("ds-transport-cancel-watcher") }
+            .toHashSet()
         repeat(4) { idx ->
             val t = DeepSeekTransport()
             val cfg = baseConfig(apiBase)
@@ -385,7 +388,7 @@ class TransportResilienceAndDiagTest {
         var aliveTransportThreads = 0
         for (attempt in 0 until 40) {
             aliveTransportThreads = Thread.getAllStackTraces().keys.count {
-                it.isAlive && it.name.contains("ds-transport-cancel-watcher")
+                it.isAlive && it.name.contains("ds-transport-cancel-watcher") && it !in baselineTransportThreads
             }
             if (aliveTransportThreads == 0) break
             Thread.sleep(25)
@@ -404,6 +407,9 @@ class TransportResilienceAndDiagTest {
         injectedCoalesceExec.shutdownNow()
 
         // Coalescer: owned scheduler shuts down cleanly on close()
+        val baselineCoalescerThreads = Thread.getAllStackTraces().keys
+            .filter { it.name.contains("ds-inflight-coalescer") }
+            .toHashSet()
         repeat(4) { idx ->
             val coalescer = InFlightCompletionCoalescer(orphanGraceMs = 5_000L)
             val reg = coalescer.register("m1", "file:///A.kt", idx, "p$idx", "s") {}
@@ -413,7 +419,7 @@ class TransportResilienceAndDiagTest {
         var aliveCoalescerThreads = 0
         for (attempt in 0 until 40) {
             aliveCoalescerThreads = Thread.getAllStackTraces().keys.count {
-                it.isAlive && it.name.contains("ds-inflight-coalescer")
+                it.isAlive && it.name.contains("ds-inflight-coalescer") && it !in baselineCoalescerThreads
             }
             if (aliveCoalescerThreads == 0) break
             Thread.sleep(25)

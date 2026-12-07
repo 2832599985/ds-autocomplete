@@ -9,6 +9,7 @@ const { stripDocCommentTags, cleanDocCommentBlock, verifyCodePreserved, scanCode
 const { supersedeActiveRequest, warmUpConnection } = require("./src/transport");
 const { initStatusBar, showStatus, registerUiCommands } = require("./src/ui");
 const { registerCompletionFeature } = require("./src/completionProvider");
+const { clearAllInlinePreviews } = require("./src/inlineDiffPreview");
 const { pickVisibleHintLine, registerInlineTransformFeatures } = require("./src/inlineTransform");
 const { registerNextEditCommand } = require("./src/nextEdit");
 
@@ -73,6 +74,7 @@ function activate(context) {
 function deactivate() {
   // 在途 HTTP 请求、定时器、装饰器、输出面板、状态一并释放, 不留泄漏/延迟回调
   supersedeActiveRequest();
+  clearAllInlinePreviews();
   if (state.statusTimer) { clearTimeout(state.statusTimer); state.statusTimer = null; }
   if (state.cursorTriggerTimer) { clearTimeout(state.cursorTriggerTimer); state.cursorTriggerTimer = null; }
   if (state.chainedTabTimer) { clearTimeout(state.chainedTabTimer); state.chainedTabTimer = null; }

@@ -51,7 +51,9 @@ object DsSelectionHelper {
     private const val HIGHLIGHT_FLASH_MS = 1100L
 
     @Volatile
-    var previewBeforeApplyProvider: () -> Boolean = { true }
+    var previewBeforeApplyProvider: () -> Boolean = {
+        DsSettingsService.getInstanceOrNull()?.state?.previewBeforeApply ?: true
+    }
 
     internal fun createThrottledProgressReporter(indicator: ProgressIndicator): (Int, Long?) -> Unit {
         val lastUpdateMs = AtomicLong(0L)
