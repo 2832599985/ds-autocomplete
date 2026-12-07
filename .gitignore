@@ -1,3 +1,6 @@
 *.vsix
 .DS_Store
 test/live-prod-benchmark.*.txt
+idea-plugin/.gradle/
+idea-plugin/build/
+idea-plugin/.intellijPlatform/

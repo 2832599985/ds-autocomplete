@@ -1,0 +1,122 @@
+<idea-plugin>
+    <id>com.dsautocomplete.idea</id>
+    <name>DS Autocomplete</name>
+    <vendor url="https://github.com/heshuren371/ds-autocomplete">ds-autocomplete</vendor>
+    <description><![CDATA[
+    DeepSeek V4/V4.1 inline code autocomplete, selection inline edit, comment generation, next-edit prediction, and Java PSI context integration for IntelliJ IDEA.
+    ]]></description>
+
+    <depends>com.intellij.modules.platform</depends>
+    <depends>com.intellij.modules.java</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <inline.completion.provider
+            implementation="com.dsautocomplete.completion.DsInlineCompletionProvider"/>
+
+        <applicationService
+            serviceImplementation="com.dsautocomplete.settings.DsSettingsService"/>
+        <applicationService
+            serviceImplementation="com.dsautocomplete.settings.DsRuntimeService"/>
+
+        <applicationConfigurable
+            parentId="tools"
+            instance="com.dsautocomplete.settings.DsSettingsConfigurable"
+            id="com.dsautocomplete.settings"
+            displayName="DS Autocomplete"/>
+
+        <statusBarWidgetFactory
+            id="DsAutocompleteStatusWidget"
+            implementation="com.dsautocomplete.ui.DsStatusBarWidgetFactory"/>
+
+        <postStartupActivity
+            implementation="com.dsautocomplete.completion.DsEditorActivityStartup"/>
+
+        <notificationGroup
+            id="DS Autocomplete"
+            displayType="BALLOON"/>
+
+        <intentionAction>
+            <language/>
+            <className>com.dsautocomplete.intentions.DsInlineEditIntention</className>
+            <category>DS Autocomplete</category>
+            <skipBeforeAfter>true</skipBeforeAfter>
+        </intentionAction>
+        <intentionAction>
+            <language/>
+            <className>com.dsautocomplete.intentions.DsOptimizeSelectionIntention</className>
+            <category>DS Autocomplete</category>
+            <skipBeforeAfter>true</skipBeforeAfter>
+        </intentionAction>
+        <intentionAction>
+            <language/>
+            <className>com.dsautocomplete.intentions.DsFixBugsSelectionIntention</className>
+            <category>DS Autocomplete</category>
+            <skipBeforeAfter>true</skipBeforeAfter>
+        </intentionAction>
+        <intentionAction>
+            <language/>
+            <className>com.dsautocomplete.intentions.DsGenerateCommentsIntention</className>
+            <category>DS Autocomplete</category>
+            <skipBeforeAfter>true</skipBeforeAfter>
+        </intentionAction>
+    </extensions>
+
+    <actions>
+        <group id="DsAutocomplete.EditorPopupGroup" text="DS Autocomplete" popup="false">
+            <separator/>
+            <action
+                id="DsAutocomplete.InlineEdit"
+                class="com.dsautocomplete.actions.DsInlineEditAction"
+                text="DS: AI 修改选中代码..."
+                description="使用 DeepSeek AI 按输入要求修改当前选中代码">
+                <keyboard-shortcut keymap="$default" first-keystroke="control alt K"/>
+            </action>
+            <action
+                id="DsAutocomplete.OptimizeSelection"
+                class="com.dsautocomplete.actions.DsOptimizeSelectionAction"
+                text="DS: 优化选中代码"
+                description="优化选中代码的可读性与性能，保持签名和行为不变"/>
+            <action
+                id="DsAutocomplete.FixBugsSelection"
+                class="com.dsautocomplete.actions.DsFixBugsSelectionAction"
+                text="DS: 找出并修复选中代码 Bug"
+                description="定位并修复选中代码中的潜在缺陷"/>
+            <action
+                id="DsAutocomplete.GenerateComments"
+                class="com.dsautocomplete.actions.DsGenerateCommentsAction"
+                text="DS: 生成代码注释"
+                description="为选中代码或当前文件生成中文文档与关键逻辑行内注释"/>
+            <separator/>
+            <add-to-group group-id="EditorPopupMenu" anchor="first"/>
+        </group>
+
+        <group id="DsAutocomplete.ToolsGroup" text="DS Autocomplete" popup="true">
+            <action
+                id="DsAutocomplete.SwitchModel"
+                class="com.dsautocomplete.actions.DsSwitchModelAction"
+                text="切换模型 / 思考强度..."
+                description="打开 DS Autocomplete 控制中心">
+                <keyboard-shortcut keymap="$default" first-keystroke="control alt M"/>
+            </action>
+            <action
+                id="DsAutocomplete.NextEdit"
+                class="com.dsautocomplete.actions.DsNextEditAction"
+                text="预测下一处编辑"
+                description="基于最近编辑预测文件中下一处可能修改">
+                <keyboard-shortcut keymap="$default" first-keystroke="alt shift N"/>
+            </action>
+            <separator/>
+            <action
+                id="DsAutocomplete.ToggleEnabled"
+                class="com.dsautocomplete.actions.DsToggleEnabledAction"
+                text="暂停/恢复自动补全"
+                description="切换行内代码自动补全开关"/>
+            <action
+                id="DsAutocomplete.OpenSettings"
+                class="com.dsautocomplete.actions.DsOpenSettingsAction"
+                text="插件设置..."
+                description="打开 DS Autocomplete 配置面板"/>
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+        </group>
+    </actions>
+</idea-plugin>

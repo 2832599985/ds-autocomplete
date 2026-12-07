@@ -1,0 +1,497 @@
+package com.dsautocomplete.unit
+
+import com.dsautocomplete.core.context.PolyglotContextEngine
+import com.dsautocomplete.core.model.DocumentSnapshot
+import com.dsautocomplete.core.model.PostProcessOptions
+import com.dsautocomplete.core.postprocess.PostProcessor
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+
+class PostProcessorTest {
+
+    private fun docWithCaret(
+        markedText: String,
+        languageId: String,
+        fileName: String = "Sample.$languageId",
+    ): Pair<DocumentSnapshot, Int> {
+        val idx = markedText.indexOf('§')
+        require(idx >= 0) { "Test fixture must contain caret marker §" }
+        val cleanText = markedText.substring(0, idx) + markedText.substring(idx + 1)
+        val doc = DocumentSnapshot(
+            uri = "file:///workspace/$fileName",
+            fileName = fileName,
+            text = cleanText,
+            languageId = languageId,
+        )
+        return doc to idx
+    }
+
+    @Test
+    fun cleanCompletionNormalizesCrlfAndBareCrToLf() {
+        val raw = "int a = 1;\r\nint b = 2;\rint c = 3;\r\n"
+        val cleaned = PostProcessor.cleanCompletion(raw, multiLine = true)
+        assertFalse('\r' in cleaned)
+        assertEquals("int a = 1;\nint b = 2;\nint c = 3;", cleaned)
+    }
+
+    @Test
+    fun cleanCompletionStripsDsmlSingleAndDoublePipeTails() {
+        val fullWidth = "return x + 1;\n<\uFF5CDSML\uFF5Cfunction_calls>\n<invoke name=\"foo\"/>"
+        assertEquals("return x + 1;", PostProcessor.cleanCompletion(fullWidth, multiLine = true))
+
+        val asciiPipe = "return y;\n<|DSML|invoke>garbage"
+        assertEquals("return y;", PostProcessor.cleanCompletion(asciiPipe, multiLine = true))
+
+        val closingPipe = "return z;\n</|dsml|thought>more"
+        assertEquals("return z;", PostProcessor.cleanCompletion(closingPipe, multiLine = true))
+    }
+
+    @Test
+    fun cleanCompletionStripsFimMarkersCursorAndMarkdownFences() {
+        val raw = "```java\n" +
+            "<\uFF5Cfim\u2581begin\uFF5C><cursor>int n = 42;</cursor><\uFF5Cfim\u2581hole\uFF5C>\n" +
+            "return n;<\uFF5Cfim\u2581end\uFF5C><\uFF5Cend\u2581of\u2581sentence\uFF5C><|endoftext|>\n" +
+            "```"
+
+        val cleaned = PostProcessor.cleanCompletion(raw, multiLine = true)
+        assertEquals("int n = 42;\nreturn n;", cleaned)
+    }
+
+    @Test
+    fun cleanCompletionCollapsesMultiBlankLinesAndRespectsSingleLine() {
+        val raw = "int a = 1;\n\n\n\nint b = 2;   \n"
+        assertEquals("int a = 1;\n\nint b = 2;", PostProcessor.cleanCompletion(raw, multiLine = true))
+        assertEquals("int a = 1;", PostProcessor.cleanCompletion(raw, multiLine = false))
+        assertEquals("", PostProcessor.cleanCompletion(null, multiLine = true))
+    }
+
+    @Test
+    fun postProcessCompletionWholeLineOverlapPrefix0a() {
+        val (doc, caret) = docWithCaret(
+            """
+            class EchoTest {
+                void run() {
+                    int a = 1;
+                    int b = 2;
+                    §
+                }
+            }
+            """.trimIndent(),
+            "java",
+            "EchoTest.java",
+        )
+        val raw = "        int a = 1;\n        int b = 2;\n        int c = a + b;"
+        val out = PostProcessor.postProcessCompletion(raw, doc, caret)
+        assertEquals("int c = a + b;", out)
+    }
+
+    @Test
+    fun postProcessCompletionAnnotationDedup0aAnn() {
+        val (doc, caret) = docWithCaret(
+            """
+            class Child extends Object {
+                @Override
+                §
+            }
+            """.trimIndent(),
+            "java",
+            "Child.java",
+        )
+        val raw = "@Override\n    public String toString() {\n        return \"child\";\n    }"
+        val out = PostProcessor.postProcessCompletion(raw, doc, caret)
+        assertFalse(out.contains("@Override"))
+        assertEquals("public String toString() {\n        return \"child\";\n    }", out)
+    }
+
+    @Test
+    fun postProcessCompletionInlineEchoDedup0b() {
+        val (braceDoc, braceCaret) = docWithCaret(
+            "class A {\n    void run() {§\n    }\n}",
+            "java",
+            "A.java",
+        )
+        assertEquals(
+            "\n        step();",
+            PostProcessor.postProcessCompletion("{\n        step();\n    }", braceDoc, braceCaret),
+        )
+
+        val (objDoc, objCaret) = docWithCaret(
+            "const obj = {§};",
+            "typescript",
+            "obj.ts",
+        )
+        assertEquals("{ a: 1 }", PostProcessor.postProcessCompletion("{ a: 1 }", objDoc, objCaret))
+
+        val (dotDoc, dotCaret) = docWithCaret(
+            "class B {\n    void f(java.util.List<String> items) {\n        items.§\n    }\n}",
+            "java",
+            "B.java",
+        )
+        assertEquals("stream().toList();", PostProcessor.postProcessCompletion(".stream().toList();", dotDoc, dotCaret))
+
+        val (wordDoc, wordCaret) = docWithCaret(
+            "int val = order.get§",
+            "java",
+            "C.java",
+        )
+        assertEquals("Total();", PostProcessor.postProcessCompletion("getTotal();", wordDoc, wordCaret))
+        assertEquals(
+            "getTotal();",
+            PostProcessor.postProcessCompletion(
+                "getTotal();",
+                wordDoc,
+                wordCaret,
+                PostProcessOptions(multiLine = true, replacePartialWord = true),
+            ),
+        )
+    }
+
+    @Test
+    fun postProcessCompletionSuffixPrefixOverlap1() {
+        val (doc, caret) = docWithCaret(
+            "int sum = § + bonus;",
+            "java",
+            "Sum.java",
+        )
+        assertEquals("base", PostProcessor.postProcessCompletion("base + bonus;", doc, caret))
+    }
+
+    @Test
+    fun postProcessCompletionAutoCloseOverlap1b() {
+        val (quoteDoc, quoteCaret) = docWithCaret("String s = \"hel§\";", "java", "Q.java")
+        assertEquals("lo", PostProcessor.postProcessCompletion("lo\";", quoteDoc, quoteCaret))
+
+        val (parenDoc, parenCaret) = docWithCaret("call(§)", "java", "P.java")
+        assertEquals("arg1, arg2", PostProcessor.postProcessCompletion("arg1, arg2)", parenDoc, parenCaret))
+
+        val (bracketDoc, bracketCaret) = docWithCaret("int v = arr[§];", "java", "Br.java")
+        assertEquals("idx + 1", PostProcessor.postProcessCompletion("idx + 1]", bracketDoc, bracketCaret))
+
+        val (semiDoc, semiCaret) = docWithCaret("int x = §;", "java", "Se.java")
+        assertEquals("42", PostProcessor.postProcessCompletion("42;", semiDoc, semiCaret))
+    }
+
+    @Test
+    fun postProcessCompletionJavaTripleQuoteDedup1c() {
+        val (doc, caret) = docWithCaret(
+            """
+            class Sql {
+                String query = ""${'"'}
+                    SELECT id
+                    §
+                    ""${'"'};
+            }
+            """.trimIndent(),
+            "java",
+            "Sql.java",
+        )
+        val raw = "FROM orders\n        WHERE active = true\n        \"\"\";"
+        val out = PostProcessor.postProcessCompletion(raw, doc, caret)
+        assertEquals("FROM orders\n        WHERE active = true", out)
+    }
+
+    @Test
+    fun postProcessCompletionIndentAlignmentSpacesAndTabs() {
+        // Tab-indented Go file aligns relative indentation to tab cursor indent
+        val (goDoc, goCaret) = docWithCaret(
+            "func f(ok bool) {\n\tif ok {\n\t\t§\n\t}\n}\n",
+            "go",
+            "f.go",
+        )
+        val goRaw = "  if err := step(); err != nil {\n      return\n  }"
+        val goOut = PostProcessor.postProcessCompletion(goRaw, goDoc, goCaret)
+        assertEquals("if err := step(); err != nil {\n\t\t\treturn\n\t\t}", goOut)
+
+        // Single-line completion inside leading whitespace fills remaining indent
+        val (pyDoc, pyCaret) = docWithCaret("def f():\n    §\n", "python", "f.py")
+        val insideCaret = pyCaret - 2 // strictly inside 4-space indent
+        val singleOut = PostProcessor.postProcessCompletion("    return 1", pyDoc, insideCaret)
+        assertEquals("  return 1", singleOut)
+    }
+
+    @Test
+    fun postProcessCompletionFluentDotChainIndentAlignment() {
+        val (doc, caret) = docWithCaret(
+            """
+            class Pipeline {
+                java.util.List<String> clean(java.util.List<String> items) {
+                    return items.stream()
+                    §
+                }
+            }
+            """.trimIndent(),
+            "java",
+            "Pipeline.java",
+        )
+        val raw = "            .filter(s -> !s.isBlank())\n            .map(String::trim)\n            .toList();"
+        val out = PostProcessor.postProcessCompletion(raw, doc, caret)
+        assertEquals(
+            "    .filter(s -> !s.isBlank())\n            .map(String::trim)\n            .toList();",
+            out,
+        )
+    }
+
+    @Test
+    fun postProcessCompletionStripsLeadingBlankLinesOnBlankIndentedLineJ407() {
+        val (doc, caret) = docWithCaret(
+            """
+            public class Builder {
+                private String name;
+                        §
+            }
+            """.trimIndent(),
+            "java",
+            "Builder.java",
+        )
+        val raw = "\n            public Builder name(String name) {\n                this.name = name;\n                return this;\n            }"
+        val out = PostProcessor.postProcessCompletion(raw, doc, caret)
+        assertFalse(out.startsWith("\n"), "J407: must not start with leading newline on blank indented line, got: $out")
+        val spliced = doc.normalizedText.substring(0, caret) + out + doc.normalizedText.substring(caret)
+        assertTrue(spliced.contains("            public Builder name(String name) {\n                this.name = name;"))
+
+        val (insideDoc, insideLineEnd) = docWithCaret("def f():\n    §\n", "python", "f.py")
+        val innerPos = insideLineEnd - 2
+        val insideOut = PostProcessor.postProcessCompletion("\n\n    a = 1\n    return a", insideDoc, innerPos)
+        assertEquals("  a = 1\n    return a", insideOut)
+    }
+
+    @Test
+    fun postProcessCompletionRepeatLoopCutoffP2a() {
+        val (doc, caret) = docWithCaret("def loop():\n    §\n", "python", "loop.py")
+        val raw = "items.append(1)\n    items.append(2)\n    items.append(2)\n    items.append(2)\n    items.append(2)"
+        val out = PostProcessor.postProcessCompletion(raw, doc, caret)
+        assertEquals("items.append(1)\n    items.append(2)", out)
+    }
+
+    @Test
+    fun postProcessCompletionUnbalancedMultiLineTruncationP2b() {
+        val (javaDoc, javaCaret) = docWithCaret(
+            "class Unbal {\n    void f() {\n        §\n    }\n}",
+            "java",
+            "Unbal.java",
+        )
+        val rawJava = "int a = sum(\n            1,\n            2\n        );\n        int b = broken(\n            3"
+        val outJava = PostProcessor.postProcessCompletion(rawJava, javaDoc, javaCaret)
+        assertEquals("int a = sum(\n            1,\n            2\n        );", outJava)
+
+        val (tsDoc, tsCaret) = docWithCaret(
+            "function g(x: number): string {\n  §\n}\n",
+            "typescript",
+            "g.ts",
+        )
+        val rawTs = "const ok = 1;\n  const bad = `tpl ${'$'}{x"
+        val outTs = PostProcessor.postProcessCompletion(rawTs, tsDoc, tsCaret)
+        assertEquals("const ok = 1;", outTs)
+    }
+
+    @Test
+    fun postProcessCompletionSingleLineRejectsIndentedNextLine() {
+        val (doc, caret) = docWithCaret(
+            "class Single {\n    void f() {§\n    }\n}",
+            "java",
+            "Single.java",
+        )
+        val singleOpts = PostProcessOptions(multiLine = false, replacePartialWord = false)
+        assertEquals("", PostProcessor.postProcessCompletion("    int x = 1;", doc, caret, singleOpts))
+        assertEquals(" // inline note", PostProcessor.postProcessCompletion(" // inline note", doc, caret, singleOpts))
+    }
+
+    @Test
+    fun postProcessCompletionEolNewlineInsertionStep3() {
+        val (javaDoc, javaCaret) = docWithCaret(
+            "class Step3 {\n    void f() {\n        int a = 1;§\n    }\n}",
+            "java",
+            "Step3.java",
+        )
+        assertEquals(
+            "\n        int b = 2;",
+            PostProcessor.postProcessCompletion("int b = 2;", javaDoc, javaCaret),
+        )
+
+        val (pyDoc, pyCaret) = docWithCaret(
+            "def f(x: int) -> int:§\n",
+            "python",
+            "step3.py",
+        )
+        assertEquals(
+            "\n    return x + 1",
+            PostProcessor.postProcessCompletion("return x + 1", pyDoc, pyCaret),
+        )
+    }
+
+    @Test
+    fun postProcessCompletionWholeDuplicateSuppressionB10() {
+        val (tsDoc, tsCaret) = docWithCaret(
+            """
+            export function computeTotalCents(subtotalCents: number, taxCents: number): number {
+              const subtotal = Math.max(0, subtotalCents);
+              const tax = Math.max(0, taxCents);§
+              return subtotal + tax;
+            }
+            """.trimIndent(),
+            "typescript",
+            "b10.ts",
+        )
+        assertEquals("", PostProcessor.postProcessCompletion("\n  return subtotal + tax;", tsDoc, tsCaret))
+        assertEquals("", PostProcessor.postProcessCompletion("\n  return subtotal + tax;\n}", tsDoc, tsCaret))
+        assertEquals(
+            "\n  const fee = 10;",
+            PostProcessor.postProcessCompletion("\n  const fee = 10;\n  return subtotal + tax;", tsDoc, tsCaret),
+        )
+
+        val (blankDoc, blankCaret) = docWithCaret("def calc(a, b):\n    §\n    return a + b\n", "python", "calc.py")
+        assertEquals("", PostProcessor.postProcessCompletion("    return a + b", blankDoc, blankCaret))
+    }
+
+    @Test
+    fun postProcessCompletionTrailingSpilloverStripD02R3() {
+        val (pyDoc, pyCaret) = docWithCaret(
+            """
+            def read_json_safe(path):
+                try:
+                    raw = path.read_text()
+                    §
+                except (OSError, json.JSONDecodeError):
+                    return {}
+            """.trimIndent(),
+            "python",
+            "d02.py",
+        )
+        val spillover = "return json.loads(raw)\n    except (OSError, json.JSONDecodeError):\n        return {}"
+        assertEquals("return json.loads(raw)", PostProcessor.postProcessCompletion(spillover, pyDoc, pyCaret))
+    }
+
+    @Test
+    fun postProcessCompletionShortTrailingLinePreserved() {
+        val (doc, caret) = docWithCaret("def keep():\n    §\n    pass\n", "python", "keep.py")
+        assertEquals("x = 1\n    pass", PostProcessor.postProcessCompletion("x = 1\n    pass", doc, caret))
+    }
+
+    @Test
+    fun alignCommentBlockToPrecedingIndentC03AllUnindented() {
+        val (doc, caret) = docWithCaret(
+            """
+            def group_scores_by_class(records):
+                grouped = {}
+                # group records by class_name
+            §
+            """.trimIndent(),
+            "python",
+            "c03_a.py",
+        )
+        val precedingIndent = PolyglotContextEngine.getPrecedingCommentIndent(doc, caret)
+        assertEquals("    ", precedingIndent)
+
+        val unindentedBody = "for r in records:\n    grouped.setdefault(r['class_name'], []).append(r['score'])\nreturn grouped"
+        val aligned = PostProcessor.alignCommentBlockToPrecedingIndent(unindentedBody, doc, caret, precedingIndent)
+        assertEquals(
+            "    for r in records:\n        grouped.setdefault(r['class_name'], []).append(r['score'])\n    return grouped",
+            aligned,
+        )
+    }
+
+    @Test
+    fun alignCommentBlockToPrecedingIndentC03OnlyFirstLineMissing() {
+        val (doc, caret) = docWithCaret(
+            """
+            def group_scores_by_class(records):
+                grouped = {}
+                # group records by class_name
+            §
+            """.trimIndent(),
+            "python",
+            "c03_b.py",
+        )
+        val precedingIndent = PolyglotContextEngine.getPrecedingCommentIndent(doc, caret)
+        val partialBody = "\nfor r in records:\n        grouped.setdefault(r['class_name'], []).append(r['score'])\n    return grouped"
+        val aligned = PostProcessor.alignCommentBlockToPrecedingIndent(partialBody, doc, caret, precedingIndent)
+        assertEquals(
+            "    for r in records:\n        grouped.setdefault(r['class_name'], []).append(r['score'])\n    return grouped",
+            aligned,
+        )
+    }
+
+    @Test
+    fun alignCommentBlockToPrecedingIndentNoopWhenNonBlankOrAlreadyIndented() {
+        val (nonBlankDoc, nonBlankCaret) = docWithCaret("def f():\n    # c\n    x = §\n", "python", "nb.py")
+        assertEquals(
+            "1",
+            PostProcessor.alignCommentBlockToPrecedingIndent("1", nonBlankDoc, nonBlankCaret, "    "),
+        )
+
+        val (indentedDoc, indentedCaret) = docWithCaret("def f():\n    # c\n    §\n", "python", "ind.py")
+        assertEquals(
+            "return 1",
+            PostProcessor.alignCommentBlockToPrecedingIndent("return 1", indentedDoc, indentedCaret, "    "),
+        )
+    }
+
+    @Test
+    fun normalizeForIdeaDocumentRemovesAllCrFromCrlfAndMixedInputs() {
+        val crlf = "line1\r\nline2\r\nline3\r\n"
+        val bareCr = "a\rb\rc"
+        val mixed = "x\r\ny\rz\n"
+        val lf = "pure\nlf\n"
+
+        for (input in listOf(crlf, bareCr, mixed, lf)) {
+            val out = PostProcessor.normalizeForIdeaDocument(input)
+            assertFalse('\r' in out, "Normalized IDEA text must contain zero \\r characters")
+        }
+        assertEquals("line1\nline2\nline3\n", PostProcessor.normalizeForIdeaDocument(crlf))
+        assertEquals("a\nb\nc", PostProcessor.normalizeForIdeaDocument(bareCr))
+        assertEquals("x\ny\nz\n", PostProcessor.normalizeForIdeaDocument(mixed))
+        assertEquals(lf, PostProcessor.normalizeForIdeaDocument(lf))
+    }
+
+    @Test
+    fun cleanTransformOutputStripsWrappersFencesDsmlAndTrailingComments() {
+        val rawBlock = "<SELECTED_CODE>\r\n```java\r\nreturn a + b;\r\n```\r\n</SELECTED_CODE><\uFF5CDSML\uFF5Ctail>x"
+        val cleanedBlock = PostProcessor.cleanTransformOutput(
+            raw = rawBlock,
+            selectedText = "return a - b;",
+            isBlockSelection = false,
+            languageId = "java",
+            hasTrailingCodeOnLine = false,
+        )
+        assertFalse('\r' in cleanedBlock)
+        assertEquals("return a + b;", cleanedBlock)
+
+        val rawInlineWithComment = "x + 1 // avoid overflow"
+        val cleanedInline = PostProcessor.cleanTransformOutput(
+            raw = rawInlineWithComment,
+            selectedText = "x",
+            isBlockSelection = false,
+            languageId = "java",
+            hasTrailingCodeOnLine = true,
+        )
+        assertEquals("x + 1", cleanedInline)
+    }
+
+    @Test
+    fun cleanTransformOutputBlockIndentPreservedAndDoubleIndentRemoved() {
+        val selected = "    if (x > 0) {\n        return x;\n    }"
+
+        // 1. Missing outer indent -> adds 4-space indent to all non-empty lines
+        val unindentedRaw = "if (x > 0) {\n    return x;\n}"
+        assertEquals(
+            "    if (x > 0) {\n        return x;\n    }",
+            PostProcessor.cleanTransformOutput(unindentedRaw, selected, isBlockSelection = true, languageId = "java"),
+        )
+
+        // 2. Double-indented (8 spaces when origIndent is 4 spaces) -> strips extra 4-space layer
+        val doubleIndentedRaw = "        if (x > 0) {\n            return x;\n        }"
+        assertEquals(
+            "    if (x > 0) {\n        return x;\n    }",
+            PostProcessor.cleanTransformOutput(doubleIndentedRaw, selected, isBlockSelection = true, languageId = "java"),
+        )
+
+        // 3. Leading col-0 comment before already-indented matching code -> only indents leading comments
+        val mixedRaw = "// Guard positive branch\n    if (x > 0) {\n        return x;\n    }"
+        assertEquals(
+            "    // Guard positive branch\n    if (x > 0) {\n        return x;\n    }",
+            PostProcessor.cleanTransformOutput(mixedRaw, selected, isBlockSelection = true, languageId = "java"),
+        )
+    }
+}

@@ -1,0 +1,394 @@
+package com.dsautocomplete.core.context
+
+import com.intellij.openapi.progress.ProcessCanceledException
+import com.intellij.openapi.project.IndexNotReadyException
+import com.intellij.psi.PsiArrayType
+import com.intellij.psi.PsiClass
+import com.intellij.psi.PsiClassType
+import com.intellij.psi.PsiElement
+import com.intellij.psi.PsiEnumConstant
+import com.intellij.psi.PsiField
+import com.intellij.psi.PsiFile
+import com.intellij.psi.PsiJavaFile
+import com.intellij.psi.PsiLocalVariable
+import com.intellij.psi.PsiMethod
+import com.intellij.psi.PsiModifier
+import com.intellij.psi.PsiModifierListOwner
+import com.intellij.psi.PsiRecordComponent
+import com.intellij.psi.PsiType
+import com.intellij.psi.PsiTypeParameter
+import com.intellij.psi.util.PsiTreeUtil
+import com.intellij.psi.util.PsiTypesUtil
+import java.util.concurrent.CancellationException
+
+object JavaPsiContextExtractor {
+
+    data class JavaPsiContext(
+        val scopeChain: String = "",
+        val classOutline: String = "",
+        val relatedTypesLine: String = "",
+    )
+
+    private const val MAX_RELATED_TYPES = 4
+    private const val MAX_OUTLINE_CHARS = 700
+
+    fun extract(psiFile: PsiFile?, caretOffset: Int, maxRelatedChars: Int = 600): JavaPsiContext {
+        if (psiFile !is PsiJavaFile || !psiFile.isValid) return JavaPsiContext()
+        val textLen = psiFile.textLength
+        if (textLen <= 0) return JavaPsiContext()
+
+        val probeOffset = if (caretOffset > 0) (caretOffset - 1).coerceIn(0, textLen - 1) else 0
+        val element: PsiElement = psiFile.findElementAt(probeOffset)
+            ?: psiFile.findElementAt(caretOffset.coerceIn(0, textLen - 1))
+            ?: return JavaPsiContext()
+
+        val enclosingMethod = PsiTreeUtil.getParentOfType(element, PsiMethod::class.java, false)
+        val enclosingClass = PsiTreeUtil.getParentOfType(element, PsiClass::class.java, false)
+            ?: psiFile.classes.firstOrNull()
+
+        val scopeChain = buildScopeChain(element)
+        val classOutline = buildClassOutline(enclosingClass, psiFile)
+        val relatedTypesLine = extractRelatedTypes(enclosingClass, enclosingMethod, maxRelatedChars)
+
+        return JavaPsiContext(
+            scopeChain = scopeChain,
+            classOutline = classOutline,
+            relatedTypesLine = relatedTypesLine,
+        )
+    }
+
+    private fun buildScopeChain(element: PsiElement): String {
+        val parts = mutableListOf<String>()
+        var cur: PsiElement? = element
+        while (cur != null && parts.size < 4) {
+            val owner = PsiTreeUtil.findFirstParent(cur, false) { it is PsiClass || it is PsiMethod } ?: break
+            when (owner) {
+                is PsiMethod -> {
+                    val sig = formatMethodScopeHeader(owner)
+                    if (sig.isNotEmpty()) parts.add(0, sig)
+                }
+                is PsiClass -> {
+                    val clsName = owner.name
+                    if (!clsName.isNullOrBlank()) {
+                        parts.add(0, formatClassScopeHeader(owner, clsName))
+                    }
+                }
+            }
+            cur = owner.parent
+        }
+        return parts.joinToString(" > ")
+    }
+
+    private fun formatVisibilityAndClassMods(owner: PsiModifierListOwner): String {
+        val mods = mutableListOf<String>()
+        when {
+            owner.hasModifierProperty(PsiModifier.PUBLIC) -> mods.add("public")
+            owner.hasModifierProperty(PsiModifier.PROTECTED) -> mods.add("protected")
+            owner.hasModifierProperty(PsiModifier.PRIVATE) -> mods.add("private")
+        }
+        if (owner.hasModifierProperty(PsiModifier.STATIC)) mods.add("static")
+        if (owner.hasModifierProperty(PsiModifier.ABSTRACT) && !(owner is PsiClass && owner.isInterface)) {
+            mods.add("abstract")
+        }
+        if (owner.hasModifierProperty(PsiModifier.SEALED)) mods.add("sealed")
+        else if (owner.hasModifierProperty(PsiModifier.FINAL) && !(owner is PsiClass && (owner.isRecord || owner.isEnum))) {
+            mods.add("final")
+        }
+        return mods.joinToString(" ")
+    }
+
+    private fun formatClassScopeHeader(psiClass: PsiClass, name: String): String {
+        val kind = when {
+            psiClass.isAnnotationType -> "@interface"
+            psiClass.isInterface -> "interface"
+            psiClass.isEnum -> "enum"
+            psiClass.isRecord -> "record"
+            else -> "class"
+        }
+        val mods = formatVisibilityAndClassMods(psiClass)
+        return listOf(mods, kind, name).filter { it.isNotEmpty() }.joinToString(" ")
+    }
+
+    private fun formatMethodScopeHeader(method: PsiMethod): String {
+        val mods = mutableListOf<String>()
+        when {
+            method.hasModifierProperty(PsiModifier.PUBLIC) -> mods.add("public")
+            method.hasModifierProperty(PsiModifier.PROTECTED) -> mods.add("protected")
+            method.hasModifierProperty(PsiModifier.PRIVATE) -> mods.add("private")
+        }
+        if (method.hasModifierProperty(PsiModifier.STATIC)) mods.add("static")
+        if (method.hasModifierProperty(PsiModifier.DEFAULT)) mods.add("default")
+        val ret = if (method.isConstructor) "" else safeTypeText(method.returnType)
+        val params = formatParams(method, maxLen = 64)
+        val modStr = mods.joinToString(" ")
+        val head = if (ret.isNotEmpty()) "$ret ${method.name}($params)" else "${method.name}($params)"
+        return if (modStr.isNotEmpty()) "$modStr $head" else head
+    }
+
+    private fun buildClassOutline(enclosingClass: PsiClass?, psiFile: PsiJavaFile): String {
+        val target = enclosingClass ?: psiFile.classes.firstOrNull() ?: return ""
+        val clsName = target.name ?: return ""
+        val kind = when {
+            target.isAnnotationType -> "@interface"
+            target.isInterface -> "interface"
+            target.isEnum -> "enum"
+            target.isRecord -> "record"
+            else -> "class"
+        }
+        val parts = mutableListOf<String>()
+        parts.add("$kind $clsName")
+
+        if (target.isRecord) {
+            val comps = target.recordComponents.take(8)
+            for (rc in comps) {
+                val t = safeTypeText(rc.type)
+                if (t.isNotEmpty()) parts.add("$t ${rc.name}")
+            }
+        }
+
+        val fields = target.fields
+            .sortedByDescending {
+                it.hasModifierProperty(PsiModifier.PUBLIC) ||
+                    it.hasModifierProperty(PsiModifier.PROTECTED) ||
+                    it.hasModifierProperty(PsiModifier.FINAL)
+            }
+            .take(8)
+        for (f in fields) {
+            val sig = formatFieldSig(f)
+            if (sig.isNotEmpty()) parts.add(sig)
+        }
+
+        val nonPrivateMethods = target.methods.filter { !it.hasModifierProperty(PsiModifier.PRIVATE) }
+        val chosenMethods = (if (nonPrivateMethods.isNotEmpty()) nonPrivateMethods else target.methods.toList()).take(16)
+        for (m in chosenMethods) {
+            val sig = formatMethodCompact(m)
+            if (sig.isNotEmpty()) parts.add(sig)
+        }
+
+        return joinWithinBudget(parts, " | ", MAX_OUTLINE_CHARS)
+    }
+
+    private fun extractRelatedTypes(
+        enclosingClass: PsiClass?,
+        enclosingMethod: PsiMethod?,
+        maxRelatedChars: Int,
+    ): String {
+        if (maxRelatedChars <= 0) return ""
+        val resolvedClasses = LinkedHashMap<String, PsiClass>()
+        val visitedTypes = HashSet<String>()
+
+        fun collectFromType(type: PsiType?, depth: Int = 0) {
+            if (type == null || depth > 3 || resolvedClasses.size >= MAX_RELATED_TYPES) return
+            val canonical = try {
+                type.canonicalText
+            } catch (e: ProcessCanceledException) {
+                throw e
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return
+            }
+            if (!visitedTypes.add(canonical)) return
+
+            if (type is PsiArrayType) {
+                collectFromType(type.componentType, depth + 1)
+                return
+            }
+
+            if (type is PsiClassType) {
+                val resolved = try {
+                    PsiTypesUtil.getPsiClass(type)
+                } catch (e: ProcessCanceledException) {
+                    throw e
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: IndexNotReadyException) {
+                    null
+                } catch (_: RuntimeException) {
+                    null
+                }
+
+                if (resolved != null && resolved.isValid && resolved !is PsiTypeParameter && resolved != enclosingClass) {
+                    val qn = resolved.qualifiedName
+                    if (!qn.isNullOrBlank() && !isJdkOrPlatformType(qn) && !resolvedClasses.containsKey(qn)) {
+                        resolvedClasses[qn] = resolved
+                    }
+                }
+                if (resolvedClasses.size < MAX_RELATED_TYPES) {
+                    for (arg in type.parameters) {
+                        collectFromType(arg, depth + 1)
+                        if (resolvedClasses.size >= MAX_RELATED_TYPES) break
+                    }
+                }
+            }
+        }
+
+        try {
+            if (enclosingMethod != null && enclosingMethod.isValid) {
+                for (param in enclosingMethod.parameterList.parameters) {
+                    collectFromType(param.type)
+                }
+                collectFromType(enclosingMethod.returnType)
+                val body = enclosingMethod.body
+                if (body != null) {
+                    val locals = PsiTreeUtil.findChildrenOfType(body, PsiLocalVariable::class.java)
+                    for (local in locals) {
+                        collectFromType(local.type)
+                        if (resolvedClasses.size >= MAX_RELATED_TYPES) break
+                    }
+                }
+            }
+
+            if (enclosingClass != null && enclosingClass.isValid && resolvedClasses.size < MAX_RELATED_TYPES) {
+                for (field in enclosingClass.fields) {
+                    collectFromType(field.type)
+                    if (resolvedClasses.size >= MAX_RELATED_TYPES) break
+                }
+                for (rc in enclosingClass.recordComponents) {
+                    collectFromType(rc.type)
+                    if (resolvedClasses.size >= MAX_RELATED_TYPES) break
+                }
+            }
+        } catch (e: ProcessCanceledException) {
+            throw e
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: IndexNotReadyException) {
+            // Fall through with whatever types were resolved safely before dumb mode hit
+        }
+
+        if (resolvedClasses.isEmpty()) return ""
+
+        val entries = mutableListOf<String>()
+        for (cls in resolvedClasses.values) {
+            val formatted = try {
+                formatRelatedClassSummary(cls)
+            } catch (e: ProcessCanceledException) {
+                throw e
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: IndexNotReadyException) {
+                ""
+            }
+            if (formatted.isNotEmpty()) entries.add(formatted)
+        }
+        if (entries.isEmpty()) return ""
+
+        return joinWithinBudget(entries, "; ", maxRelatedChars)
+    }
+
+    private fun isJdkOrPlatformType(qn: String): Boolean =
+        qn.startsWith("java.") ||
+            qn.startsWith("javax.") ||
+            qn.startsWith("jdk.") ||
+            qn.startsWith("sun.")
+
+    private fun formatRelatedClassSummary(cls: PsiClass): String {
+        val name = cls.name ?: return ""
+        val sigs = mutableListOf<String>()
+
+        if (cls.isRecord) {
+            for (rc: PsiRecordComponent in cls.recordComponents.take(8)) {
+                val t = safeTypeText(rc.type)
+                if (t.isNotEmpty()) sigs.add("$t ${rc.name}")
+            }
+        }
+
+        if (cls.isEnum) {
+            val enumConsts = cls.fields
+                .filterIsInstance<PsiEnumConstant>()
+                .take(8)
+                .map { it.name }
+            if (enumConsts.isNotEmpty()) {
+                sigs.add(enumConsts.joinToString(", "))
+            }
+        }
+
+        for (ctor in cls.constructors.filter { !it.hasModifierProperty(PsiModifier.PRIVATE) }.take(2)) {
+            sigs.add("${cls.name}(${formatParams(ctor, maxLen = 64)})")
+        }
+
+        val methods = cls.methods.filter {
+            !it.isConstructor &&
+                (cls.isInterface || !it.hasModifierProperty(PsiModifier.PRIVATE))
+        }.take(6)
+        for (m in methods) {
+            val sig = formatMethodCompact(m)
+            if (sig.isNotEmpty()) sigs.add(sig)
+        }
+
+        if (sigs.isEmpty()) {
+            for (f in cls.fields.filter { !it.hasModifierProperty(PsiModifier.PRIVATE) }.take(6)) {
+                val sig = formatFieldSig(f)
+                if (sig.isNotEmpty()) sigs.add(sig)
+            }
+        }
+
+        if (sigs.isEmpty()) return name
+        val body = joinWithinBudget(sigs, " | ", 220)
+        return "$name: $body"
+    }
+
+    private fun formatFieldSig(f: PsiField): String {
+        val t = safeTypeText(f.type)
+        val n = f.name
+        return if (t.isNotEmpty() && n.isNotEmpty()) "$t $n" else ""
+    }
+
+    private fun formatMethodCompact(m: PsiMethod): String {
+        val name = m.name
+        if (name.isEmpty()) return ""
+        val params = formatParams(m, maxLen = 64)
+        if (m.isConstructor) return "$name($params)"
+        val ret = safeTypeText(m.returnType)
+        return if (ret.isNotEmpty()) "$ret $name($params)" else "$name($params)"
+    }
+
+    private fun formatParams(method: PsiMethod, maxLen: Int): String {
+        val params = method.parameterList.parameters
+        if (params.isEmpty()) return ""
+        val raw = params.joinToString(", ") { p ->
+            val t = safeTypeText(p.type)
+            val n = p.name
+            if (t.isNotEmpty()) "$t $n" else n
+        }
+        if (raw.length <= maxLen) return raw
+        val typeOnly = params.joinToString(", ") { p ->
+            safeTypeText(p.type).ifEmpty { p.name }
+        }
+        if (typeOnly.length <= maxLen) return typeOnly
+        return if (maxLen >= 4) typeOnly.substring(0, maxLen - 3).trimEnd() + "..." else "..."
+    }
+
+    private fun safeTypeText(type: PsiType?): String {
+        if (type == null) return ""
+        return try {
+            type.presentableText
+        } catch (e: ProcessCanceledException) {
+            throw e
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun joinWithinBudget(items: List<String>, sep: String, maxChars: Int): String {
+        if (items.isEmpty() || maxChars <= 0) return ""
+        val sb = StringBuilder()
+        for (item in items) {
+            if (item.isEmpty()) continue
+            val candidateLen = if (sb.isEmpty()) item.length else sb.length + sep.length + item.length
+            if (candidateLen <= maxChars) {
+                if (sb.isNotEmpty()) sb.append(sep)
+                sb.append(item)
+            } else {
+                if (sb.isEmpty()) {
+                    return if (maxChars >= 16) item.substring(0, maxChars - 3) + "..." else item.substring(0, maxChars)
+                }
+                break
+            }
+        }
+        return sb.toString()
+    }
+}
