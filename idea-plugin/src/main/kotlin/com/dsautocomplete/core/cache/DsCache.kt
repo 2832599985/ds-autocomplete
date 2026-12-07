@@ -2,6 +2,7 @@ package com.dsautocomplete.core.cache
 
 import com.dsautocomplete.core.model.DsConstants
 import com.dsautocomplete.core.model.RecentEdit
+import com.dsautocomplete.core.model.ViewportSnippet
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.concurrent.CompletableFuture
@@ -11,6 +12,7 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 import kotlin.math.roundToLong
 
 data class FastCacheHit(
@@ -147,19 +149,19 @@ class PrefixSlidingCache(
                 entries.remove(key)
                 continue
             }
-            if (
-                entry.model != model ||
-                entry.uri != uri ||
-                entry.line != line ||
-                entry.suffixHead != suffixHead
-            ) {
+            if (entry.model != model || entry.uri != uri || entry.line != line) {
+                continue
+            }
+            val (suffixOk, addedCloser) = DsConstants.isAutoCloseCompatibleSuffix(entry.suffixHead, suffixHead)
+            if (!suffixOk) {
                 continue
             }
             if (allowExactLine && entry.linePrefix == linePrefix) {
-                if (entry.text.isNotBlank()) {
+                val exactOut = DsConstants.trimAddedAutoCloser(entry.text, addedCloser)
+                if (exactOut.isNotBlank()) {
                     entries.remove(key)
                     entries[key] = entry
-                    return FastCacheHit(text = entry.text, isExactLine = true)
+                    return FastCacheHit(text = exactOut, isExactLine = true)
                 }
                 continue
             }
@@ -169,7 +171,7 @@ class PrefixSlidingCache(
             val typedExtra = linePrefix.substring(entry.linePrefix.length)
             if (typedExtra.isEmpty() || typedExtra.length > 40) continue
             if (!entry.text.startsWith(typedExtra)) continue
-            val remainder = entry.text.substring(typedExtra.length)
+            val remainder = DsConstants.trimAddedAutoCloser(entry.text.substring(typedExtra.length), addedCloser)
             if (remainder.isBlank()) continue
 
             entries.remove(key)
@@ -186,6 +188,10 @@ class PrefixSlidingCache(
     }
 }
 
+/**
+ * Dual-slot in-flight completion coalescer (`interactiveSlot` + `speculativeSlot`) so an
+ * interactive `chainedTab` call on line `N` never aborts a speculative prefetch on line `N+1`.
+ */
 class InFlightCompletionCoalescer(
     private val orphanGraceMs: Long = 350L,
     private val scheduler: ScheduledExecutorService = defaultScheduler,
@@ -207,8 +213,11 @@ class InFlightCompletionCoalescer(
                 slot.graceToken++
                 slot.graceFuture?.cancel(false)
                 slot.graceFuture = null
-                if (activeSlot?.id == slot.id) {
-                    activeSlot = null
+                if (interactiveSlot?.id == slot.id) {
+                    interactiveSlot = null
+                }
+                if (speculativeSlot?.id == slot.id) {
+                    speculativeSlot = null
                 }
                 futureToComplete = slot.future
             }
@@ -230,6 +239,7 @@ class InFlightCompletionCoalescer(
 
     internal class ActiveSlot(
         val id: Long,
+        val speculative: Boolean,
         val model: String,
         val uri: String,
         val line: Int,
@@ -246,7 +256,8 @@ class InFlightCompletionCoalescer(
 
     private val lock = Any()
     private val nextId = AtomicLong(0L)
-    private var activeSlot: ActiveSlot? = null
+    private var interactiveSlot: ActiveSlot? = null
+    private var speculativeSlot: ActiveSlot? = null
 
     fun hasCompatibleInFlight(
         model: String,
@@ -255,7 +266,8 @@ class InFlightCompletionCoalescer(
         linePrefix: String,
         suffixHead: String,
     ): Boolean = synchronized(lock) {
-        isCompatibleLocked(activeSlot, model, uri, line, linePrefix, suffixHead)
+        isCompatibleLocked(interactiveSlot, model, uri, line, linePrefix, suffixHead) ||
+            isCompatibleLocked(speculativeSlot, model, uri, line, linePrefix, suffixHead)
     }
 
     fun tryAdopt(
@@ -265,15 +277,25 @@ class InFlightCompletionCoalescer(
         linePrefix: String,
         suffixHead: String,
     ): AdoptedInFlight? = synchronized(lock) {
-        val slot = activeSlot ?: return null
-        if (!isCompatibleLocked(slot, model, uri, line, linePrefix, suffixHead)) {
-            return null
-        }
+        val slot = when {
+            isCompatibleLocked(interactiveSlot, model, uri, line, linePrefix, suffixHead) -> interactiveSlot
+            isCompatibleLocked(speculativeSlot, model, uri, line, linePrefix, suffixHead) -> speculativeSlot
+            else -> null
+        } ?: return null
+
         slot.graceToken++
         slot.graceFuture?.cancel(false)
         slot.graceFuture = null
         slot.waiters++
         val typedExtra = linePrefix.substring(slot.linePrefix.length)
+        val (_, addedCloser) = DsConstants.isAutoCloseCompatibleSuffix(slot.suffixHead, suffixHead)
+        val adaptedFuture: CompletableFuture<String?> = if (addedCloser.isEmpty()) {
+            slot.future
+        } else {
+            slot.future.thenApply { raw ->
+                if (raw != null) DsConstants.trimAddedAutoCloser(raw, addedCloser) else null
+            }
+        }
         val detached = AtomicBoolean(false)
         val detach: () -> Unit = {
             if (detached.compareAndSet(false, true)) {
@@ -291,7 +313,7 @@ class InFlightCompletionCoalescer(
         }
         AdoptedInFlight(
             typedExtra = typedExtra,
-            future = slot.future,
+            future = adaptedFuture,
             detach = detach,
         )
     }
@@ -303,9 +325,28 @@ class InFlightCompletionCoalescer(
         linePrefix: String,
         suffixHead: String,
         cancelRequest: () -> Unit,
+    ): InFlightRegistration = register(
+        model = model,
+        uri = uri,
+        line = line,
+        linePrefix = linePrefix,
+        suffixHead = suffixHead,
+        speculative = false,
+        cancelRequest = cancelRequest,
+    )
+
+    fun register(
+        model: String,
+        uri: String,
+        line: Int,
+        linePrefix: String,
+        suffixHead: String,
+        speculative: Boolean,
+        cancelRequest: () -> Unit,
     ): InFlightRegistration {
         val newSlot = ActiveSlot(
             id = nextId.incrementAndGet(),
+            speculative = speculative,
             model = model,
             uri = uri,
             line = line,
@@ -316,11 +357,19 @@ class InFlightCompletionCoalescer(
         )
         var postAction: (() -> Unit)? = null
         synchronized(lock) {
-            val prev = activeSlot
-            if (prev != null) {
-                postAction = terminateSlotLocked(prev)
+            if (speculative) {
+                val prev = speculativeSlot
+                if (prev != null) {
+                    postAction = terminateSlotLocked(prev)
+                }
+                speculativeSlot = newSlot
+            } else {
+                val prev = interactiveSlot
+                if (prev != null) {
+                    postAction = terminateSlotLocked(prev)
+                }
+                interactiveSlot = newSlot
             }
-            activeSlot = newSlot
         }
         postAction?.invoke()
         return InFlightRegistration(newSlot)
@@ -335,7 +384,7 @@ class InFlightCompletionCoalescer(
     ) {
         var postAction: (() -> Unit)? = null
         synchronized(lock) {
-            val slot = activeSlot ?: return
+            val slot = interactiveSlot ?: return
             if (!isCompatibleLocked(slot, model, uri, line, linePrefix, suffixHead)) {
                 postAction = terminateSlotLocked(slot)
             }
@@ -344,12 +393,14 @@ class InFlightCompletionCoalescer(
     }
 
     fun cancelAll() {
-        var postAction: (() -> Unit)? = null
+        var postA: (() -> Unit)? = null
+        var postB: (() -> Unit)? = null
         synchronized(lock) {
-            val slot = activeSlot ?: return
-            postAction = terminateSlotLocked(slot)
+            interactiveSlot?.let { postA = terminateSlotLocked(it) }
+            speculativeSlot?.let { postB = terminateSlotLocked(it) }
         }
-        postAction?.invoke()
+        postA?.invoke()
+        postB?.invoke()
     }
 
     private fun isCompatibleLocked(
@@ -361,7 +412,10 @@ class InFlightCompletionCoalescer(
         suffixHead: String,
     ): Boolean {
         if (slot == null || slot.completed || slot.future.isDone) return false
-        if (slot.model != model || slot.uri != uri || slot.line != line || slot.suffixHead != suffixHead) {
+        if (slot.model != model || slot.uri != uri || slot.line != line) {
+            return false
+        }
+        if (!DsConstants.isAutoCloseCompatibleSuffix(slot.suffixHead, suffixHead).first) {
             return false
         }
         if (!linePrefix.startsWith(slot.linePrefix)) return false
@@ -413,8 +467,11 @@ class InFlightCompletionCoalescer(
         slot.graceToken++
         slot.graceFuture?.cancel(false)
         slot.graceFuture = null
-        if (activeSlot?.id == slot.id) {
-            activeSlot = null
+        if (interactiveSlot?.id == slot.id) {
+            interactiveSlot = null
+        }
+        if (speculativeSlot?.id == slot.id) {
+            speculativeSlot = null
         }
         if (slot.completed) {
             return null
@@ -452,27 +509,34 @@ object AdaptiveDebounce {
         lastKeystrokeGapMs: Long,
         linePrefixBeforeCaret: String,
         prevLinesBeforeCaret: List<String>,
+        silenceMultiplier: Double = 1.0,
     ): Long {
         val base = if (baseMs >= 0L) baseMs else 200L
-        if (base < 150L) return base
-        if (lastKeystrokeGapMs in 0L until 55L) {
-            return if (base <= 300L) minOf(base + 70L, 300L) else base + 70L
-        }
-
-        if (RE_FAST_PUNCT_BEFORE.containsMatchIn(linePrefixBeforeCaret)) {
-            return maxOf(70L, (base * 0.45).roundToLong())
-        }
-        if (linePrefixBeforeCaret.isBlank() && prevLinesBeforeCaret.isNotEmpty()) {
+        val rawDelay = if (base < 150L) {
+            base
+        } else if (lastKeystrokeGapMs in 0L until 55L) {
+            if (base <= 300L) minOf(base + 70L, 300L) else base + 70L
+        } else if (RE_FAST_PUNCT_BEFORE.containsMatchIn(linePrefixBeforeCaret)) {
+            maxOf(70L, (base * 0.45).roundToLong())
+        } else if (linePrefixBeforeCaret.isBlank() && prevLinesBeforeCaret.isNotEmpty()) {
+            var blockDelay = base
             for (i in prevLinesBeforeCaret.lastIndex downTo 0) {
                 val prevTrim = prevLinesBeforeCaret[i].trim()
                 if (prevTrim.isEmpty()) continue
                 if (prevTrim.endsWith("{") || prevTrim.endsWith(":") || prevTrim.endsWith("->")) {
-                    return maxOf(70L, (base * 0.45).roundToLong())
+                    blockDelay = maxOf(70L, (base * 0.45).roundToLong())
                 }
                 break
             }
+            blockDelay
+        } else {
+            base
         }
-        return base
+        return if (silenceMultiplier > 1.0) {
+            (rawDelay * silenceMultiplier).roundToLong()
+        } else {
+            rawDelay
+        }
     }
 }
 
@@ -488,12 +552,81 @@ class RecentEditsTracker {
     ) {
         val lineText = newText.trim()
         if (lineText.isEmpty()) return
+        val fileName = uri.substringAfterLast('/').substringAfterLast('\\').substringBefore('?')
         synchronized(lock) {
             val last = edits.lastOrNull()
-            if (last != null && last.uri == uri && last.line == line) {
-                edits[edits.lastIndex] = RecentEdit(uri = uri, line = line, text = lineText, ts = nowMs)
+            if (last != null && last.uri == uri && last.line == line && !last.isDelete && last.source == "user") {
+                edits[edits.lastIndex] = last.copy(
+                    text = lineText,
+                    ts = nowMs,
+                )
             } else {
-                edits.add(RecentEdit(uri = uri, line = line, text = lineText, ts = nowMs))
+                edits.add(
+                    RecentEdit(
+                        uri = uri,
+                        line = line,
+                        text = lineText,
+                        ts = nowMs,
+                        fileName = fileName,
+                    ),
+                )
+                while (edits.size > DsConstants.RECENT_EDITS_MAX) {
+                    edits.removeAt(0)
+                }
+            }
+        }
+    }
+
+    fun recordStructuredEdit(
+        uri: String,
+        fileName: String,
+        line: Int,
+        oldText: String,
+        newText: String,
+        isDelete: Boolean = false,
+        source: String = "user",
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        val cleanOld = compactDiffSnippet(oldText)
+        val cleanNew = compactDiffSnippet(newText)
+        if (cleanOld.isEmpty() && cleanNew.isEmpty()) return
+        val effectiveDelete = isDelete || (cleanNew.isEmpty() && cleanOld.isNotEmpty())
+        val resolvedName = fileName.ifBlank {
+            uri.substringAfterLast('/').substringAfterLast('\\').substringBefore('?').ifBlank { "untitled" }
+        }
+        synchronized(lock) {
+            val last = edits.lastOrNull()
+            if (last != null &&
+                last.uri == uri &&
+                last.line == line &&
+                !last.isDelete &&
+                !effectiveDelete &&
+                last.source == source
+            ) {
+                val mergedOld = last.oldText.ifEmpty { cleanOld }
+                edits[edits.lastIndex] = RecentEdit(
+                    uri = uri,
+                    line = line,
+                    text = cleanNew,
+                    ts = nowMs,
+                    fileName = resolvedName,
+                    oldText = if (mergedOld != cleanNew) mergedOld else "",
+                    isDelete = false,
+                    source = source,
+                )
+            } else {
+                edits.add(
+                    RecentEdit(
+                        uri = uri,
+                        line = line,
+                        text = if (effectiveDelete) "- ${cleanOld.ifEmpty { "[deleted]" }}" else cleanNew,
+                        ts = nowMs,
+                        fileName = resolvedName,
+                        oldText = if (effectiveDelete || cleanOld != cleanNew) cleanOld else "",
+                        isDelete = effectiveDelete,
+                        source = source,
+                    ),
+                )
                 while (edits.size > DsConstants.RECENT_EDITS_MAX) {
                     edits.removeAt(0)
                 }
@@ -516,9 +649,136 @@ class RecentEditsTracker {
         }
     }
 
+    fun formatCrossFileDiffHistories(
+        maxEntries: Int = 10,
+        maxChars: Int = 1400,
+        nowMs: Long = System.currentTimeMillis(),
+        isIgnored: (String) -> Boolean = { false },
+    ): String {
+        val fresh = synchronized(lock) {
+            edits.filter { (nowMs - it.ts) < DsConstants.RECENT_EDITS_TTL_MS && !isIgnored(it.uri) }
+        }
+        if (fresh.isEmpty()) return ""
+        val items = ArrayList<String>(minOf(fresh.size, maxEntries))
+        var used = 0
+        for (i in fresh.lastIndex downTo 0) {
+            if (items.size >= maxEntries) break
+            val e = fresh[i]
+            val fname = e.fileName.ifBlank {
+                e.uri.substringAfterLast('/').substringAfterLast('\\').substringBefore('?').ifBlank { "file" }
+            }
+            val aiTag = if (e.source == "ai_transform") " [AI修改]" else ""
+            val body = when {
+                e.isDelete -> "--- $fname:第${e.line + 1}行$aiTag\n- ${e.oldText.ifEmpty { "(已删除行)" }}"
+                e.oldText.isNotEmpty() && e.oldText != e.text ->
+                    "@@ $fname:第${e.line + 1}行$aiTag @@\n- ${e.oldText}\n+ ${e.text}"
+                else -> "@@ $fname:第${e.line + 1}行$aiTag @@\n+ ${e.text}"
+            }
+            if (used + body.length > maxChars) break
+            items.add(0, body)
+            used += body.length + 1
+        }
+        return items.joinToString("\n")
+    }
+
     fun clear() {
         synchronized(lock) {
             edits.clear()
+        }
+    }
+
+    private fun compactDiffSnippet(raw: String): String =
+        raw.replace("\r\n", "\n")
+            .replace('\r', '\n')
+            .split('\n')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .take(3)
+            .joinToString(" / ")
+            .take(150)
+}
+
+/**
+ * Bounded LRU tracker for recently viewed code chunks across tabs and scroll positions.
+ */
+class RecentViewportsTracker(
+    private val maxItems: Int = 6,
+    private val ttlMs: Long = 180_000L,
+    private val budgetChars: Int = 460,
+) {
+    private val lock = Any()
+    private val items = ArrayList<ViewportSnippet>()
+
+    fun recordViewport(
+        uri: String,
+        fileName: String,
+        languageId: String,
+        startLine: Int,
+        endLine: Int,
+        snippetText: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        val clean = snippetText
+            .lineSequence()
+            .map { it.trimEnd() }
+            .filter { it.isNotBlank() }
+            .take(20)
+            .joinToString("\n")
+            .take(600)
+        if (clean.lines().size < 2) return
+        synchronized(lock) {
+            items.removeAll { it.uri == uri && abs(it.startLine - startLine) <= 15 }
+            items.add(
+                ViewportSnippet(
+                    uri = uri,
+                    fileName = fileName,
+                    languageId = languageId,
+                    startLine = startLine,
+                    endLine = endLine,
+                    text = clean,
+                    ts = nowMs,
+                ),
+            )
+            while (items.size > maxItems) {
+                items.removeAt(0)
+            }
+        }
+    }
+
+    fun formatRecentViewports(
+        currentUri: String,
+        currentLangId: String,
+        currentLine: Int,
+        nowMs: Long = System.currentTimeMillis(),
+        isIgnored: (String) -> Boolean = { false },
+    ): String {
+        val snapshot = synchronized(lock) { items.toList() }
+        if (snapshot.isEmpty()) return ""
+        val cmt = DsConstants.commentPrefix(currentLangId)
+        val picked = ArrayList<String>(2)
+        var used = 0
+        for (i in snapshot.lastIndex downTo 0) {
+            if (picked.size >= 2) break
+            val vp = snapshot[i]
+            if (nowMs - vp.ts > ttlMs) continue
+            if (isIgnored(vp.uri)) continue
+            if (vp.uri == currentUri && abs(vp.startLine - currentLine) < 80) continue
+            val compact = vp.text
+                .lineSequence()
+                .map { "$cmt   ${it.trim()}" }
+                .take(8)
+                .joinToString("\n")
+            val block = "$cmt 最近浏览 (${vp.fileName}:${vp.startLine + 1}-${vp.endLine + 1}):\n$compact"
+            if (used + block.length > budgetChars) continue
+            picked.add(0, block)
+            used += block.length + 1
+        }
+        return if (picked.isNotEmpty()) picked.joinToString("\n") + "\n" else ""
+    }
+
+    fun clear() {
+        synchronized(lock) {
+            items.clear()
         }
     }
 }

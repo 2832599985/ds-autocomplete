@@ -102,7 +102,61 @@ const SEMICOLON_STMT_LANGS = new Set([
   "java", "javascript", "typescript", "javascriptreact", "typescriptreact",
   "c", "cpp", "csharp", "rust",
 ]);
-const EDITABLE_URI_SCHEMES = new Set(["file", "untitled", "vscode-userdata"]);
+const EDITABLE_URI_SCHEMES = new Set([
+  "file",
+  "untitled",
+  "vscode-userdata",
+  "vscode-notebook-cell",
+  "vscode-remote",
+  "vscode-vfs",
+]);
+
+const AUTO_CLOSE_CLOSERS = new Set([")", "]", "}", '"', "'", "`"]);
+const RE_GIT_CONFLICT_START = /^<{7}(?:\s|$)/;
+const RE_GIT_CONFLICT_MID = /^={7}\s*$/;
+const RE_GIT_CONFLICT_END = /^>{7}(?:\s|$)/;
+const MAX_LINE_LEN_FOR_COMPLETION = 2000;
+
+const BUILTIN_IGNORE_BASENAMES = new Set([
+  ".env", ".npmrc", ".yarnrc", ".pypirc", ".netrc", ".pgpass", ".my.cnf", ".htpasswd",
+  "kubeconfig", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "authorized_keys", "known_hosts",
+  "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb", "bun.lock",
+  "cargo.lock", "gemfile.lock", "poetry.lock", "pipfile.lock", "composer.lock",
+  "go.sum", "podfile.lock", "pubspec.lock", "mix.lock", "flake.lock", "gradle.lockfile",
+  "vault.json", "secrets.json", "secrets.yaml", "secrets.yml", "credentials.json",
+  "service-account.json", "firebase-adminsdk.json",
+]);
+
+const BUILTIN_IGNORE_EXTENSIONS = new Set([
+  ".pem", ".key", ".p12", ".pfx", ".crt", ".cer", ".der", ".csr", ".jks", ".keystore",
+  ".gpg", ".asc", ".kdbx", ".ovpn", ".tfstate", ".tfvars", ".token",
+  ".map", ".wasm", ".pyc", ".pyo", ".class", ".jar", ".war", ".ear",
+  ".dll", ".exe", ".so", ".dylib", ".o", ".obj", ".a", ".lib",
+  ".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar",
+  ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".tiff",
+  ".pdf", ".woff", ".woff2", ".ttf", ".otf", ".eot",
+  ".mp3", ".mp4", ".wav", ".avi", ".mov", ".sqlite", ".sqlite3", ".db",
+]);
+
+const BUILTIN_IGNORE_REGEXES = [
+  /^\.env(?:\..+)?$/i,
+  /^id_(?:rsa|dsa|ecdsa|ed25519)(?:\..+)?$/i,
+  /\.(?:min|bundle|chunk)\.(?:m?js|cjs|css)$/i,
+  /\.tfstate(?:\..+)?$/i,
+  /(?:^|\/)(?:\.ssh|\.aws|\.gnupg|\.kube)\//i,
+];
+
+const RE_SENSITIVE_BASENAME =
+  /(?:^|[._-])(?:secret|secrets|credential|credentials|private[_-]?key|api[_-]?key)(?:[._-]|$)/i;
+
+const SOURCE_CODE_EXTENSIONS = new Set([
+  ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts",
+  ".py", ".pyi", ".pyw", ".java", ".kt", ".kts", ".go", ".rs",
+  ".c", ".cpp", ".cc", ".cxx", ".h", ".hpp", ".hxx", ".hh",
+  ".cs", ".rb", ".php", ".swift", ".scala", ".sc", ".groovy",
+  ".dart", ".lua", ".hs", ".pl", ".r", ".sol", ".zig", ".ex", ".exs",
+  ".nim", ".jl", ".coffee", ".vue", ".svelte",
+]);
 
 const LANGUAGE_ALIASES = {
   java: "java",
@@ -343,6 +397,212 @@ function resolveEffectiveMultiLine(cfg) {
   return { multiLine: true, multiLineMode: "always" };
 }
 
+/**
+ * Checks whether currentSuffix equals recordedSuffix or differs only by a single newly
+ * auto-inserted closing bracket/quote/backtick at index 0.
+ */
+function isAutoCloseCompatibleSuffix(recordedSuffix, currentSuffix) {
+  const rec = String(recordedSuffix || "");
+  const cur = String(currentSuffix || "");
+  if (rec === cur) return { ok: true, addedCloser: "" };
+  if (cur.length === 0 || !AUTO_CLOSE_CLOSERS.has(cur[0])) return { ok: false, addedCloser: "" };
+  const tail = cur.slice(1);
+  if (tail === rec) return { ok: true, addedCloser: cur[0] };
+  if (tail.length >= 1 && cur.length === rec.length && rec.startsWith(tail)) {
+    return { ok: true, addedCloser: cur[0] };
+  }
+  return { ok: false, addedCloser: "" };
+}
+
+/** Detects whether targetLine sits inside an unresolved Git merge conflict block. */
+function isLineInsideGitConflict(lineGetter, lineCount, targetLine) {
+  if (typeof lineGetter !== "function" || typeof targetLine !== "number" || targetLine < 0) return false;
+  const cur = String(lineGetter(targetLine) || "");
+  const total = typeof lineCount === "number" && lineCount > 0 ? lineCount : targetLine + 201;
+  if (RE_GIT_CONFLICT_START.test(cur)) {
+    const maxBelow = Math.min(total - 1, targetLine + 200);
+    for (let j = targetLine + 1; j <= maxBelow; j++) {
+      const t = String(lineGetter(j) || "");
+      if (RE_GIT_CONFLICT_START.test(t)) return false;
+      if (RE_GIT_CONFLICT_END.test(t)) return true;
+    }
+    return false;
+  }
+  if (RE_GIT_CONFLICT_END.test(cur)) {
+    const minAbove = Math.max(0, targetLine - 200);
+    for (let i = targetLine - 1; i >= minAbove; i--) {
+      const t = String(lineGetter(i) || "");
+      if (RE_GIT_CONFLICT_END.test(t)) return false;
+      if (RE_GIT_CONFLICT_START.test(t)) return true;
+    }
+    return false;
+  }
+  const minLine = Math.max(0, targetLine - 200);
+  let sawStartAbove = false;
+  for (let i = targetLine - 1; i >= minLine; i--) {
+    const t = String(lineGetter(i) || "");
+    if (RE_GIT_CONFLICT_END.test(t)) return false;
+    if (RE_GIT_CONFLICT_START.test(t)) {
+      sawStartAbove = true;
+      break;
+    }
+  }
+  if (!sawStartAbove) return false;
+  const maxLine = Math.min(total - 1, targetLine + 200);
+  for (let j = targetLine + 1; j <= maxLine; j++) {
+    const t = String(lineGetter(j) || "");
+    if (RE_GIT_CONFLICT_START.test(t)) return false;
+    if (RE_GIT_CONFLICT_END.test(t)) return true;
+  }
+  return false;
+}
+
+/** Checks path/URI against built-in 120+ sensitive & lockfile/minified ignore patterns. */
+function matchesBuiltinSensitiveOrNoise(filePathOrUri) {
+  const raw = String(filePathOrUri || "").trim();
+  if (!raw) return false;
+  const noQuery = raw.split(/[?#]/)[0].replace(/\\/g, "/");
+  const base = (noQuery.split("/").pop() || "").toLowerCase();
+  if (!base) return false;
+  if (/^\.env\.(?:example|sample|template|defaults|schema)$/i.test(base)) return false;
+  if (BUILTIN_IGNORE_BASENAMES.has(base)) return true;
+  const dot = base.lastIndexOf(".");
+  const ext = dot >= 0 ? base.slice(dot) : "";
+  if (ext && BUILTIN_IGNORE_EXTENSIONS.has(ext)) return true;
+  if (base.includes(".secret.") || base.includes(".secrets.")) return true;
+  for (const re of BUILTIN_IGNORE_REGEXES) {
+    if (re.test(base) || re.test(noQuery)) return true;
+  }
+  if (RE_SENSITIVE_BASENAME.test(base) && !SOURCE_CODE_EXTENSIONS.has(ext)) {
+    return true;
+  }
+  return false;
+}
+
+/** Compiles a single .gitignore / .dsignore / .cursorignore pattern line into a matcher rule. */
+function compileIgnorePattern(rawLine) {
+  let line = String(rawLine || "").replace(/\r$/, "");
+  if (!line || /^\s*#/.test(line)) return null;
+  line = line.trim();
+  if (!line) return null;
+  let negated = false;
+  if (line.startsWith("!")) {
+    negated = true;
+    line = line.slice(1).trim();
+    if (!line) return null;
+  }
+  const dirOnly = line.endsWith("/");
+  if (dirOnly) line = line.slice(0, -1);
+  const anchored = line.startsWith("/") || line.slice(0, -1).includes("/");
+  if (line.startsWith("/")) line = line.slice(1);
+  if (!line) return null;
+
+  let regexSrc = "";
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (c === "*" && line[i + 1] === "*") {
+      if (line[i + 2] === "/") {
+        regexSrc += "(?:.+/)?";
+        i += 2;
+      } else {
+        regexSrc += ".*";
+        i += 1;
+      }
+    } else if (c === "*") {
+      regexSrc += "[^/]*";
+    } else if (c === "?") {
+      regexSrc += "[^/]";
+    } else if ("+^$.()|[]{}".includes(c) || c === "\\") {
+      regexSrc += "\\" + c;
+    } else {
+      regexSrc += c;
+    }
+  }
+  const prefix = anchored ? "^" : "(?:^|/)";
+  const suffix = dirOnly ? "(?:/.*)?$" : "(?:$|/.*$)";
+  try {
+    return { negated, regex: new RegExp(prefix + regexSrc + suffix, "i") };
+  } catch {
+    return null;
+  }
+}
+
+/** Evaluates compiled ignore rules against a workspace-relative POSIX path. */
+function evaluateIgnoreRules(relPathPosix, rules) {
+  if (!relPathPosix || !Array.isArray(rules) || rules.length === 0) return false;
+  const clean = String(relPathPosix).replace(/\\/g, "/").replace(/^\/+/, "");
+  let ignored = false;
+  for (const r of rules) {
+    if (r && r.regex && r.regex.test(clean)) {
+      ignored = !r.negated;
+    }
+  }
+  return ignored;
+}
+
+/**
+ * Splits the next fine-grained partial-accept unit on camelCase, punctuation,
+ * snake_case-preserving identifier, or UTF-8 CJK boundaries.
+ */
+function splitNextAcceptWord(fullText) {
+  const full = String(fullText || "");
+  if (!full) return { unit: "", remainder: "" };
+
+  const nlLead = full.match(/^(?:\r?\n[ \t]*)/);
+  if (nlLead) {
+    const afterNl = full.slice(nlLead[0].length);
+    if (!afterNl || /^\r?\n/.test(afterNl)) {
+      return { unit: nlLead[0], remainder: afterNl };
+    }
+    const sub = splitNextAcceptWord(afterNl);
+    return { unit: nlLead[0] + sub.unit, remainder: sub.remainder };
+  }
+
+  const wsMatch = full.match(/^[ \t]*/);
+  const leadWs = wsMatch ? wsMatch[0] : "";
+  const rest = full.slice(leadWs.length);
+  if (!rest) return { unit: full, remainder: "" };
+
+  let token = "";
+  // 1. ASCII identifier with camelCase subword split (preserving snake_case like foo_bar as one unit)
+  const camelMatch = rest.match(
+    /^(?:_*[a-z0-9$]+(?:_[a-z0-9$]+)*|_*[A-Z]+(?=[A-Z][a-z])|_*[A-Z][a-z0-9$]*(?:_[a-z0-9$]+)*|_*[A-Z0-9_$]+)/
+  );
+  if (camelMatch && camelMatch[0]) {
+    token = camelMatch[0];
+  } else {
+    // 2. Non-ASCII word (CJK / Unicode identifiers)
+    const unicodeMatch = rest.match(/^[^\x00-\x7F\s()[\]{}.,;:'"`]+/);
+    if (unicodeMatch && unicodeMatch[0]) {
+      token = unicodeMatch[0];
+    } else {
+      // 3. Punctuation / operator cluster (keep paired or contiguous punctuation short and crisp)
+      const punctMatch = rest.match(/^(?:=>|->|===|!==|==|!=|<=|>=|&&|\|\||\?\?|\?\.|\.\.\.|[()[\]{}.,;:'"`+\-*/%=<>!&|^~?\\@#]+)/);
+      token = (punctMatch && punctMatch[0]) ? punctMatch[0].slice(0, 3) : rest[0];
+    }
+  }
+
+  const consumedLen = leadWs.length + token.length;
+  const after = full.slice(consumedLen);
+  const trailingSpace = after.startsWith(" ") ? " " : "";
+  return {
+    unit: leadWs + token + trailingSpace,
+    remainder: after.slice(trailingSpace.length),
+  };
+}
+
+/** Scrubs obvious API keys/tokens/passwords from optional clipboard or terminal snippets. */
+function scrubSecretsFromSnippet(raw) {
+  const s = String(raw || "");
+  if (!s) return "";
+  return s
+    .replace(/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{12,}\b/g, "[REDACTED_SECRET]")
+    .replace(/\b(?:ghp|gho|ghu|ghs|ghr|glpat|xoxb|xoxp)[_-][A-Za-z0-9_-]{12,}\b/g, "[REDACTED_SECRET]")
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED_SECRET]")
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, "$1[REDACTED_SECRET]")
+    .replace(/((?:api[_-]?key|secret|password|passwd|token)\s*[:=]\s*['"])[^'"\r\n]{6,}(['"])/gi, "$1[REDACTED_SECRET]$2");
+}
+
 module.exports = {
   EXTENSION_VERSION,
   DEFAULT_MODEL,
@@ -397,4 +657,13 @@ module.exports = {
   getDocumentUriScheme,
   isEditableCodeDocument,
   resolveEffectiveMultiLine,
+  AUTO_CLOSE_CLOSERS,
+  MAX_LINE_LEN_FOR_COMPLETION,
+  isAutoCloseCompatibleSuffix,
+  isLineInsideGitConflict,
+  matchesBuiltinSensitiveOrNoise,
+  compileIgnorePattern,
+  evaluateIgnoreRules,
+  splitNextAcceptWord,
+  scrubSecretsFromSnippet,
 };

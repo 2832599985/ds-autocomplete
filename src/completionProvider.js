@@ -5,12 +5,14 @@ const {
   RE_WHITESPACE_WORD,
   RE_PY_BLOCK_LINE,
   RE_INCOMPLETE_TAIL,
+  RECENT_EDITS_TTL_MS,
   normalizeLanguageId,
   isCommentLine,
   indentWidth,
   safeLineAt,
   isEditableCodeDocument,
   resolveEffectiveMultiLine,
+  splitNextAcceptWord,
 } = require("./constants");
 const { state } = require("./state");
 const {
@@ -21,8 +23,23 @@ const {
   isEditorReadonly,
   getLanguageSelectors,
   isLanguageAllowedByDynamicSetting,
+  isSnoozed,
+  isSensitiveOrIgnoredDocument,
+  isPeekViewEditor,
 } = require("./config");
-const { startRequest, endRequest, statBump } = require("./stats");
+const {
+  startRequest,
+  endRequest,
+  statBump,
+  updateRequestInPlace,
+  recordSilenceGateOutcome,
+  recordAcceptedSuggestion,
+  recordRejectionCooldown,
+  handleUndoDocumentChange,
+  isSuggestionBlacklisted,
+  getSilenceGateDebounceMultiplier,
+  shouldSuppressBySilenceGate,
+} = require("./stats");
 const {
   cacheKey,
   cacheGet,
@@ -34,10 +51,24 @@ const {
   recoverSuggestion,
 } = require("./cache");
 const { analyzeCursorBraceContext, scanCodeBrackets, stripTrailingLineComment } = require("./lexer");
-const { shouldSkip, trackEdit, isCommentBlock, getPrecedingCommentIndent, buildFIM } = require("./contextEngine");
+const {
+  shouldSkip,
+  trackEdit,
+  seedDocumentSnapshot,
+  isCommentBlock,
+  classifyCommentContext,
+  getPrecedingCommentIndent,
+  prefetchLspSemanticContext,
+  recordViewportVisit,
+  refreshClipboardSnapshotIfEnabled,
+  refreshGitDiffIfEnabled,
+  recordTerminalErrorOutput,
+  buildFIM,
+} = require("./contextEngine");
 const { planCompletionScope } = require("./scopePlanner");
 const {
   cleanCompletion,
+  dedupInlineAutoCloseTail,
   detectIndentUnit,
   postProcessCompletion,
   trimPostProcessedToScope,
@@ -46,6 +77,18 @@ const {
 } = require("./postProcess");
 const { evaluateFIM, requestCommentToCode } = require("./transport");
 const { updateStatusBarModel, showStatus, flashError } = require("./ui");
+const {
+  NesPhase,
+  canRenderInlineDiff,
+  isSymbolAlreadyImportedInText,
+  resolveDeterministicAutoImport,
+  mergeOverlappingImportIntoReplacement,
+  renderPendingAutoImportPreview,
+  clearPendingAutoImportPreview,
+  activateNesSession,
+  clearActiveNes,
+  scheduleAutoNes,
+} = require("./nextEdit");
 
 // ══════════════════════════════════════════════════════════════════════
 // Inline Completion Provider — ghost anchor, instant remainder,
@@ -372,32 +415,145 @@ function formatCompletionText(rawText, document, position, braceCtx, scopePlan, 
   return final || "";
 }
 
+function resolveEditorForDocument(document) {
+  if (!document || !document.uri || !vscode.window) return null;
+  const targetUri = document.uri.toString();
+  const active = vscode.window.activeTextEditor;
+  if (active && active.document && active.document.uri && active.document.uri.toString() === targetUri) {
+    return active;
+  }
+  const vis = Array.isArray(vscode.window.visibleTextEditors) ? vscode.window.visibleTextEditors : [];
+  for (const ed of vis) {
+    if (ed && ed.document && ed.document.uri && ed.document.uri.toString() === targetUri) {
+      return ed;
+    }
+  }
+  return null;
+}
+
 function buildAndRecordItem(final, document, position, cfg, sourceLabel) {
   startRequest(final, document, position);
   const itext = final.length > 30 ? final.slice(0, 30) + "…" : final;
   dbg(`state SET (${sourceLabel}) → ${final.length}c @${position.line}:${position.character} [${itext}]`);
-  state.lastSuggestion = {
-    text: final,
-    uri: document.uri.toString(),
-    line: position.line,
-    character: position.character,
-  };
-  rememberSuggestion(state.lastSuggestion);
-  setGhostAnchor(document, final, position);
+  const curLineText = safeLineAt(document, position.line).text;
+  const linePrefix = curLineText.slice(0, position.character);
+  const suffixHead = curLineText.slice(position.character, position.character + 200);
   const item = makeCorrectionAwareItem(final, document, position);
   if (cfg.get("replacePartialWord")) {
     const wordRange = document.getWordRangeAtPosition(position);
     if (wordRange) item.range = wordRange;
   }
+  const importSpec = resolveDeterministicAutoImport(document, final);
+  const matchingEditor = resolveEditorForDocument(document);
+  if (importSpec && matchingEditor) {
+    renderPendingAutoImportPreview(matchingEditor, importSpec);
+  } else {
+    clearPendingAutoImportPreview();
+  }
+  // If correction range spans upward across lines, also project onto zero-jitter Decoration NES
+  // so standard stable VS Code (which drops multi-line InlineCompletionItem.range) renders & accepts via Tab!
+  let projectedToNes = false;
+  if (
+    item.range &&
+    item.range.start &&
+    item.range.end &&
+    item.range.start.line < item.range.end.line &&
+    matchingEditor &&
+    canRenderInlineDiff(matchingEditor, cfg)
+  ) {
+    let oldText = "";
+    try { oldText = document.getText(item.range); } catch {}
+    if (oldText && oldText !== final) {
+      projectedToNes = true;
+      activateNesSession(
+        {
+          phase: NesPhase.READY_TO_APPLY,
+          uri: document.uri.toString(),
+          targetDoc: document,
+          fileName: document.uri.fsPath ? document.uri.fsPath.split(/[\\/]/).pop() : "file",
+          range: item.range,
+          displayRange: item.range,
+          oldText,
+          newText: final,
+          reason: "局部纠错改写",
+          version: typeof document.version === "number" ? document.version : null,
+          isDelete: false,
+          importSpec,
+          createdAt: Date.now(),
+        },
+        matchingEditor
+      );
+    }
+  }
+  if (!projectedToNes && state.activeNes) {
+    clearActiveNes({ keepTimer: true, keepStatus: true });
+  }
+  state.lastSuggestion = {
+    text: final,
+    uri: document.uri.toString(),
+    line: position.line,
+    character: position.character,
+    linePrefix,
+    suffixHead,
+    range: item.range,
+    importSpec,
+  };
+  rememberSuggestion(state.lastSuggestion);
+  setGhostAnchor(document, final, position);
   return item;
+}
+
+function buildAndRecordLookaheadItem(
+  splicedText,
+  range,
+  document,
+  position,
+  curLineNow,
+  afterOnLineNow,
+  { bumpShown = true } = {}
+) {
+  const docUri = document.uri.toString();
+  const anchorPos = range && range.start ? range.start : position;
+  const alreadyShowingSame =
+    state.currentRequest &&
+    state.currentRequest.uri === docUri &&
+    state.currentRequest.line === anchorPos.line &&
+    state.currentRequest.character === anchorPos.character &&
+    state.currentRequest.text === splicedText;
+  if (bumpShown && !alreadyShowingSame) {
+    startRequest(splicedText, document, anchorPos);
+  } else {
+    updateRequestInPlace(splicedText, document, anchorPos);
+  }
+  const importSpec = resolveDeterministicAutoImport(document, splicedText);
+  const matchingEditor = resolveEditorForDocument(document);
+  if (importSpec && matchingEditor) {
+    renderPendingAutoImportPreview(matchingEditor, importSpec);
+  } else {
+    clearPendingAutoImportPreview();
+  }
+  const anchorLinePrefix = curLineNow.slice(0, anchorPos.character);
+  state.lastSuggestion = {
+    text: splicedText,
+    uri: docUri,
+    line: anchorPos.line,
+    character: anchorPos.character,
+    linePrefix: anchorLinePrefix,
+    suffixHead: afterOnLineNow,
+    range,
+    importSpec,
+  };
+  rememberSuggestion(state.lastSuggestion);
+  setGhostAnchor(document, splicedText, anchorPos);
+  return makeCompletionItem(splicedText, range);
 }
 
 function scheduleSpeculativePrefetch(document, caretOffset, insertedText) {
   try {
-    if (!document || !isEditableCodeDocument(document)) return;
-    if (typeof document.getText !== "function" || typeof document.offsetAt !== "function") return;
+    if (!document || !isEditableCodeDocument(document) || isSensitiveOrIgnoredDocument(document)) return false;
+    if (typeof document.getText !== "function" || typeof document.offsetAt !== "function") return false;
     const cfg = config();
-    if (!cfg || cfg.get("enabled") === false) return;
+    if (!cfg || cfg.get("enabled") === false || isSnoozed()) return false;
     const apiKey = String(getApiKey() || "").trim();
     if (!apiKey) return;
 
@@ -491,7 +647,8 @@ function scheduleSpeculativePrefetch(document, caretOffset, insertedText) {
           plan.line,
           plan.linePrefix,
           plan.suffixHead,
-          () => slotToken.cancel()
+          () => slotToken.cancel(),
+          { speculative: true }
         );
         const result = await evaluateFIM(prompt, suffix, slotToken, document.languageId, braceCtx, {
           supersedePrevious: false,
@@ -530,7 +687,9 @@ function scheduleSpeculativePrefetch(document, caretOffset, insertedText) {
     }, 0);
     if (timer && typeof timer.unref === "function") timer.unref();
     state.speculativePrefetchTimer = timer;
+    return true;
   } catch {}
+  return false;
 }
 
 /** Re-indents comment-to-code output on a blank line when cursor sits left of preceding comment indent. */
@@ -579,10 +738,17 @@ function alignCommentBlockToPrecedingIndent(final, document, position, curLineTe
 }
 
 function setGhostAnchor(document, text, startPosition) {
-  if (!text) { state.ghostAnchor = null; return; }
+  if (!text || !startPosition) { state.ghostAnchor = null; return; }
+  const docUri =
+    typeof document === "string"
+      ? document
+      : document && document.uri && typeof document.uri.toString === "function"
+        ? document.uri.toString()
+        : "";
+  if (!docUri) { state.ghostAnchor = null; return; }
   const lines = text.split("\n");
   state.ghostAnchor = {
-    uri: document.uri.toString(),
+    uri: docUri,
     text,
     startLine: startPosition.line,
     startCharacter: startPosition.character,
@@ -611,18 +777,136 @@ function checkGhostAccepted(document, newPosition) {
   return false;
 }
 
+async function applyAutoImportSpecIfNeeded(document, importSpec, acceptedText = "", changeStartLine = -1) {
+  if (!document || !importSpec) return;
+  clearPendingAutoImportPreview();
+  const full = document.getText();
+  if (importSpec.symbol && isSymbolAlreadyImportedInText(full, importSpec.symbol)) {
+    return;
+  }
+  const insertedNewlines =
+    changeStartLine >= 0 &&
+    typeof importSpec.line === "number" &&
+    changeStartLine <= importSpec.line
+      ? (String(acceptedText || "").match(/\n/g) || []).length
+      : 0;
+  let replaceRange = importSpec.replaceRange || null;
+  let insertPos = importSpec.insertPos || null;
+  if (insertedNewlines > 0) {
+    if (replaceRange && replaceRange.start && replaceRange.end) {
+      replaceRange = new vscode.Range(
+        new vscode.Position(replaceRange.start.line + insertedNewlines, replaceRange.start.character),
+        new vscode.Position(replaceRange.end.line + insertedNewlines, replaceRange.end.character)
+      );
+    } else if (insertPos) {
+      insertPos = new vscode.Position(insertPos.line + insertedNewlines, insertPos.character);
+    }
+  }
+  const targetEd = resolveEditorForDocument(document);
+  state.partialAcceptInFlight = true;
+  try {
+    if (targetEd && typeof targetEd.edit === "function") {
+      await targetEd.edit(
+        (eb) => {
+          if (replaceRange) eb.replace(replaceRange, importSpec.insertText);
+          else if (insertPos) eb.insert(insertPos, importSpec.insertText);
+        },
+        { undoStopBefore: false, undoStopAfter: false }
+      );
+    } else if (vscode.workspace && typeof vscode.workspace.applyEdit === "function") {
+      const wsEdit = new vscode.WorkspaceEdit();
+      if (replaceRange && typeof wsEdit.replace === "function") {
+        wsEdit.replace(document.uri, replaceRange, importSpec.insertText);
+      } else if (insertPos && typeof wsEdit.insert === "function") {
+        wsEdit.insert(document.uri, insertPos, importSpec.insertText);
+      }
+      await vscode.workspace.applyEdit(wsEdit);
+    }
+  } catch {} finally {
+    state.partialAcceptInFlight = false;
+  }
+}
+
+function isUndoChangeEvent(e) {
+  if (!e || e.reason === undefined) return false;
+  const undoConst = vscode.TextDocumentChangeReason && vscode.TextDocumentChangeReason.Undo;
+  return e.reason === (undoConst !== undefined ? undoConst : 1);
+}
+
 function watchAcceptance(context) {
-  // P3: 编辑追踪独立注册——即使 watchAcceptance 提前 return 也不漏记
+  // P3: 编辑追踪、Undo 检测、原生联想确认后 35ms 自动续写、自动 NES 触发
   context.subscriptions.push(
     vscode.workspace.onDidChangeTextDocument((e) => {
       try {
         if (!e || !e.document || !e.contentChanges || e.contentChanges.length === 0) return;
         if (!isEditableCodeDocument(e.document)) return;
         const uri = e.document.uri.toString();
+
+        // Undo (Ctrl+Z) guard: record cooldown blacklist so undone ghost text never bounces back at 0ms
+        if (isUndoChangeEvent(e)) {
+          handleUndoDocumentChange(e.document, e.contentChanges);
+          state.lastSuggestion = null;
+          state.ghostAnchor = null;
+          state.pendingNextEdit = null;
+          state.pendingRemainder = null;
+          clearPendingAutoImportPreview();
+          clearActiveNes();
+          return;
+        }
+
+        // Any direct user edit immediately dismisses stale NES / Portal decorations so Tab is never hijacked
+        if (!state.partialAcceptInFlight && state.activeNes && (!state.activeTransformEditors || !state.activeTransformEditors.has(uri))) {
+          clearActiveNes({ keepTimer: true });
+        }
+
         if (!state.activeTransformEditors || !state.activeTransformEditors.has(uri)) {
           state.lastDocChange = { uri, ts: Date.now() };
         }
         trackEdit(e.document, e.contentChanges);
+
+        // Post-IntelliSense lookup confirmation -> 35ms seamless continuation (ported from IDEA DsPostLookupInlineEvent)
+        if (
+          !state.partialAcceptInFlight &&
+          state.lastSuggestActive &&
+          state.lastSuggestActive.uri === uri &&
+          Date.now() - state.lastSuggestActive.ts <= 2500 &&
+          config().get("preferIdeLookupOnTab") !== false
+        ) {
+          const sa = state.lastSuggestActive;
+          for (const ch of e.contentChanges) {
+            if (ch && ch.text && (ch.text === sa.text || (sa.text.length >= 2 && sa.text.endsWith(ch.text) && ch.text.length >= 2))) {
+              state.lastSuggestActive = null;
+              const endCol = (ch.range && ch.range.start ? ch.range.start.character : 0) + ch.text.length;
+              const curLine = safeLineAt(e.document, sa.line).text;
+              const before = curLine.slice(0, endCol).trimEnd();
+              const after = curLine.slice(endCol).trim();
+              if (!(after === "" && (before.endsWith(";") || before.endsWith("}")))) {
+                if (state.postLookupTimer) clearTimeout(state.postLookupTimer);
+                state.postLookupTimer = setTimeout(() => {
+                  state.postLookupTimer = null;
+                  if (config().get("enabled") === false || isSnoozed()) return;
+                  vscode.commands.executeCommand("editor.action.inlineSuggest.trigger");
+                }, 35);
+              }
+              break;
+            }
+          }
+        }
+
+        // Low-frequency Auto-NES scheduling on deletion, paste, or structural edit pause
+        if (!state.partialAcceptInFlight && (!state.activeTransformEditors || !state.activeTransformEditors.has(uri))) {
+          const matchingEd = resolveEditorForDocument(e.document);
+          if (matchingEd) {
+            const isStructuralChange = e.contentChanges.some(
+              (c) =>
+                (c && typeof c.rangeLength === "number" && c.rangeLength >= 2 && (!c.text || c.text.length !== c.rangeLength)) ||
+                (c && typeof c.text === "string" && (c.text.includes("\n") || c.text.length >= 8))
+            );
+            if (isStructuralChange) {
+              scheduleAutoNes(matchingEd, "edit_pause", 360);
+            }
+          }
+        }
       } catch {}
     })
   );
@@ -632,6 +916,7 @@ function watchAcceptance(context) {
       if (state.partialAcceptInFlight) return;
       if (!e || !e.document || !e.contentChanges || e.contentChanges.length === 0) return;
       if (!isEditableCodeDocument(e.document)) return;
+      if (isUndoChangeEvent(e)) return;
       const cur = state.lastSuggestion
         ? `${state.lastSuggestion.text.length}c@${state.lastSuggestion.line}:${state.lastSuggestion.character}`
         : "null";
@@ -641,20 +926,65 @@ function watchAcceptance(context) {
       if (e.document.uri.toString() !== state.lastSuggestion.uri) {
         dbg("state CLEAR ≡ uri-mismatch (watchAcceptance)");
         state.lastSuggestion = null;
+        clearPendingAutoImportPreview();
         return;
       }
       for (const change of e.contentChanges) {
         if (!change.text || !state.lastSuggestion) continue;
-        // Tab 全接受: VSCode 把幽灵文全部插入
-        if (change.text.replace(/\r\n/g, "\n") === state.lastSuggestion.text.replace(/\r\n/g, "\n")) {
+        const normChange = change.text.replace(/\r\n/g, "\n");
+        const normSug = state.lastSuggestion.text.replace(/\r\n/g, "\n");
+        let isFullTabAccept = normChange === normSug;
+        if (
+          !isFullTabAccept &&
+          state.lastSuggestion.range &&
+          state.lastSuggestion.range.start &&
+          state.lastSuggestion.range.end &&
+          change.range &&
+          change.range.start &&
+          change.range.start.line === state.lastSuggestion.range.start.line &&
+          change.range.start.character >= state.lastSuggestion.range.start.character &&
+          (!change.range.end ||
+            (change.range.end.line === state.lastSuggestion.range.end.line &&
+              change.range.end.character <= state.lastSuggestion.range.end.character)) &&
+          normSug.length > normChange.length &&
+          normSug.endsWith(normChange) &&
+          typeof e.document.offsetAt === "function" &&
+          typeof e.document.positionAt === "function" &&
+          typeof e.document.getText === "function"
+        ) {
+          try {
+            const rStartOff = e.document.offsetAt(state.lastSuggestion.range.start);
+            const rEndPos = e.document.positionAt(rStartOff + state.lastSuggestion.text.length);
+            const inDoc = e.document
+              .getText(new vscode.Range(state.lastSuggestion.range.start, rEndPos))
+              .replace(/\r\n/g, "\n");
+            isFullTabAccept = inDoc === normSug;
+          } catch {}
+        }
+        // Tab 全接受: VSCode 把幽灵文全部插入 (或基于 range 最小差异插入后缀)
+        if (isFullTabAccept) {
+          const acceptedSug = state.lastSuggestion;
           endRequest("accepted");
+          recordAcceptedSuggestion(
+            acceptedSug.uri,
+            acceptedSug.line,
+            acceptedSug.linePrefix || "",
+            acceptedSug.text
+          );
           dbg("state CLEAR ≡ Tab full-accept (watchAcceptance)");
           state.lastSuggestion = null;
+          state.ghostAnchor = null;
+          if (acceptedSug.importSpec) {
+            const chStartLine = change.range && change.range.start ? change.range.start.line : -1;
+            applyAutoImportSpecIfNeeded(e.document, acceptedSug.importSpec, change.text, chStartLine);
+          } else {
+            clearPendingAutoImportPreview();
+          }
           if (change.range && change.range.start && typeof e.document.offsetAt === "function" && typeof e.document.getText === "function") {
             try {
               const startOff = e.document.offsetAt(change.range.start);
               const caretAfter = Math.min(e.document.getText().length, startOff + change.text.length);
-              scheduleSpeculativePrefetch(e.document, caretAfter, change.text);
+              scheduleSpeculativePrefetch(e.document, caretAfter, acceptedSug.text);
             } catch {}
           }
           return;
@@ -676,23 +1006,29 @@ function computeAdaptiveDebounce(document, position, cfg = config()) {
   state.lastKeystrokeAt = now;
 
   if (base < 150) return base;
-  if (gap >= 0 && gap < 55) return Math.min(base + 70, 300);
+  const gateMult =
+    !cfg || typeof cfg.get !== "function" || cfg.get("adaptiveSilenceGate") !== false
+      ? getSilenceGateDebounceMultiplier(now)
+      : 1;
+  const applyMult = (ms) => (gateMult > 1 ? Math.min(1200, Math.round(ms * gateMult)) : ms);
+
+  if (gap >= 0 && gap < 55) return applyMult(Math.min(base + 70, 300));
 
   const beforeOnLine = safeLineAt(document, position.line).text.slice(0, position.character);
   if (/^.*[{(:;.,>=]\s*$/.test(beforeOnLine)) {
-    return Math.max(70, Math.round(base * 0.45));
+    return applyMult(Math.max(70, Math.round(base * 0.45)));
   }
   if (beforeOnLine.trim() === "" && position.line > 0) {
     for (let line = position.line - 1; line >= 0; line--) {
       const prevTrim = safeLineAt(document, line).text.trim();
       if (!prevTrim) continue;
       if (prevTrim.endsWith("{") || prevTrim.endsWith(":") || prevTrim.endsWith("->")) {
-        return Math.max(70, Math.round(base * 0.45));
+        return applyMult(Math.max(70, Math.round(base * 0.45)));
       }
       break;
     }
   }
-  return base;
+  return applyMult(base);
 }
 
 class DeepSeekCompletionProvider {
@@ -703,15 +1039,25 @@ class DeepSeekCompletionProvider {
 
   async provideInlineCompletionItems(document, position, context, token) {
     const cfg = config();
-    if (cfg.get("enabled") === false) {
+    if (cfg.get("enabled") === false || isSnoozed()) {
       return [];
     }
-    if (!isEditableCodeDocument(document)) {
+    if (!isEditableCodeDocument(document) || document.isReadonly === true) {
+      return [];
+    }
+    if (isSensitiveOrIgnoredDocument(document)) {
       return [];
     }
     const docUri = document.uri && typeof document.uri.toString === "function" ? document.uri.toString() : "";
     if (docUri && state.activeTransformEditors && state.activeTransformEditors.has(docUri)) {
       return [];
+    }
+
+    const matchingEditor = resolveEditorForDocument(document);
+    if (matchingEditor) {
+      if (isEditorReadonly(matchingEditor)) return [];
+      if (cfg.get("tabInPeek") === false && isPeekViewEditor(matchingEditor, document)) return [];
+      if (Array.isArray(matchingEditor.selections) && matchingEditor.selections.length > 1) return [];
     }
 
     const editor = vscode.window.activeTextEditor;
@@ -726,7 +1072,8 @@ class DeepSeekCompletionProvider {
       return [];
     }
 
-    const kind = context.triggerKind === vscode.InlineCompletionTriggerKind.Explicit ? "Explicit" : "Auto";
+    const isExplicit = context.triggerKind === vscode.InlineCompletionTriggerKind.Explicit;
+    const kind = isExplicit ? "Explicit" : "Auto";
     dbg(`call ${kind} @${position.line}:${position.character} lastSug=${state.lastSuggestion ? state.lastSuggestion.text.length + "c" : "null"}`);
 
     // 全局编辑预测的预计算结果: 最高优先级直接吐出
@@ -745,65 +1092,266 @@ class DeepSeekCompletionProvider {
       } else {
         dbg(`nextEdit serve range=${ne.range.start.line}-${ne.range.end.line}`);
         outputChannel().appendLine(`[nextEdit] 已供给幽灵文 @line${ne.range.start.line + 1}: ${ne.insertText.slice(0, 40).replace(/\n/g, "⏎")}`);
-        startRequest(ne.insertText, document, ne.range.end);
+        if (!state.currentRequest || state.currentRequest.text !== ne.insertText) {
+          startRequest(ne.insertText, document, ne.range.end);
+        }
+        state.lastSuggestion = {
+          text: ne.insertText,
+          uri: ne.uri,
+          line: ne.range.end.line,
+          character: ne.range.end.character,
+          range: ne.range,
+          importSpec: ne.importSpec || null,
+          isNextEdit: true,
+        };
         setGhostAnchor(document, ne.insertText, ne.range.start);
         return [makeCompletionItem(ne.insertText, ne.range)];
       }
     }
 
-    if (context.triggerKind === vscode.InlineCompletionTriggerKind.Explicit && !cfg.get("triggerOnExplicit")) {
+    if (isExplicit && !cfg.get("triggerOnExplicit")) {
       return [];
     }
 
-    // Pending remainder from partial accept — serve immediately
+    const curLineNow = safeLineAt(document, position.line).text;
+    const beforeOnLineNow = curLineNow.slice(0, position.character);
+    const afterOnLineNow = curLineNow.slice(position.character);
+
+    // Rejection / Undo cooldown check at exact (uri, line, linePrefix) before serving remainders/cache
+    if (!isExplicit && isSuggestionBlacklisted(docUri, position.line, beforeOnLineNow)) {
+      dbg("rejection/undo cooldown blacklist → []");
+      return [];
+    }
+
+    // Pending remainder from partial accept — serve immediately with 1b tail auto-close dedup
     if (state.pendingRemainder && state.pendingRemainder.uri === document.uri.toString()) {
       const rem = state.pendingRemainder;
       state.pendingRemainder = null;
-      if (rem.text) {
+      const dedupedRem = dedupInlineAutoCloseTail(rem.text, beforeOnLineNow, afterOnLineNow, document.languageId);
+      if (dedupedRem) {
         if (rem.fromPartialAccept) {
-          if (state.currentRequest) {
-            state.currentRequest.text = rem.text;
-            state.currentRequest.line = position.line;
-            state.currentRequest.character = position.character;
-          } else {
-            state.currentRequest = {
-              id: state.requestUuid,
-              text: rem.text,
-              uri: document.uri.toString(),
-              line: position.line,
-              character: position.character,
-              shownAt: Date.now(),
-              status: "shown",
-            };
-          }
+          updateRequestInPlace(dedupedRem, document, position);
         } else {
-          startRequest(rem.text, document, position);
+          startRequest(dedupedRem, document, position);
         }
-        setGhostAnchor(document, rem.text, position);
-        return [makeCompletionItem(rem.text)];
+        if (state.lastSuggestion && state.lastSuggestion.uri === docUri) {
+          state.lastSuggestion.text = dedupedRem;
+          state.lastSuggestion.line = position.line;
+          state.lastSuggestion.character = position.character;
+          state.lastSuggestion.range = null;
+        }
+        setGhostAnchor(document, dedupedRem, position);
+        return [makeCompletionItem(dedupedRem)];
       }
       return [];
     }
 
-    // VSCode-native ghost-text tracking (Continue's approach)
+    // Native IntelliSense / Suggest Widget coordination, 0ms local/cached lookahead & debounced live lookahead
     if (context.selectedCompletionInfo) {
       const { text, range } = context.selectedCompletionInfo;
+      state.lastSuggestActive = {
+        uri: docUri,
+        line: position.line,
+        text,
+        range,
+        ts: Date.now(),
+      };
       const typed = document.getText(range);
       if (text.startsWith(typed)) {
         const remainder = text.slice(typed.length);
         if (remainder) {
-          dbg(`instant-remainder(vscode) typed=${JSON.stringify(typed)} → return null (VSCode shrinks)`);
-          return null;
+          const rangeStartCol = range && range.start ? range.start.character : position.character;
+          const virtualPrefix = curLineNow.slice(0, rangeStartCol) + text;
+
+          // 1) 0ms active suggestion / history recovery lookahead from range.start
+          const localSug =
+            state.lastSuggestion &&
+            state.lastSuggestion.uri === docUri &&
+            !state.lastSuggestion.isNextEdit &&
+            state.lastSuggestion.line === position.line &&
+            state.lastSuggestion.character >= rangeStartCol &&
+            state.lastSuggestion.character <= position.character
+              ? state.lastSuggestion
+              : recoverSuggestion(docUri, position, document);
+          if (
+            localSug &&
+            localSug.line === position.line &&
+            localSug.character >= rangeStartCol &&
+            localSug.character <= position.character
+          ) {
+            const fullFromRangeStart =
+              curLineNow.slice(rangeStartCol, localSug.character) + localSug.text;
+            if (fullFromRangeStart.startsWith(text)) {
+              const extraAfterText = fullFromRangeStart.slice(text.length);
+              if (!extraAfterText) {
+                return [];
+              }
+              const dedupLocal = dedupInlineAutoCloseTail(
+                extraAfterText,
+                virtualPrefix,
+                afterOnLineNow,
+                document.languageId
+              );
+              return dedupLocal
+                ? [
+                    buildAndRecordLookaheadItem(
+                      text + dedupLocal,
+                      range,
+                      document,
+                      position,
+                      curLineNow,
+                      afterOnLineNow,
+                      { bumpShown: false }
+                    ),
+                  ]
+                : [];
+            }
+          }
+
+          // 2) 0ms fastCache / slidingCache lookahead for virtualPrefix
+          const modelNow = cfg.get("model");
+          const apiBaseNow = String(cfg.get("apiBase") || "");
+          const fastLookahead = cacheGetFastHit(modelNow, docUri, position.line, virtualPrefix, afterOnLineNow);
+          const slidingText = !fastLookahead
+            ? cacheGetSliding({
+                model: modelNow,
+                uri: docUri,
+                line: position.line,
+                linePrefix: virtualPrefix,
+                suffixHead: afterOnLineNow,
+              })
+            : null;
+          const cachedLookaheadText = (fastLookahead && fastLookahead.text) || slidingText || "";
+          if (cachedLookaheadText) {
+            const dedupCached = dedupInlineAutoCloseTail(
+              cachedLookaheadText,
+              virtualPrefix,
+              afterOnLineNow,
+              document.languageId
+            );
+            return dedupCached
+              ? [
+                  buildAndRecordLookaheadItem(
+                    text + dedupCached,
+                    range,
+                    document,
+                    position,
+                    curLineNow,
+                    afterOnLineNow,
+                    { bumpShown: true }
+                  ),
+                ]
+              : [];
+          }
+
+          // 3) Debounced live FIM lookahead (enabled by default unless suggestLookaheadLive === false)
+          if (cfg.get("suggestLookaheadLive") !== false) {
+            if (this._debounceTimer) clearTimeout(this._debounceTimer);
+            if (this._pendingResolve) {
+              this._pendingResolve([]);
+              this._pendingResolve = null;
+            }
+            return new Promise((resolve) => {
+              let settled = false;
+              const safeResolve = (items) => {
+                if (settled) return;
+                settled = true;
+                resolve(items);
+              };
+              this._pendingResolve = safeResolve;
+              token.onCancellationRequested(() => {
+                if (this._pendingResolve === safeResolve) {
+                  clearTimeout(this._debounceTimer);
+                  this._debounceTimer = null;
+                  this._pendingResolve = null;
+                  safeResolve([]);
+                }
+              });
+              const debounceDelay = computeAdaptiveDebounce(document, position, cfg);
+              this._debounceTimer = setTimeout(async () => {
+                this._debounceTimer = null;
+                this._pendingResolve = null;
+                if (token.isCancellationRequested) {
+                  safeResolve([]);
+                  return;
+                }
+                try {
+                  const fullNow = document.getText();
+                  const rStartOff = range && range.start ? document.offsetAt(range.start) : document.offsetAt(position);
+                  const rEndOff = range && range.end ? document.offsetAt(range.end) : document.offsetAt(position);
+                  const virtualFull = fullNow.slice(0, rStartOff) + text + fullNow.slice(rEndOff);
+                  const vDoc = createVirtualDocument(document, virtualFull);
+                  const vPos = vDoc.positionAt(rStartOff + text.length);
+                  if (shouldSkip(vDoc, vPos)) {
+                    safeResolve([]);
+                    return;
+                  }
+                  const vBrace = analyzeCursorBraceContext(vDoc, vPos);
+                  const { prompt: vPrompt, suffix: vSuffix } = buildFIM(vDoc, vPos, {
+                    maxPrefixChars: 1200,
+                    maxSuffixChars: 300,
+                    wholeFileMaxChars: 0,
+                  });
+                  const liveRaw = await evaluateFIM(vPrompt, vSuffix, token, document.languageId, vBrace, {
+                    supersedePrevious: false,
+                    scopePlan: { multiLine: false, maxTokens: 48, stop: ["\n"] },
+                  });
+                  if (!token.isCancellationRequested && liveRaw) {
+                    const liveClean = dedupInlineAutoCloseTail(
+                      cleanCompletion(liveRaw, false),
+                      virtualPrefix,
+                      afterOnLineNow,
+                      document.languageId
+                    );
+                    if (liveClean) {
+                      const cKeyLa = cacheKey(vPrompt, vSuffix, modelNow, "never", apiBaseNow);
+                      cacheSet(cKeyLa, liveClean, {
+                        uri: docUri,
+                        line: position.line,
+                        linePrefix: virtualPrefix,
+                        suffixHead: afterOnLineNow,
+                        model: modelNow,
+                        multiLineTag: "never",
+                        apiBase: apiBaseNow,
+                      });
+                      safeResolve([
+                        buildAndRecordLookaheadItem(
+                          text + liveClean,
+                          range,
+                          document,
+                          position,
+                          curLineNow,
+                          afterOnLineNow,
+                          { bumpShown: true }
+                        ),
+                      ]);
+                      return;
+                    }
+                  }
+                } catch {}
+                safeResolve([]);
+              }, debounceDelay);
+            });
+          }
+          dbg(`selectedCompletionInfo lookahead disabled -> []`);
+          return [];
         }
-        endRequest("accepted");
-        dbg("instant-remainder(vscode) fully consumed");
+        // Only record acceptance if `text` actually belonged to our active inline suggestion
+        if (
+          state.currentRequest &&
+          ((state.lastSuggestion && state.lastSuggestion.text === text) ||
+            (state.ghostAnchor && state.ghostAnchor.text === text))
+        ) {
+          endRequest("accepted");
+        }
+        dbg("selectedCompletionInfo fully typed");
         return [];
       }
-      dbg("instant-remainder(vscode) mismatch, falling through");
+      dbg("selectedCompletionInfo mismatch, falling through");
     }
 
-    // Instant remainder: user is typing along with the current suggestion
-    if (state.lastSuggestion && state.lastSuggestion.uri === document.uri.toString()) {
+    // Instant remainder: user is typing along with the current suggestion (with 1b tail dedup & zero shown inflation)
+    if (state.lastSuggestion && state.lastSuggestion.uri === document.uri.toString() && !state.lastSuggestion.isNextEdit) {
       const anchorOff = document.offsetAt(
         new vscode.Position(state.lastSuggestion.line, state.lastSuggestion.character)
       );
@@ -814,12 +1362,19 @@ class DeepSeekCompletionProvider {
           new vscode.Range(document.positionAt(anchorOff), position)
         );
         if (state.lastSuggestion.text.startsWith(typed)) {
-          const remainder = state.lastSuggestion.text.slice(typed.length);
+          const rawRemainder = state.lastSuggestion.text.slice(typed.length);
+          const remainder = dedupInlineAutoCloseTail(rawRemainder, beforeOnLineNow, afterOnLineNow, document.languageId);
           if (remainder) {
             dbg(`instant-remainder typed=${JSON.stringify(typed)} rem=${remainder.length}c`);
+            if (!state.lastSuggestion.originalText) {
+              state.lastSuggestion.originalText = state.lastSuggestion.text;
+            }
             state.lastSuggestion.text = remainder;
             state.lastSuggestion.line = position.line;
             state.lastSuggestion.character = position.character;
+            state.lastSuggestion.linePrefix = beforeOnLineNow;
+            state.lastSuggestion.suffixHead = afterOnLineNow;
+            state.lastSuggestion.range = null;
             rememberSuggestion(state.lastSuggestion);
             const itext = remainder.length > 30 ? remainder.slice(0, 30) + "…" : remainder;
             dbg(`instant-remainder SHRANK state→${remainder.length}c @${position.line}:${position.character} [${itext}]`);
@@ -828,23 +1383,26 @@ class DeepSeekCompletionProvider {
               this._pendingResolve([]);
               this._pendingResolve = null;
             }
-            startRequest(remainder, document, position);
+            updateRequestInPlace(remainder, document, position);
             setGhostAnchor(document, remainder, position);
             return [makeCompletionItem(remainder)];
           }
           endRequest("accepted");
+          recordAcceptedSuggestion(docUri, position.line, beforeOnLineNow, typed);
           dbg("state CLEAR ≡ perfect-match (whole suggestion consumed)");
           state.lastSuggestion = null;
+          clearPendingAutoImportPreview();
           return [];
         }
       }
       dbg(`state CLEAR ≡ stale typedLen=${typedLen}`);
       state.lastSuggestion = null;
+      clearPendingAutoImportPreview();
     }
 
-    // Recovery from suggestion history
+    // Recovery from suggestion history (validated against linePrefix & rejection blacklist)
     if (!state.lastSuggestion) {
-      const rec = recoverSuggestion(document.uri.toString(), position);
+      const rec = recoverSuggestion(docUri, position, document);
       if (rec) {
         const recAnchorOff = document.offsetAt(new vscode.Position(rec.line, rec.character));
         const recCursorOff = document.offsetAt(position);
@@ -852,17 +1410,20 @@ class DeepSeekCompletionProvider {
         if (recLen >= 0 && recLen <= rec.text.length) {
           const recTyped = document.getText(new vscode.Range(document.positionAt(recAnchorOff), position));
           if (rec.text.startsWith(recTyped)) {
-            const recRem = rec.text.slice(recTyped.length);
-            if (recRem) {
+            const rawRecRem = rec.text.slice(recTyped.length);
+            const recRem = dedupInlineAutoCloseTail(rawRecRem, beforeOnLineNow, afterOnLineNow, document.languageId);
+            if (recRem && !isSuggestionBlacklisted(docUri, position.line, beforeOnLineNow, recRem)) {
               dbg(`history RECOVER typed=${JSON.stringify(recTyped)} rem=${recRem.length}c`);
               state.lastSuggestion = {
                 text: recRem,
                 uri: rec.uri,
                 line: position.line,
                 character: position.character,
+                linePrefix: beforeOnLineNow,
+                suffixHead: afterOnLineNow,
               };
               rememberSuggestion(state.lastSuggestion);
-              startRequest(recRem, document, position);
+              updateRequestInPlace(recRem, document, position);
               setGhostAnchor(document, recRem, position);
               return [makeCompletionItem(recRem)];
             }
@@ -876,13 +1437,41 @@ class DeepSeekCompletionProvider {
       return [];
     }
 
+    // Decouple typing inside a comment line (`suggestInComments`) from blank line below comment (`commentToCode`)
+    const commentCtx = classifyCommentContext(document, position, cfg);
+    let forceSingleLineCommentProse = false;
+    let isCommentPre = false;
+    if (commentCtx === "in_comment") {
+      const rawSic = cfg.get("suggestInComments");
+      const sic =
+        rawSic === undefined
+          ? cfg.get("commentToCode") === true
+            ? "code"
+            : "prose"
+          : String(rawSic || "prose").trim().toLowerCase();
+      if (sic === "off" && !isExplicit) {
+        dbg("suggestInComments=off → []");
+        return [];
+      }
+      if (sic === "code") {
+        isCommentPre = isCommentBlock(document, position);
+      } else {
+        forceSingleLineCommentProse = true;
+        isCommentPre = false;
+      }
+    } else if (commentCtx === "after_comment") {
+      isCommentPre = true;
+    }
+
     const model = cfg.get("model");
     const apiBase = String(cfg.get("apiBase") || "");
-    const { multiLine: effMultiLine, multiLineMode } = resolveEffectiveMultiLine(cfg);
+    const resolvedMl = resolveEffectiveMultiLine(cfg);
+    const effMultiLine = forceSingleLineCommentProse ? false : resolvedMl.multiLine;
+    const multiLineMode = forceSingleLineCommentProse ? "never" : resolvedMl.multiLineMode;
     const multiLineTag = effMultiLine ? multiLineMode : "never";
     const coalesceModel = `${model}|${apiBase}|${multiLineTag}`;
-    const curLinePre = safeLineAt(document, position.line).text;
-    const linePrefixPre = curLinePre.slice(0, position.character);
+    const curLinePre = curLineNow;
+    const linePrefixPre = beforeOnLineNow;
     const curOffsetPre = document.offsetAt(position);
     const maxSufCfg = cfg.get("maxSuffixChars");
     const sufSliceLen =
@@ -890,7 +1479,6 @@ class DeepSeekCompletionProvider {
         ? Math.min(200, maxSufCfg)
         : 200;
     const suffixHeadPre = document.getText().slice(curOffsetPre, curOffsetPre + sufSliceLen);
-    const isCommentPre = isCommentBlock(document, position);
     const braceCtxPre = analyzeCursorBraceContext(document, position);
     const scopePlanPre = planCompletionScope({
       document,
@@ -901,7 +1489,9 @@ class DeepSeekCompletionProvider {
       multiLine: effMultiLine,
       userMaxTokens: cfg.get("maxTokens"),
     });
-    const effectiveMultiLine = scopePlanPre ? Boolean(scopePlanPre.multiLine) : effMultiLine;
+    const effectiveMultiLine = forceSingleLineCommentProse
+      ? false
+      : (scopePlanPre ? Boolean(scopePlanPre.multiLine) : effMultiLine);
 
     // Fast-cache hit BEFORE debounce / coalescer / HTTP
     if (
@@ -919,7 +1509,11 @@ class DeepSeekCompletionProvider {
           effectiveMultiLine,
           multiLineMode
         );
-        if (finalFast) {
+        if (
+          finalFast &&
+          (isExplicit || !isSuggestionBlacklisted(docUri, position.line, linePrefixPre, finalFast)) &&
+          !shouldSuppressBySilenceGate({ suggestionText: finalFast, document, position, isExplicit, cfg })
+        ) {
           if (this._debounceTimer) { clearTimeout(this._debounceTimer); this._debounceTimer = null; }
           if (this._pendingResolve) { endRequest("ignored"); this._pendingResolve([]); this._pendingResolve = null; }
           return [buildAndRecordItem(finalFast, document, position, cfg, "fastCache")];
@@ -962,7 +1556,13 @@ class DeepSeekCompletionProvider {
               effectiveMultiLine,
               multiLineMode
             );
-            if (finalAd) return [buildAndRecordItem(finalAd, document, position, cfg, "coalesce")];
+            if (
+              finalAd &&
+              (isExplicit || !isSuggestionBlacklisted(docUri, position.line, linePrefixPre, finalAd)) &&
+              !shouldSuppressBySilenceGate({ suggestionText: finalAd, document, position, isExplicit, cfg })
+            ) {
+              return [buildAndRecordItem(finalAd, document, position, cfg, "coalesce")];
+            }
           }
           return [];
         }
@@ -1060,6 +1660,14 @@ class DeepSeekCompletionProvider {
         }
         if (token && token.isCancellationRequested) { safeResolve([]); return; }
 
+        // Prefetch LSP Hover semantic type info (<=38ms bounded) and optional clipboard/git context before buildFIM
+        await Promise.all([
+          prefetchLspSemanticContext(document, position),
+          refreshClipboardSnapshotIfEnabled(cfg),
+          refreshGitDiffIfEnabled(cfg),
+        ]);
+        if (token && token.isCancellationRequested) { safeResolve([]); return; }
+
         const { prompt, suffix } = buildFIM(document, position);
         const cKey = cacheKey(prompt, suffix, model, multiLineTag, apiBase);
         const curLine = safeLineAt(document, position.line).text;
@@ -1093,7 +1701,11 @@ class DeepSeekCompletionProvider {
             effectiveMultiLine,
             multiLineMode
           );
-          if (final) {
+          if (
+            final &&
+            (isExplicit || !isSuggestionBlacklisted(docUri, position.line, linePrefix, final)) &&
+            !shouldSuppressBySilenceGate({ suggestionText: final, document, position, isExplicit, cfg })
+          ) {
             safeResolve([buildAndRecordItem(final, document, position, cfg, "cache")]);
             return;
           }
@@ -1122,7 +1734,11 @@ class DeepSeekCompletionProvider {
                 effectiveMultiLine,
                 multiLineMode
               );
-              if (finalAd) {
+              if (
+                finalAd &&
+                (isExplicit || !isSuggestionBlacklisted(docUri, position.line, linePrefix, finalAd)) &&
+                !shouldSuppressBySilenceGate({ suggestionText: finalAd, document, position, isExplicit, cfg })
+              ) {
                 safeResolve([buildAndRecordItem(finalAd, document, position, cfg, "coalesce")]);
                 return;
               }
@@ -1198,7 +1814,13 @@ class DeepSeekCompletionProvider {
             slot.complete(null);
           }
 
-          if (callerCancelled || token.isCancellationRequested || !finalPre) {
+          if (
+            callerCancelled ||
+            token.isCancellationRequested ||
+            !finalPre ||
+            (!isExplicit && isSuggestionBlacklisted(docUri, position.line, linePrefix, finalPre)) ||
+            shouldSuppressBySilenceGate({ suggestionText: finalPre, document, position, isExplicit, cfg })
+          ) {
             stopLoading({ refreshTooltip: Boolean(finalPre && !callerCancelled && !token.isCancellationRequested) });
             safeResolve([]);
             return;
@@ -1254,53 +1876,280 @@ class DeepSeekCompletionProvider {
 }
 
 async function applyPartialAccept(splitFn) {
-  const editor = vscode.window.activeTextEditor;
-  if (!editor || !state.lastSuggestion) {
+  if (!state.lastSuggestion) {
     await vscode.commands.executeCommand("editor.action.inlineSuggest.commit");
     return;
   }
 
-  // 快照共享状态到局部变量 (edit() 期间 VSCode 会同步派发事件)
+  // 快照共享状态到局部变量 (兼容 Peek View: 从 activeTextEditor 或 visibleTextEditors 定位目标编辑器)
   const full = state.lastSuggestion.text;
+  const originalText = state.lastSuggestion.originalText || full;
   const uri = state.lastSuggestion.uri;
-  const editorUri =
-    editor.document && editor.document.uri && typeof editor.document.uri.toString === "function"
+  const replaceRange = state.lastSuggestion.range || null;
+  const importSpec = state.lastSuggestion.importSpec || null;
+
+  let editor = vscode.window.activeTextEditor;
+  const activeUri =
+    editor && editor.document && editor.document.uri && typeof editor.document.uri.toString === "function"
       ? editor.document.uri.toString()
       : "";
-  if (editorUri && editorUri !== uri) {
+  if (activeUri && activeUri !== uri) {
+    const vis = Array.isArray(vscode.window.visibleTextEditors) ? vscode.window.visibleTextEditors : [];
+    const matched = vis.find(
+      (ed) => ed && ed.document && ed.document.uri && ed.document.uri.toString() === uri
+    );
+    if (!matched) {
+      await vscode.commands.executeCommand("editor.action.inlineSuggest.commit");
+      return;
+    }
+    editor = matched;
+  }
+  if (!editor) {
     await vscode.commands.executeCommand("editor.action.inlineSuggest.commit");
     return;
   }
-  const { unit, remainder } = splitFn(full);
+
+  const doc = editor.document;
+  let existingPrefixInRange = "";
+  if (replaceRange && doc && typeof doc.getText === "function") {
+    try {
+      const curRangeText = doc.getText(replaceRange);
+      if (curRangeText && full.startsWith(curRangeText) && full.length > curRangeText.length) {
+        existingPrefixInRange = curRangeText;
+      }
+    } catch {}
+  }
+
+  let unit;
+  let remainder;
+  if (existingPrefixInRange) {
+    const sub = splitFn(full.slice(existingPrefixInRange.length));
+    if (!sub || !sub.unit) return;
+    unit = existingPrefixInRange + sub.unit;
+    remainder = sub.remainder;
+  } else {
+    ({ unit, remainder } = splitFn(full));
+    if (!unit) return;
+  }
+
+  let effectiveImportSpec = !remainder ? importSpec : null;
+  if (effectiveImportSpec && doc && typeof doc.getText === "function") {
+    const curFullText = doc.getText();
+    if (effectiveImportSpec.symbol && isSymbolAlreadyImportedInText(curFullText, effectiveImportSpec.symbol)) {
+      effectiveImportSpec = null;
+    } else if (
+      effectiveImportSpec.replaceRange &&
+      !/^\s*(?:import|from)\b/.test(doc.getText(effectiveImportSpec.replaceRange))
+    ) {
+      effectiveImportSpec = resolveDeterministicAutoImport(
+        doc,
+        originalText,
+        effectiveImportSpec.symbol || ""
+      );
+    }
+  }
+  let effectiveReplaceRange = replaceRange;
+  let effectiveUnit = unit;
+  let applySeparateImport = Boolean(effectiveImportSpec);
+  let preEditReplaceStartOff = -1;
+  let precedingImportDelta = 0;
+
+  if (doc && typeof doc.offsetAt === "function" && typeof doc.getText === "function") {
+    if (
+      !effectiveReplaceRange &&
+      applySeparateImport &&
+      (effectiveImportSpec.replaceRange || effectiveImportSpec.insertPos) &&
+      editor.selection &&
+      editor.selection.active
+    ) {
+      const caretOff = doc.offsetAt(editor.selection.active);
+      const impS = effectiveImportSpec.replaceRange
+        ? doc.offsetAt(effectiveImportSpec.replaceRange.start)
+        : doc.offsetAt(effectiveImportSpec.insertPos);
+      const impE = effectiveImportSpec.replaceRange
+        ? doc.offsetAt(effectiveImportSpec.replaceRange.end)
+        : impS;
+      if (impS >= 0 && caretOff >= impS && caretOff <= impE) {
+        effectiveReplaceRange = new vscode.Range(editor.selection.active, editor.selection.active);
+      }
+    }
+
+    if (effectiveReplaceRange && effectiveReplaceRange.start && effectiveReplaceRange.end) {
+      const editStartOff = doc.offsetAt(effectiveReplaceRange.start);
+      const editEndOff = doc.offsetAt(effectiveReplaceRange.end);
+      preEditReplaceStartOff = editStartOff;
+
+      if (applySeparateImport) {
+        const impStartOff = effectiveImportSpec.replaceRange
+          ? doc.offsetAt(effectiveImportSpec.replaceRange.start)
+          : effectiveImportSpec.insertPos
+            ? doc.offsetAt(effectiveImportSpec.insertPos)
+            : -1;
+        const impEndOff = effectiveImportSpec.replaceRange
+          ? doc.offsetAt(effectiveImportSpec.replaceRange.end)
+          : impStartOff;
+        const overlapsOrTouches =
+          impStartOff >= 0 && impEndOff >= editStartOff && impStartOff <= editEndOff;
+        if (overlapsOrTouches) {
+          applySeparateImport = false;
+          const isCrlf =
+            doc.eol === "\r\n" ||
+            (vscode.EndOfLine && doc.eol === vscode.EndOfLine.CRLF) ||
+            doc.getText().includes("\r\n");
+          const unionStart = Math.min(editStartOff, impStartOff);
+          const unionEnd = Math.max(editEndOff, impEndOff);
+          let baseRep = effectiveUnit;
+          if (
+            (unionStart < editStartOff || unionEnd > editEndOff) &&
+            typeof doc.positionAt === "function"
+          ) {
+            const fullBefore = doc.getText();
+            const relS = editStartOff - unionStart;
+            const relE = editEndOff - unionStart;
+            const spanSlice = fullBefore.slice(unionStart, unionEnd);
+            baseRep = spanSlice.slice(0, relS) + effectiveUnit + spanSlice.slice(relE);
+            effectiveReplaceRange = new vscode.Range(
+              doc.positionAt(unionStart),
+              doc.positionAt(unionEnd)
+            );
+            preEditReplaceStartOff = unionStart;
+          }
+          effectiveUnit = mergeOverlappingImportIntoReplacement(
+            doc,
+            effectiveReplaceRange,
+            baseRep,
+            effectiveImportSpec,
+            isCrlf
+          );
+        } else if (impStartOff >= 0 && impEndOff <= editStartOff) {
+          precedingImportDelta =
+            String(effectiveImportSpec.insertText || "").length - (impEndOff - impStartOff);
+        }
+      }
+    } else if (applySeparateImport && editor.selection && editor.selection.active) {
+      const caretOff = doc.offsetAt(editor.selection.active);
+      preEditReplaceStartOff = caretOff;
+      const impStartOff = effectiveImportSpec.replaceRange
+        ? doc.offsetAt(effectiveImportSpec.replaceRange.start)
+        : effectiveImportSpec.insertPos
+          ? doc.offsetAt(effectiveImportSpec.insertPos)
+          : -1;
+      const impEndOff = effectiveImportSpec.replaceRange
+        ? doc.offsetAt(effectiveImportSpec.replaceRange.end)
+        : impStartOff;
+      if (impStartOff >= 0 && impEndOff <= caretOff) {
+        precedingImportDelta =
+          String(effectiveImportSpec.insertText || "").length - (impEndOff - impStartOff);
+      }
+    }
+  }
 
   state.partialAcceptInFlight = true;
   let applied = false;
+  let usedReplace = false;
   try {
-    applied = await editor.edit((eb) => eb.insert(editor.selection.active, unit));
+    applied = await editor.edit((eb) => {
+      if (effectiveReplaceRange && typeof eb.replace === "function") {
+        usedReplace = true;
+        eb.replace(effectiveReplaceRange, effectiveUnit);
+      } else {
+        eb.insert(editor.selection.active, effectiveUnit);
+      }
+      if (applySeparateImport && effectiveImportSpec) {
+        if (effectiveImportSpec.replaceRange && typeof eb.replace === "function") {
+          eb.replace(effectiveImportSpec.replaceRange, effectiveImportSpec.insertText);
+        } else if (effectiveImportSpec.insertPos && typeof eb.insert === "function") {
+          eb.insert(effectiveImportSpec.insertPos, effectiveImportSpec.insertText);
+        }
+      }
+    });
+    if (
+      applied &&
+      (usedReplace || (applySeparateImport && precedingImportDelta !== 0)) &&
+      preEditReplaceStartOff >= 0 &&
+      doc &&
+      typeof doc.positionAt === "function" &&
+      typeof vscode.Selection === "function"
+    ) {
+      const targetOff = Math.max(
+        0,
+        preEditReplaceStartOff + (applySeparateImport ? precedingImportDelta : 0) + effectiveUnit.length
+      );
+      const nextPos = doc.positionAt(targetOff);
+      editor.selection = new vscode.Selection(nextPos, nextPos);
+      if (Array.isArray(editor.selections)) {
+        editor.selections = [editor.selection];
+      }
+    }
   } finally {
     state.partialAcceptInFlight = false;
   }
   if (!applied) return;
 
   if (remainder) {
+    statBump("partialAccepted");
+    recordSilenceGateOutcome("partialAccepted");
+    const newLineText = safeLineAt(editor.document, editor.selection.active.line).text;
     state.lastSuggestion = {
+      text: remainder,
+      originalText,
+      uri,
+      line: editor.selection.active.line,
+      character: editor.selection.active.character,
+      linePrefix: newLineText.slice(0, editor.selection.active.character),
+      suffixHead: newLineText.slice(editor.selection.active.character, editor.selection.active.character + 200),
+      range: null,
+      importSpec,
+    };
+    state.pendingRemainder = {
       text: remainder,
       uri,
       line: editor.selection.active.line,
       character: editor.selection.active.character,
+      fromPartialAccept: true,
     };
-    state.pendingRemainder = { text: remainder, uri, fromPartialAccept: true };
     if (state.currentRequest) {
       state.currentRequest.text = remainder;
       state.currentRequest.line = editor.selection.active.line;
       state.currentRequest.character = editor.selection.active.character;
     }
+    setGhostAnchor(editor.document || uri, remainder, editor.selection.active);
+    await vscode.commands.executeCommand("editor.action.inlineSuggest.trigger");
   } else {
     endRequest("accepted");
+    const linePrefix = safeLineAt(editor.document, editor.selection.active.line).text.slice(
+      0,
+      editor.selection.active.character
+    );
+    const fullAcceptedText = originalText || unit;
+    recordAcceptedSuggestion(uri, editor.selection.active.line, linePrefix, fullAcceptedText);
     dbg("state CLEAR ≡ partial-accept consumed all");
     state.lastSuggestion = null;
     state.ghostAnchor = null;
     state.pendingRemainder = null;
+    clearPendingAutoImportPreview();
+
+    if (editor.document && typeof editor.document.offsetAt === "function") {
+      try {
+        const caretOff = editor.document.offsetAt(editor.selection.active);
+        const tailStmt = fullAcceptedText.includes("\n")
+          ? (fullAcceptedText.split("\n").pop() || unit)
+          : fullAcceptedText;
+        scheduleSpeculativePrefetch(
+          editor.document,
+          caretOff,
+          tailStmt.length >= unit.length ? tailStmt : unit
+        );
+      } catch {}
+    }
+    if (config().get("chainedTab")) {
+      if (state.chainedTabTimer) clearTimeout(state.chainedTabTimer);
+      state.chainedTabTimer = setTimeout(() => {
+        state.chainedTabTimer = null;
+        if (state.partialAcceptInFlight) return;
+        vscode.commands.executeCommand("editor.action.inlineSuggest.trigger");
+      }, 50);
+    }
   }
 }
 
@@ -1344,24 +2193,55 @@ function registerCompletionFeature(context, selectors) {
       state.lastSuggestion = null;
       state.ghostAnchor = null;
       state.pendingNextEdit = null;
+      clearActiveNes({ keepStatus: true });
       dbg("ghost accepted (Tab via command callback — Tabby pattern)");
 
-      if (acceptedSug && acceptedSug.text) {
-        const activeEd = vscode.window && vscode.window.activeTextEditor;
-        if (
-          activeEd &&
-          activeEd.document &&
-          activeEd.document.uri &&
-          activeEd.document.uri.toString() === acceptedSug.uri &&
-          activeEd.selection &&
-          activeEd.selection.active &&
-          typeof activeEd.document.offsetAt === "function"
-        ) {
-          try {
-            const caretOff = activeEd.document.offsetAt(activeEd.selection.active);
-            scheduleSpeculativePrefetch(activeEd.document, caretOff, acceptedSug.text);
-          } catch {}
+      const activeEd = vscode.window && vscode.window.activeTextEditor;
+      let verifiedCaretOff = -1;
+      let isInsertedInBuffer = false;
+      if (
+        acceptedSug &&
+        acceptedSug.text &&
+        !acceptedSug.isNextEdit &&
+        activeEd &&
+        activeEd.document &&
+        activeEd.document.uri &&
+        activeEd.document.uri.toString() === acceptedSug.uri &&
+        activeEd.selection &&
+        activeEd.selection.active &&
+        typeof activeEd.document.offsetAt === "function" &&
+        typeof activeEd.document.getText === "function"
+      ) {
+        try {
+          verifiedCaretOff = activeEd.document.offsetAt(activeEd.selection.active);
+          const beforeText = normalizeLF(activeEd.document.getText().slice(0, verifiedCaretOff));
+          isInsertedInBuffer = beforeText.endsWith(normalizeLF(acceptedSug.text));
+        } catch {}
+      }
+
+      if (acceptedSug && isInsertedInBuffer) {
+        recordAcceptedSuggestion(
+          acceptedSug.uri,
+          acceptedSug.line,
+          acceptedSug.linePrefix || "",
+          acceptedSug.text
+        );
+        if (acceptedSug.importSpec && activeEd && activeEd.document) {
+          await applyAutoImportSpecIfNeeded(
+            activeEd.document,
+            acceptedSug.importSpec,
+            acceptedSug.text,
+            acceptedSug.line
+          );
+        } else {
+          clearPendingAutoImportPreview();
         }
+        try {
+          scheduleSpeculativePrefetch(activeEd.document, verifiedCaretOff, acceptedSug.text);
+          scheduleAutoNes(activeEd, "post_accept", 260);
+        } catch {}
+      } else {
+        clearPendingAutoImportPreview();
       }
 
       if (config().get("chainedTab")) {
@@ -1375,20 +2255,40 @@ function registerCompletionFeature(context, selectors) {
     })
   );
 
-  // Word-by-word accept (Ctrl/Cmd+Right)
+  // Explicit Esc rejection proxy: records rejection cooldown & hides inline ghost text
+  context.subscriptions.push(
+    vscode.commands.registerCommand("dsAutocomplete.escapeInline", async () => {
+      const sug = state.lastSuggestion;
+      const hadActiveReq = Boolean(state.currentRequest);
+      if (sug) {
+        const ed = vscode.window && vscode.window.activeTextEditor;
+        const linePrefix =
+          ed && ed.document && ed.document.uri && ed.document.uri.toString() === sug.uri
+            ? safeLineAt(ed.document, sug.line).text.slice(0, sug.character)
+            : (sug.linePrefix || "");
+        recordRejectionCooldown(sug.uri, sug.line, linePrefix, sug.text, "escape", Date.now(), {
+          skipGateOutcome: hadActiveReq,
+        });
+      }
+      endRequest("rejected");
+      state.lastSuggestion = null;
+      state.ghostAnchor = null;
+      state.pendingNextEdit = null;
+      state.pendingRemainder = null;
+      clearPendingAutoImportPreview();
+      clearActiveNes();
+      await vscode.commands.executeCommand("editor.action.inlineSuggest.hide");
+    })
+  );
+
+  // Word-by-word accept (Ctrl/Cmd+Right — camelCase, punctuation, snake_case & UTF-8 aware)
   context.subscriptions.push(
     vscode.commands.registerCommand("dsAutocomplete.acceptWord", () =>
-      applyPartialAccept((full) => {
-        const m = full.match(RE_WHITESPACE_WORD);
-        const word = m ? m[0] : full;
-        const after = full.slice(word.length);
-        const trailingSpace = after.startsWith(" ") ? " " : "";
-        return { unit: word + trailingSpace, remainder: after.slice(trailingSpace.length) };
-      })
+      applyPartialAccept((full) => splitNextAcceptWord(full))
     )
   );
 
-  // Line-by-line accept (Cmd+Down)
+  // Line-by-line accept (Ctrl/Cmd+Alt+Right)
   context.subscriptions.push(
     vscode.commands.registerCommand("dsAutocomplete.acceptLine", () =>
       applyPartialAccept((full) => {
@@ -1412,9 +2312,28 @@ function registerCompletionFeature(context, selectors) {
       const pos = editor.selection.active;
       if (!pos) return;
       if (checkGhostAccepted(editor.document, pos)) {
+        const acceptedSug = state.lastSuggestion;
         endRequest("accepted");
         dbg("ghost accepted (cursor at ghost end + text match)");
         state.lastSuggestion = null;
+        if (acceptedSug && acceptedSug.uri === editor.document.uri.toString()) {
+          recordAcceptedSuggestion(
+            acceptedSug.uri,
+            acceptedSug.line,
+            acceptedSug.linePrefix || "",
+            acceptedSug.text
+          );
+          if (acceptedSug.importSpec) {
+            applyAutoImportSpecIfNeeded(editor.document, acceptedSug.importSpec, acceptedSug.text, acceptedSug.line);
+          } else {
+            clearPendingAutoImportPreview();
+          }
+          if (typeof editor.document.offsetAt === "function" && typeof editor.document.getText === "function") {
+            try {
+              scheduleSpeculativePrefetch(editor.document, editor.document.offsetAt(pos), acceptedSug.text);
+            } catch {}
+          }
+        }
         return;
       }
       // Cursor moved elsewhere while ghost was showing → rejection
@@ -1433,37 +2352,190 @@ function registerCompletionFeature(context, selectors) {
           dbg("ghost rejected (cursor moved away from ghost end)");
           state.ghostAnchor = null;
           state.lastSuggestion = null;
+          state.pendingRemainder = null;
+          clearPendingAutoImportPreview();
+        }
+      } else if (
+        state.pendingRemainder &&
+        state.pendingRemainder.uri === editor.document.uri.toString() &&
+        typeof state.pendingRemainder.line === "number" &&
+        (pos.line !== state.pendingRemainder.line || pos.character !== state.pendingRemainder.character)
+      ) {
+        state.pendingRemainder = null;
+        clearPendingAutoImportPreview();
+      }
+
+      const cfg = config();
+      if (cfg.get("enabled") === false || isSnoozed()) return;
+      if (isEditorReadonly(editor)) return;
+      if (!editor.selection.isEmpty) return;
+      if (Array.isArray(editor.selections) && editor.selections.length > 1) return;
+      const doc = editor.document;
+      if (!isEditableCodeDocument(doc) || isSensitiveOrIgnoredDocument(doc)) return;
+      const docUri = doc.uri.toString();
+      if (state.activeTransformEditors && state.activeTransformEditors.has(docUri)) return;
+      const disabled = cfg.get("disabledLanguages") || [];
+      if (disabled.includes(doc.languageId) || !isLanguageAllowedByDynamicSetting(doc.languageId)) return;
+      if (cfg.get("tabInPeek") === false && isPeekViewEditor(editor, doc)) return;
+
+      // Caret click/move onto a line (or ±1 adjacent line) with live Error/Warning diagnostics -> debounced Auto-NES
+      if (
+        cfg.get("cursorPrediction") !== false &&
+        !state.activeNes &&
+        !state.lastSuggestion &&
+        vscode.languages &&
+        typeof vscode.languages.getDiagnostics === "function"
+      ) {
+        const now = Date.now();
+        let latestEditTs = 0;
+        if (Array.isArray(state.recentEdits)) {
+          for (const ed of state.recentEdits) {
+            if (ed && now - ed.ts < RECENT_EDITS_TTL_MS && !isSensitiveOrIgnoredDocument(ed.uri)) {
+              if (ed.ts > latestEditTs) latestEditTs = ed.ts;
+            }
+          }
+        }
+        if (latestEditTs > 0) {
+          let diags = [];
+          try {
+            diags = vscode.languages.getDiagnostics(doc.uri) || [];
+          } catch {}
+          const nearDiagnostic =
+            Array.isArray(diags) &&
+            diags.some((d) => {
+              if (!d || !d.message) return false;
+              const sev = typeof d.severity === "number" ? d.severity : 0;
+              if (sev > 1) return false;
+              const sLine =
+                d.range && d.range.start && typeof d.range.start.line === "number"
+                  ? d.range.start.line
+                  : -999;
+              const eLine =
+                d.range && d.range.end && typeof d.range.end.line === "number"
+                  ? d.range.end.line
+                  : sLine;
+              return pos.line >= sLine - 1 && pos.line <= eLine + 1;
+            });
+          if (nearDiagnostic) {
+            const probeKey = `${docUri}|${pos.line}|${doc.version || 0}|${latestEditTs}|${diags.length}`;
+            const alreadyProbedSameLine =
+              state.lastCaretDiagProbe &&
+              state.lastCaretDiagProbe.key === probeKey &&
+              now - state.lastCaretDiagProbe.ts < 3500;
+            if (!alreadyProbedSameLine) {
+              state.lastCaretDiagProbe = { key: probeKey, ts: now };
+              scheduleAutoNes(editor, "caret_diagnostic", 420);
+            }
+          }
         }
       }
 
-      // Empty-paren auto-trigger
-      const cfg = config();
-      if (cfg.get("enabled") === false) return;
+      // Empty-enclosure auto-trigger: (), [], {}, "", ''
       if (!cfg.get("triggerOnExplicit")) return;
-      if (isEditorReadonly(editor)) return;
-      const doc = editor.document;
-      if (!isEditableCodeDocument(doc)) return;
-      const disabled = cfg.get("disabledLanguages") || [];
-      if (disabled.includes(doc.languageId) || !isLanguageAllowedByDynamicSetting(doc.languageId)) return;
+      if (classifyCommentContext(doc, pos, cfg) === "in_comment") return;
+
       const line = safeLineAt(doc, pos.line).text;
       const before = line.slice(0, pos.character);
       const after = line.slice(pos.character);
-      const openParen = before.lastIndexOf("(");
-      if (openParen === -1) return;
-      const closeParen = after.indexOf(")");
-      if (closeParen === -1) return;
-      const between = before.slice(openParen + 1) + after.slice(0, closeParen);
-      if (between.trim().length === 0) {
+      const pairs = [["(", ")"], ["[", "]"], ["{", "}"], ['"', '"'], ["'", "'"]];
+      let insideEmptyPair = false;
+      for (const [openCh, closeCh] of pairs) {
+        if (openCh === '"' || openCh === "'") {
+          if (!cfg.get("skipInString") && before.endsWith(openCh) && after.startsWith(closeCh)) {
+            insideEmptyPair = true;
+            break;
+          }
+          continue;
+        }
+        const openIdx = before.lastIndexOf(openCh);
+        if (openIdx === -1) continue;
+        const closeIdx = after.indexOf(closeCh);
+        if (closeIdx === -1) continue;
+        const between = before.slice(openIdx + 1) + after.slice(0, closeIdx);
+        if (between.trim().length === 0) {
+          insideEmptyPair = true;
+          break;
+        }
+      }
+      if (insideEmptyPair) {
         if (state.cursorTriggerTimer) clearTimeout(state.cursorTriggerTimer);
         state.cursorTriggerTimer = setTimeout(() => {
           state.cursorTriggerTimer = null;
           const liveCfg = config();
-          if (liveCfg.get("enabled") === false || !liveCfg.get("triggerOnExplicit")) return;
+          if (liveCfg.get("enabled") === false || isSnoozed() || !liveCfg.get("triggerOnExplicit")) return;
           vscode.commands.executeCommand("editor.action.inlineSuggest.trigger");
         }, 200);
       }
     })
   );
+
+  // Viewport tracking & document line snapshot seeding
+  if (vscode.window && typeof vscode.window.onDidChangeActiveTextEditor === "function") {
+    context.subscriptions.push(
+      vscode.window.onDidChangeActiveTextEditor((ed) => {
+        if (!ed || !ed.document) return;
+        seedDocumentSnapshot(ed.document);
+        recordViewportVisit(ed);
+      })
+    );
+  }
+  if (vscode.window && typeof vscode.window.onDidChangeTextEditorVisibleRanges === "function") {
+    context.subscriptions.push(
+      vscode.window.onDidChangeTextEditorVisibleRanges((e) => {
+        if (!e || !e.textEditor) return;
+        if (state.viewportTimer) clearTimeout(state.viewportTimer);
+        state.viewportTimer = setTimeout(() => {
+          state.viewportTimer = null;
+          recordViewportVisit(e.textEditor);
+        }, 400);
+      })
+    );
+  }
+  if (vscode.window && vscode.window.activeTextEditor && vscode.window.activeTextEditor.document) {
+    seedDocumentSnapshot(vscode.window.activeTextEditor.document);
+  }
+
+  // Real-time compiler/LSP diagnostics listener -> Auto-NES repair trigger
+  if (vscode.languages && typeof vscode.languages.onDidChangeDiagnostics === "function") {
+    context.subscriptions.push(
+      vscode.languages.onDidChangeDiagnostics((e) => {
+        try {
+          const activeEd = vscode.window && vscode.window.activeTextEditor;
+          if (!activeEd || !activeEd.document || !e || !Array.isArray(e.uris)) return;
+          const activeUri = activeEd.document.uri.toString();
+          const touchedActive = e.uris.some((u) => u && typeof u.toString === "function" && u.toString() === activeUri);
+          if (!touchedActive) return;
+          state.lastCaretDiagProbe = null;
+          if (typeof vscode.languages.getDiagnostics !== "function") return;
+          const diags = vscode.languages.getDiagnostics(activeEd.document.uri) || [];
+          const hasError = diags.some((d) => d && (d.severity === 0 || d.severity === undefined));
+          if (hasError) {
+            scheduleAutoNes(activeEd, "diagnostic_error", 420);
+          }
+        } catch {}
+      })
+    );
+  }
+
+  // Optional terminal failure listener (Phase 4 privacy-gated contextIncludeTerminalErrors)
+  if (vscode.window && typeof vscode.window.onDidEndTerminalShellExecution === "function") {
+    context.subscriptions.push(
+      vscode.window.onDidEndTerminalShellExecution(async (e) => {
+        try {
+          if (!e || !e.exitCode || e.exitCode === 0) return;
+          if (config().get("contextIncludeTerminalErrors") !== true) return;
+          const exec = e.execution;
+          if (!exec || typeof exec.read !== "function") return;
+          let buf = "";
+          for await (const chunk of exec.read()) {
+            buf += String(chunk || "");
+            if (buf.length > 2000) buf = buf.slice(-1600);
+          }
+          if (buf.trim()) recordTerminalErrorOutput(buf);
+        } catch {}
+      })
+    );
+  }
 }
 
 module.exports = {

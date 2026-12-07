@@ -3,7 +3,7 @@
     <name>DS Autocomplete</name>
     <vendor url="https://github.com/2832599985/ds-autocomplete">ds-autocomplete</vendor>
     <description><![CDATA[
-    DeepSeek V4/V4.1 inline code autocomplete, selection inline edit, comment generation, next-edit prediction, and Java PSI context integration for IntelliJ IDEA.
+    DeepSeek V4/V4.1 inline code autocomplete, zero-focus-steal Next-Edit Suggestion (Tab-to-Jump & Cross-File Portal), deterministic Tab-to-Import, selection inline edit, comment generation, and Java PSI context integration for IntelliJ IDEA.
     ]]></description>
 
     <depends>com.intellij.modules.platform</depends>
@@ -68,6 +68,28 @@
     </extensions>
 
     <actions>
+        <action
+            id="DsAutocomplete.AcceptNesTab"
+            class="com.dsautocomplete.actions.DsAcceptNesTabAction"
+            text="DS: 采纳或跳转至下一处预测编辑"
+            description="当编辑器内存在就地预测修改或跨文件传送门时按 Tab 跳转或采纳">
+            <keyboard-shortcut keymap="$default" first-keystroke="TAB"/>
+        </action>
+        <action
+            id="DsAutocomplete.DismissNesEscape"
+            class="com.dsautocomplete.actions.DsDismissNesEscapeAction"
+            text="DS: 忽略当前预测编辑"
+            description="关闭当前就地预测修改标记并记录短时冷却">
+            <keyboard-shortcut keymap="$default" first-keystroke="ESCAPE"/>
+        </action>
+        <action
+            id="DsAutocomplete.AcceptNextWord"
+            class="com.dsautocomplete.actions.DsAcceptNextWordAction"
+            text="DS: 逐词采纳行内补全"
+            description="按驼峰子词与标点细粒度逐步采纳当前行内幽灵文建议">
+            <keyboard-shortcut keymap="$default" first-keystroke="control alt RIGHT"/>
+        </action>
+
         <group id="DsAutocomplete.EditorPopupGroup" text="DS Autocomplete" popup="false">
             <action
                 id="DsAutocomplete.InlineEdit"
@@ -107,7 +129,7 @@
                 id="DsAutocomplete.NextEdit"
                 class="com.dsautocomplete.actions.DsNextEditAction"
                 text="预测下一处编辑"
-                description="基于最近编辑预测文件中下一处可能修改">
+                description="基于最近编辑轨迹与诊断预测下一处联动修改">
                 <keyboard-shortcut keymap="$default" first-keystroke="alt shift N"/>
             </action>
             <separator/>
@@ -116,6 +138,16 @@
                 class="com.dsautocomplete.actions.DsToggleEnabledAction"
                 text="暂停/恢复自动补全"
                 description="切换行内代码自动补全开关"/>
+            <action
+                id="DsAutocomplete.Snooze"
+                class="com.dsautocomplete.actions.DsSnoozeAction"
+                text="限时静音自动补全 (Snooze)..."
+                description="将自动补全静音 1m / 5m / 15m / 30m / 1h / 3h，到期自动恢复"/>
+            <action
+                id="DsAutocomplete.ToggleCurrentLanguage"
+                class="com.dsautocomplete.actions.DsToggleCurrentLanguageAction"
+                text="启用/禁用当前语言自动补全"
+                description="一键切换当前活动编辑器语言的自动补全状态"/>
             <action
                 id="DsAutocomplete.OpenSettings"
                 class="com.dsautocomplete.actions.DsOpenSettingsAction"

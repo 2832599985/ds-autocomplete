@@ -391,10 +391,7 @@ async function run() {
   assert.strictEqual(requestCount, 1, "T10: no new API call after the race");
   console.log("✓ T10 late document-change event does not clear state (race fixed)");
 
-  // ── T11: VSCode-native selectedCompletionInfo path (Continue's approach) ──
-  // When ghost text is visible, VSCode provides selectedCompletionInfo with
-  // full text + range. Our provider uses this AUTHORITATIVE source instead of
-  // our module-level _lastSuggestion. See: continuedev/continue
+  // ── T11: VSCode-native selectedCompletionInfo lookahead & 0ms active-suggestion splice ──
   sseResponseText = "print(value)";
   requestCount = 0;
   const docT11 = new FakeDocument("def f():\n  ");
@@ -404,17 +401,27 @@ async function run() {
     cancelToken());
   assert(items11.length === 1 && items11[0].insertText === "print(value)", "T11 setup");
   assert.strictEqual(requestCount, 1, "T11 setup: one API call");
-  // User types "p" — VSCode calls with selectedCompletionInfo
+  // User types "p" in the same document and Suggest Widget highlights "print" — 0ms lookahead splices "(value)" onto "print"
   const docT11b = new FakeDocument("def f():\n  p");
+  docT11b.uri = docT11.uri;
+  const range11 = new Range(new Position(1, 2), new Position(1, 3));
   items11 = await capturedProvider.provideInlineCompletionItems(
     docT11b, new Position(1, 3),
     { triggerKind: 0,
-      selectedCompletionInfo: { text: "print(value)", range: new Range(new Position(1, 2), new Position(1, 3)) } },
+      selectedCompletionInfo: { text: "print", range: range11 } },
     cancelToken());
-  assert(items11 === null || items11 === undefined,
-    "T11: selectedCompletionInfo match returns null — VSCode shrinks ghost itself");
-  assert.strictEqual(requestCount, 1, "T11: no new API call — VSCode path is instant");
-  console.log("✓ T11 VSCode-native selectedCompletionInfo returns null for VSCode to shrink");
+  assert(Array.isArray(items11) && items11.length === 1 && items11[0].insertText === "print(value)",
+    "T11: selectedCompletionInfo prefix match splices 0ms lookahead continuation");
+  // When Suggest Widget item already equals the entire active suggestion, returns [] with 0 API calls
+  const items11Full = await capturedProvider.provideInlineCompletionItems(
+    docT11b, new Position(1, 3),
+    { triggerKind: 0,
+      selectedCompletionInfo: { text: "print(value)", range: range11 } },
+    cancelToken());
+  assert(Array.isArray(items11Full) && items11Full.length === 0,
+    "T11: selectedCompletionInfo covering entire suggestion returns [] without API call");
+  assert.strictEqual(requestCount, 1, "T11: no new API call — 0ms local lookahead path");
+  console.log("✓ T11 VSCode-native selectedCompletionInfo splices 0ms lookahead without extra API call");
 
   // ── T12: ghost text acceptance detection ──
   // Simulate Tab-accept: cursor moves to ghost end, document has the text

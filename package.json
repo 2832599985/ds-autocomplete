@@ -44,12 +44,6 @@
     "package": "npx @vscode/vsce package --no-dependencies"
   },
   "contributes": {
-    "configurationDefaults": {
-      "editor.inlineSuggest.suppressSuggestions": true,
-      "editor.inlineSuggest.experimental.showOnSuggestConflict": "always",
-      "editor.wordBasedSuggestions": "off",
-      "editor.suggest.showWords": false
-    },
     "configuration": {
       "title": "DS Autocomplete",
       "properties": {
@@ -229,6 +223,100 @@
           "type": "boolean",
           "default": true,
           "description": "选中代码片段时在行尾显示 Cursor 风格提示(AI修改 / 右键生成注释)"
+        },
+        "dsAutocomplete.preferIdeLookupOnTab": {
+          "type": "boolean",
+          "default": true,
+          "description": "原生代码联想下拉框或 Snippet 占位符激活时优先让出 Tab 键，并在确认选词后无缝续写"
+        },
+        "dsAutocomplete.suggestInComments": {
+          "type": "string",
+          "enum": [
+            "prose",
+            "off",
+            "code"
+          ],
+          "enumDescriptions": [
+            "Prose (轻量续写注释) — 正在写注释行时仅用极速单行 FIM 续写注释文本，绝不强吐大段代码（默认）",
+            "Off (写注释时静默) — 光标位于注释行内时完全静默不打扰",
+            "Code (旧版直接吐代码) — 在注释行末尾直接触发注释转代码"
+          ],
+          "default": "prose",
+          "description": "正在编写注释行时的补全策略（注释下方空行仍由 commentToCode 控制）"
+        },
+        "dsAutocomplete.filterWhitespaceOnly": {
+          "type": "boolean",
+          "default": true,
+          "description": "过滤纯空白或无意义缩进抖动的补全建议"
+        },
+        "dsAutocomplete.cursorPrediction": {
+          "type": "boolean",
+          "default": true,
+          "description": "开启 Cursor 风格自动下一处编辑预测与 Tab-to-Jump 连续跳转预览"
+        },
+        "dsAutocomplete.autoImport": {
+          "type": "boolean",
+          "default": true,
+          "description": "开启 Tab-to-Import 原子自动导包（补全未导入符号时自动预览并在同一撤销事务中插入 import）"
+        },
+        "dsAutocomplete.tabInPeek": {
+          "type": "boolean",
+          "default": true,
+          "description": "允许在 Go to Definition / Peek 预览浮窗编辑器内使用行内补全"
+        },
+        "dsAutocomplete.adaptiveSilenceGate": {
+          "type": "boolean",
+          "default": true,
+          "description": "自适应沉默门控：连续按 Esc 或撤销后自动退避降噪，抑制低置信度打扰"
+        },
+        "dsAutocomplete.suggestLookaheadLive": {
+          "type": "boolean",
+          "default": true,
+          "description": "原生联想框高亮切换时除 0ms 缓存前瞻外是否发起防抖实时前瞻续写"
+        },
+        "dsAutocomplete.nesInlineDiff": {
+          "type": "boolean",
+          "default": true,
+          "description": "使用零排版抖动的原地红绿 Diff 装饰器与底部跨文件 Portal 渲染下一处编辑预测"
+        },
+        "dsAutocomplete.nesModel": {
+          "type": "string",
+          "default": "",
+          "description": "可选独立的 Next-Edit 预测模型名（留空则复用 dsAutocomplete.model）"
+        },
+        "dsAutocomplete.nesApiBase": {
+          "type": "string",
+          "default": "",
+          "description": "可选独立的 Next-Edit 预测网关端点 URL（留空则复用 dsAutocomplete.apiBase）"
+        },
+        "dsAutocomplete.nesApiKey": {
+          "type": "string",
+          "default": "",
+          "description": "可选独立的 Next-Edit API Key（留空则复用主 API Key）"
+        },
+        "dsAutocomplete.nesPromptFormat": {
+          "type": "string",
+          "enum": [
+            "json",
+            "zeta"
+          ],
+          "default": "json",
+          "description": "Next-Edit 协议格式：json 适配通用 DeepSeek/OpenAI 模型，zeta 适配专用局部可编辑窗口 Edit 模型"
+        },
+        "dsAutocomplete.contextIncludeClipboard": {
+          "type": "boolean",
+          "default": false,
+          "description": "可选隐私上下文：在补全上下文中附带最近 60 秒内剪贴板中的短代码片段（默认关闭）"
+        },
+        "dsAutocomplete.contextIncludeTerminalErrors": {
+          "type": "boolean",
+          "default": false,
+          "description": "可选隐私上下文：附带最近集成终端命令失败的报错摘要辅助修复（默认关闭）"
+        },
+        "dsAutocomplete.contextIncludeGitDiff": {
+          "type": "boolean",
+          "default": false,
+          "description": "可选隐私上下文：附带当前工作区 Git 变更文件与符号摘要（默认关闭）"
         }
       }
     },
@@ -288,6 +376,26 @@
       {
         "command": "dsAutocomplete.setApiKey",
         "title": "DS: 设置 API Key (安全加密存储)"
+      },
+      {
+        "command": "dsAutocomplete.snooze",
+        "title": "DS: 限时静音自动补全 (Snooze)"
+      },
+      {
+        "command": "dsAutocomplete.toggleCurrentLanguage",
+        "title": "DS: 禁用/启用当前语言自动补全"
+      },
+      {
+        "command": "dsAutocomplete.acceptNes",
+        "title": "DS: 采纳或跳转下一处编辑预测"
+      },
+      {
+        "command": "dsAutocomplete.dismissNes",
+        "title": "DS: 取消下一处编辑预测预览"
+      },
+      {
+        "command": "dsAutocomplete.escapeInline",
+        "title": "DS: 拒绝并隐藏当前行内补全"
       }
     ],
     "keybindings": [
@@ -295,19 +403,34 @@
         "command": "dsAutocomplete.acceptWord",
         "key": "ctrl+right",
         "mac": "cmd+right",
-        "when": "editorTextFocus && inlineSuggestionVisible && !editorReadonly"
+        "when": "editorTextFocus && inlineSuggestionVisible && !editorReadonly && !inSnippetMode"
       },
       {
         "command": "dsAutocomplete.acceptLine",
-        "key": "ctrl+down",
-        "mac": "cmd+down",
-        "when": "editorTextFocus && inlineSuggestionVisible && !editorReadonly"
+        "key": "ctrl+alt+right",
+        "mac": "cmd+alt+right",
+        "when": "editorTextFocus && inlineSuggestionVisible && !editorReadonly && !inSnippetMode"
+      },
+      {
+        "command": "dsAutocomplete.acceptNes",
+        "key": "tab",
+        "when": "editorTextFocus && dsAutocomplete.nesActive && !editorReadonly && !suggestWidgetVisible && !inSnippetMode && !editorTabMovesFocus && !editorHasMultipleSelections && !parameterHintsVisible"
+      },
+      {
+        "command": "dsAutocomplete.dismissNes",
+        "key": "escape",
+        "when": "editorTextFocus && dsAutocomplete.nesActive && !suggestWidgetVisible && !parameterHintsVisible && !editorHasMultipleSelections"
+      },
+      {
+        "command": "dsAutocomplete.escapeInline",
+        "key": "escape",
+        "when": "editorTextFocus && inlineSuggestionVisible && !dsAutocomplete.nesActive && !suggestWidgetVisible && !inSnippetMode && !findWidgetVisible && !parameterHintsVisible && !editorHasMultipleSelections"
       },
       {
         "command": "dsAutocomplete.nextEdit",
         "key": "ctrl+alt+e",
         "mac": "ctrl+alt+e",
-        "when": "editorTextFocus && !editorReadonly"
+        "when": "editorTextFocus && !editorReadonly && !inSnippetMode"
       },
       {
         "command": "dsAutocomplete.inlineEdit",

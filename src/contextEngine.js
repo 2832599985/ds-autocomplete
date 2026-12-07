@@ -18,11 +18,15 @@ const {
   findBlockCommentStart,
   indentWidth,
   safeLineAt,
+  getDocumentUriScheme,
   isEditableCodeDocument,
   resolveEffectiveMultiLine,
+  MAX_LINE_LEN_FOR_COMPLETION,
+  isLineInsideGitConflict,
+  scrubSecretsFromSnippet,
 } = require("./constants");
 const { state } = require("./state");
-const { config } = require("./config");
+const { config, isSensitiveOrIgnoredDocument } = require("./config");
 const {
   JAVA_TYPE_RE,
   scanJavaLineBraces,
@@ -79,15 +83,49 @@ function compactParams(raw, maxLen = 28) {
   return clean.length > maxLen ? "..." : clean;
 }
 
+function hasPrecedingNotebookCellCode(document) {
+  if (!document || getDocumentUriScheme(document) !== "vscode-notebook-cell") return false;
+  const notebooks = vscode.workspace && Array.isArray(vscode.workspace.notebookDocuments)
+    ? vscode.workspace.notebookDocuments
+    : [];
+  const targetUri = document.uri.toString();
+  for (const nb of notebooks) {
+    const cells = nb && typeof nb.getCells === "function" ? nb.getCells() : (nb && nb.cells) || [];
+    for (let i = 0; i < cells.length; i++) {
+      const cDoc = cells[i] && cells[i].document;
+      if (cDoc && cDoc.uri && cDoc.uri.toString() === targetUri) {
+        for (let j = 0; j < i; j++) {
+          const prev = cells[j];
+          if (prev && (prev.kind === 2 || prev.kind === undefined) && prev.document) {
+            if (String(prev.document.getText() || "").trim().length > 0) return true;
+          }
+        }
+        return false;
+      }
+    }
+  }
+  return false;
+}
+
 function shouldSkip(document, position) {
-  // 场景1: 空文件光标在开头
+  // 场景0: 敏感文件 / .gitignore / .dsignore / .cursorignore / lockfile / minified 文件
+  if (isSensitiveOrIgnoredDocument(document)) return true;
+
+  // 场景0b: 巨型压缩单行 (>2000 字符) 或未解决的 Git Merge Conflict 块内保持静默
+  const curLineText = safeLineAt(document, position.line).text;
+  if (curLineText.length > MAX_LINE_LEN_FOR_COMPLETION) return true;
+  if (isLineInsideGitConflict((ln) => safeLineAt(document, ln).text, document.lineCount, position.line)) {
+    return true;
+  }
+
+  // 场景1: 空文件光标在开头（Jupyter Notebook 有前序代码 Cell 时除外）
   const before = document.getText(new vscode.Range(new vscode.Position(0, 0), position)).trim();
-  if (!before) return true;
+  if (!before && !hasPrecedingNotebookCellCode(document)) return true;
 
   // 场景2: 光标在字符串内（默认关闭）
   // 开着会杀掉 print("hello 这类最需要的补全
   if (config().get("skipInString")) {
-    const linePrefix = safeLineAt(document, position.line).text.slice(0, position.character);
+    const linePrefix = curLineText.slice(0, position.character);
     const singles = (linePrefix.match(RE_SINGLE_QUOTE) || []).length;
     const doubles = (linePrefix.match(RE_DOUBLE_QUOTE) || []).length;
     const backticks = (linePrefix.match(RE_BACKTICK) || []).length;
@@ -1605,7 +1643,8 @@ function extractNeighborOutline(document) {
     if (seen.has(uri)) return;
     seen.add(uri);
     const scheme = getDocUriScheme(doc, uri);
-    if (scheme && scheme !== "file" && scheme !== "untitled") return;
+    if (scheme && !isEditableCodeDocument(doc)) return;
+    if (isSensitiveOrIgnoredDocument(doc)) return;
     if (!isCompatibleNeighborLang(curLang, doc.languageId)) return;
     candidates.push({ doc, uri });
   };
@@ -1661,57 +1700,251 @@ function extractNeighborOutline(document) {
   return out;
 }
 
-// ── 最近编辑追踪 ────────────────────────────────────────────────────────
+// ── 结构化跨文件 Unified Diff 轨迹 (fileDiffHistories) ─────────────────
 
-function trackEdit(document, contentChanges) {
+const DOC_SNAPSHOT_MAX_DOCS = 16;
+const DOC_SNAPSHOT_MAX_LINES = 5000;
+const EDIT_HUNK_MERGE_MS = 1500;
+const STRUCTURED_DIFF_BUDGET = 420;
+
+function captureTrimmedLines(document) {
+  if (!document || typeof document.getText !== "function") return null;
+  try {
+    const raw = document.getText();
+    if (typeof raw !== "string") return null;
+    const lines = raw.split(/\r?\n/);
+    if (lines.length > DOC_SNAPSHOT_MAX_LINES) {
+      return lines.slice(0, DOC_SNAPSHOT_MAX_LINES).map((l) => l.trim());
+    }
+    return lines.map((l) => l.trim());
+  } catch {
+    return null;
+  }
+}
+
+function seedDocumentSnapshot(document) {
+  if (!document || !document.uri || !isEditableCodeDocument(document)) return;
+  if (isSensitiveOrIgnoredDocument(document)) return;
+  const uri = document.uri.toString();
+  const snap = captureTrimmedLines(document);
+  if (!snap) return;
+  const map = state.docLineSnapshots || (state.docLineSnapshots = new Map());
+  if (map.has(uri)) map.delete(uri);
+  else if (map.size >= DOC_SNAPSHOT_MAX_DOCS) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(uri, snap);
+}
+
+function pushOrMergeRecentEdit(entry) {
+  const edits = state.recentEdits;
+  const last = edits[edits.length - 1];
+  if (
+    last &&
+    last.uri === entry.uri &&
+    !last.isDelete &&
+    !entry.isDelete &&
+    last.source === entry.source &&
+    last.line === entry.line
+  ) {
+    if (!last.oldText && entry.oldText) {
+      last.oldText = entry.oldText;
+    }
+    last.text = entry.text;
+    last.ts = entry.ts;
+    if (last.oldText === last.text) last.oldText = "";
+    return;
+  }
+  edits.push(entry);
+  while (edits.length > RECENT_EDITS_MAX) edits.shift();
+}
+
+function trackEdit(docOrEvent, changesArg) {
+  const document =
+    docOrEvent && docOrEvent.document && Array.isArray(docOrEvent.contentChanges)
+      ? docOrEvent.document
+      : docOrEvent;
+  const contentChanges =
+    docOrEvent && docOrEvent.document && Array.isArray(docOrEvent.contentChanges)
+      ? docOrEvent.contentChanges
+      : changesArg;
   if (!document || !contentChanges || contentChanges.length === 0) return;
   if (typeof document.lineAt !== "function") return; // mock 部分事件无完整文档
   if (!isEditableCodeDocument(document)) return;
+  if (isSensitiveOrIgnoredDocument(document)) return;
   const uri = document.uri.toString();
   if (state.activeTransformEditors && state.activeTransformEditors.has(uri)) return;
+
+  const map = state.docLineSnapshots || (state.docLineSnapshots = new Map());
+  const prevSnap = map.get(uri) || null;
   const filename = document.uri.fsPath
     ? path.basename(document.uri.fsPath)
     : uri.split("/").pop();
-  const edits = state.recentEdits;
+  const now = Date.now();
+
   for (const change of contentChanges) {
-    const line = change.range?.start?.line;
-    if (line === undefined) continue; // 无法定位的编辑不追踪
-    // 快照改动后的整行（比 diff 片段可读，模型看得懂上下文）
-    const lineText = safeLineAt(document, line).text.trim();
-    if (!lineText) continue;
-    // 同行的打字爆发只留最新快照（5 次按键 = 1 条记录）
-    const last = edits[edits.length - 1];
-    if (last && last.uri === uri && last.line === line) {
-      last.text = lineText;
-      last.ts = Date.now();
-    } else {
-      edits.push({ uri, filename, line, text: lineText, ts: Date.now() });
-      if (edits.length > RECENT_EDITS_MAX) edits.shift();
+    const startLine = change.range?.start?.line;
+    if (startLine === undefined) continue;
+    const endLine = change.range?.end?.line !== undefined ? change.range.end.line : startLine;
+    const isEmptyInsert = !String(change.text || "").trim();
+    const isMultiLineSpanDelete = isEmptyInsert && endLine > startLine;
+
+    let oldSnippet = "";
+    if (prevSnap && startLine < prevSnap.length) {
+      const exclusiveEnd = isMultiLineSpanDelete
+        ? Math.min(prevSnap.length, Math.max(startLine + 1, endLine), startLine + 4)
+        : Math.min(prevSnap.length, endLine + 1, startLine + 4);
+      oldSnippet = prevSnap.slice(startLine, exclusiveEnd).filter(Boolean).join(" / ").slice(0, 140);
     }
+
+    const lineText = safeLineAt(document, startLine).text.trim();
+    if (isMultiLineSpanDelete || !lineText) {
+      const removedChars =
+        isMultiLineSpanDelete ||
+        (typeof change.rangeLength === "number" && change.rangeLength > 0) ||
+        Boolean(oldSnippet);
+      if (removedChars && isEmptyInsert) {
+        pushOrMergeRecentEdit({
+          uri,
+          filename,
+          line: startLine,
+          text: oldSnippet ? `- ${oldSnippet}` : "[deleted line]",
+          oldText: oldSnippet,
+          isDelete: true,
+          source: "user",
+          ts: now,
+        });
+      }
+      continue;
+    }
+
+    pushOrMergeRecentEdit({
+      uri,
+      filename,
+      line: startLine,
+      text: lineText,
+      oldText: oldSnippet && oldSnippet !== lineText ? oldSnippet : "",
+      isDelete: false,
+      source: "user",
+      ts: now,
+    });
   }
+
+  seedDocumentSnapshot(document);
+}
+
+/**
+ * Bridges Inline Transform (Ctrl+Alt+K / Optimize / FixBugs) directly into recentEdits
+ * so subsequent Tab completions & Auto-NES retain full memory of AI edits.
+ */
+function recordTransformDiff(document, range, oldText, newText) {
+  if (!document || !document.uri || !isEditableCodeDocument(document)) return;
+  if (isSensitiveOrIgnoredDocument(document)) return;
+  const uri = document.uri.toString();
+  const filename = document.uri.fsPath
+    ? path.basename(document.uri.fsPath)
+    : uri.split("/").pop();
+  const startLine =
+    typeof range === "number"
+      ? range
+      : range && range.start && typeof range.start.line === "number"
+        ? range.start.line
+        : 0;
+  const compactOld = String(oldText || "")
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .slice(0, 3)
+    .join(" / ")
+    .slice(0, 140);
+  const compactNew = String(newText || "")
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .slice(0, 3)
+    .join(" / ")
+    .slice(0, 160);
+  if (!compactOld && !compactNew) return;
+
+  state.recentEdits.push({
+    uri,
+    filename,
+    line: startLine,
+    text: compactNew || `[deleted]`,
+    oldText: compactOld !== compactNew ? compactOld : "",
+    isDelete: !compactNew,
+    source: "ai_transform",
+    ts: Date.now(),
+  });
+  while (state.recentEdits.length > RECENT_EDITS_MAX) state.recentEdits.shift();
+  seedDocumentSnapshot(document);
+}
+
+function formatSingleEditEntry(cmt, e) {
+  if (e.isDelete) {
+    const body = e.oldText ? `- ${e.oldText}` : e.text;
+    return `${cmt}   ${e.filename}:${e.line + 1}: [删] ${body}`;
+  }
+  if (e.oldText && e.oldText !== e.text) {
+    return `${cmt}   ${e.filename}:${e.line + 1}: - ${e.oldText} -> + ${e.text}`;
+  }
+  return `${cmt}   ${e.filename}:${e.line + 1}: ${e.text}`;
 }
 
 function formatRecentEdits(document, position) {
   const now = Date.now();
   const curUri = document.uri.toString();
-  // 排除光标±1行的编辑——那部分内容已经在 prefix 里了，重复注入浪费 token
-  // 最近编辑的价值在于 prefix 窗口看不到的地方：其他文件、同文件远处
   const fresh = state.recentEdits.filter((e) =>
     now - e.ts < RECENT_EDITS_TTL_MS &&
-    !(e.uri === curUri && Math.abs(e.line - position.line) <= 1)
+    !isSensitiveOrIgnoredDocument(e.uri) &&
+    !(e.uri === curUri && !e.isDelete && Math.abs(e.line - position.line) <= 1)
   );
   if (fresh.length === 0) return "";
   const cmt = commentPrefix(document.languageId);
+  const hasStructured = fresh.some((e) => e.isDelete || Boolean(e.oldText));
+  const budget = hasStructured ? STRUCTURED_DIFF_BUDGET : RECENT_EDITS_BUDGET;
   const out = [];
   let used = 0;
   for (let i = fresh.length - 1; i >= 0 && out.length < 5; i--) {
     const e = fresh[i];
-    const entry = `${cmt}   ${e.filename}:${e.line + 1}: ${e.text}`;
-    if (used + entry.length > RECENT_EDITS_BUDGET) break;
+    const entry = formatSingleEditEntry(cmt, e);
+    if (used + entry.length > budget) break;
     out.unshift(entry);
     used += entry.length;
   }
   return out.length ? `${cmt} 最近编辑:\n${out.join("\n")}\n` : "";
+}
+
+/** Formats cross-file unified diff trajectories for Auto-NES & manual Next-Edit prompts. */
+function formatCrossFileDiffHistories(maxEntries = 10, maxChars = 1400) {
+  const entryLimit = typeof maxEntries === "number" && Number.isFinite(maxEntries) ? maxEntries : 10;
+  const charLimit = typeof maxChars === "number" && Number.isFinite(maxChars) ? maxChars : 1400;
+  const now = Date.now();
+  const fresh = state.recentEdits.filter(
+    (e) => now - e.ts < RECENT_EDITS_TTL_MS && !isSensitiveOrIgnoredDocument(e.uri)
+  );
+  if (fresh.length === 0) return "";
+  const items = [];
+  let used = 0;
+  for (let i = fresh.length - 1; i >= 0 && items.length < entryLimit; i--) {
+    const e = fresh[i];
+    const tag = e.source === "ai_transform" ? " [AI修改]" : "";
+    let body;
+    if (e.isDelete) {
+      body = `--- ${e.filename}:第${e.line + 1}行${tag}\n- ${e.oldText || "(已删除行)"}`;
+    } else if (e.oldText && e.oldText !== e.text) {
+      body = `@@ ${e.filename}:第${e.line + 1}行${tag} @@\n- ${e.oldText}\n+ ${e.text}`;
+    } else {
+      body = `@@ ${e.filename}:第${e.line + 1}行${tag} @@\n+ ${e.text}`;
+    }
+    if (used + body.length > charLimit) break;
+    items.unshift(body);
+    used += body.length + 1;
+  }
+  return items.join("\n");
 }
 
 // ── 注释识别与 Comment-to-Code 检测 ─────────────────────────────────────
@@ -1770,6 +2003,466 @@ function isCommentBlock(document, position) {
   return isCommentLine(trimmed, lang);
 }
 
+/**
+ * Distinguishes actively typing ON a comment line ("in_comment") from standing on
+ * a blank/indented line BELOW a finished comment block ("after_comment").
+ */
+function classifyCommentContext(document, position, cfg = config()) {
+  if (!document || !position) return "none";
+  if (isInsideJavaTextBlock(document, position)) return "none";
+  const lang = document.languageId;
+  const line = safeLineAt(document, position.line).text;
+  const before = line.slice(0, position.character);
+  const trimmed = before.trim();
+
+  if (trimmed.length === 0) {
+    if (
+      cfg &&
+      cfg.get("commentToCode") &&
+      resolveEffectiveMultiLine(cfg).multiLine &&
+      findPrecedingCommentLine(document, position.line) >= 0
+    ) {
+      return "after_comment";
+    }
+    // Check if cursor sits on a blank line inside an open /* ... block comment
+    const scanStart = Math.max(0, position.line - 40);
+    const windowLines = [];
+    for (let k = scanStart; k <= position.line; k++) {
+      windowLines.push(k === position.line ? before : safeLineAt(document, k).text);
+    }
+    const bScan = scanCodeBrackets(windowLines.join("\n"), lang);
+    if (bScan.endState && bScan.endState.inBlockComment) {
+      return "in_comment";
+    }
+    return "none";
+  }
+
+  if (isCommentLine(trimmed, lang)) {
+    return "in_comment";
+  }
+
+  const scanStart = Math.max(0, position.line - 40);
+  const windowLines = [];
+  for (let k = scanStart; k <= position.line; k++) {
+    windowLines.push(k === position.line ? before : safeLineAt(document, k).text);
+  }
+  const bScan = scanCodeBrackets(windowLines.join("\n"), lang);
+  if (bScan.endState && bScan.endState.inBlockComment) {
+    return "in_comment";
+  }
+  return "none";
+}
+
+// ── Phase 1 & Phase 4 多维高信噪比上下文 (Diagnostics / LSP / Viewports / Notebook / Env) ──
+
+const DIAGNOSTICS_BUDGET = 350;
+const DIAGNOSTICS_MAX_ITEMS = 5;
+const VIEWPORT_MAX_ITEMS = 4;
+const VIEWPORT_TTL_MS = 5 * 60 * 1000;
+const VIEWPORT_BUDGET = 520;
+const LSP_CACHE_MAX = 32;
+const LSP_TIMEOUT_MS = 38;
+
+function extractDiagnosticsContext(document, position, opts = null) {
+  if (!document || !document.uri || !position) return "";
+  if (!vscode.languages || typeof vscode.languages.getDiagnostics !== "function") return "";
+  let rawDiags;
+  try {
+    rawDiags = vscode.languages.getDiagnostics(document.uri);
+  } catch {
+    return "";
+  }
+  if (!Array.isArray(rawDiags) || rawDiags.length === 0) return "";
+
+  const radius = (opts && opts.lineRadius) || 30;
+  const curUri = document.uri.toString();
+  const recentLines = new Set();
+  const now = Date.now();
+  for (const e of state.recentEdits) {
+    if (e.uri === curUri && now - e.ts < RECENT_EDITS_TTL_MS) recentLines.add(e.line);
+  }
+
+  const relevant = [];
+  for (const d of rawDiags) {
+    if (!d || !d.message) continue;
+    // DiagnosticSeverity: 0 = Error, 1 = Warning
+    const sev = typeof d.severity === "number" ? d.severity : 0;
+    if (sev > 1) continue;
+    const line = d.range && d.range.start && typeof d.range.start.line === "number"
+      ? d.range.start.line
+      : position.line;
+    const dist = Math.abs(line - position.line);
+    if (dist > radius && !recentLines.has(line)) continue;
+    relevant.push({ d, sev, line, dist });
+  }
+  if (relevant.length === 0) return "";
+
+  relevant.sort((a, b) => (a.sev !== b.sev ? a.sev - b.sev : a.dist - b.dist));
+  const cmt = (opts && opts.plainFormat) ? "" : commentPrefix(document.languageId);
+  const lines = [];
+  let used = 0;
+  for (let i = 0; i < relevant.length && lines.length < DIAGNOSTICS_MAX_ITEMS; i++) {
+    const { d, sev, line } = relevant[i];
+    const sevTag = sev === 0 ? "ERROR" : "WARN";
+    const codeVal = d.code && typeof d.code === "object" ? d.code.value : d.code;
+    const codeTag = codeVal ? `(${String(codeVal)})` : "";
+    const msg = String(d.message).replace(/\s+/g, " ").trim().slice(0, 120);
+    const entry = cmt
+      ? `${cmt}   L${line + 1} [${sevTag}${codeTag}]: ${msg}`
+      : `L${line + 1} [${sevTag}${codeTag}]: ${msg}`;
+    if (used + entry.length > DIAGNOSTICS_BUDGET) break;
+    lines.push(entry);
+    used += entry.length + 1;
+  }
+  if (lines.length === 0) return "";
+  return cmt ? `${cmt} 诊断:\n${lines.join("\n")}\n` : lines.join("\n");
+}
+
+function findLspProbePosition(document, position) {
+  const line = safeLineAt(document, position.line).text;
+  const before = line.slice(0, position.character);
+  // 1. Dot receiver: `order.get` or `order.` -> probe identifier right before `.`
+  const dotMatch = before.match(/([A-Za-z_$][\w$]*)\s*(?:\?\.)?\.\s*[A-Za-z0-9_$]*$/);
+  if (dotMatch) {
+    const dotIdx = before.lastIndexOf(".");
+    let probeCol = dotIdx - 1;
+    while (probeCol >= 0 && (before[probeCol] === "?" || /\s/.test(before[probeCol]))) probeCol--;
+    if (probeCol >= 0) return new vscode.Position(position.line, probeCol);
+  }
+  // 2. Call arguments: `computeTotal(a, ` -> probe callee identifier before `(`
+  const callMatch = before.match(/([A-Za-z_$][\w$]*)\s*\([^()]*$/);
+  if (callMatch) {
+    const openIdx = before.lastIndexOf("(");
+    let probeCol = openIdx - 1;
+    while (probeCol >= 0 && /\s/.test(before[probeCol])) probeCol--;
+    if (probeCol >= 0) return new vscode.Position(position.line, probeCol);
+  }
+  return null;
+}
+
+function summarizeHoverPayloads(hovers) {
+  if (!Array.isArray(hovers) || hovers.length === 0) return "";
+  const parts = [];
+  for (const h of hovers) {
+    const contents = h && (Array.isArray(h.contents) ? h.contents : [h.contents]);
+    if (!contents) continue;
+    for (const c of contents) {
+      if (!c) continue;
+      const raw = typeof c === "string"
+        ? c
+        : typeof c.value === "string"
+          ? c.value
+          : "";
+      if (!raw) continue;
+      const fenceMatch = raw.match(/```[A-Za-z0-9_+-]*\r?\n([\s\S]*?)```/);
+      const candidate = (fenceMatch ? fenceMatch[1] : raw)
+        .replace(/```[A-Za-z0-9_+-]*/g, "")
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l && !l.startsWith("@") && !l.startsWith("---"))
+        .slice(0, 2)
+        .join(" ")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (candidate) {
+        parts.push(candidate.slice(0, 180));
+        break;
+      }
+    }
+    if (parts.length >= 2) break;
+  }
+  return parts.join(" | ").slice(0, 220);
+}
+
+function makeLspCacheKey(document, probePos) {
+  const uri = document.uri.toString();
+  const ver = typeof document.version === "number" ? document.version : 0;
+  return `${uri}|${ver}|${probePos.line}:${probePos.character}`;
+}
+
+async function prefetchLspSemanticContext(document, position, timeoutMs = LSP_TIMEOUT_MS) {
+  if (!document || !document.uri || !position) return "";
+  if (!vscode.commands || typeof vscode.commands.executeCommand !== "function") return "";
+  const probePos = findLspProbePosition(document, position);
+  if (!probePos) return "";
+  const cache = state.lspHoverCache || (state.lspHoverCache = new Map());
+  const key = makeLspCacheKey(document, probePos);
+  if (cache.has(key)) {
+    return cache.get(key).text;
+  }
+
+  let timer = null;
+  try {
+    const hoverPromise = Promise.resolve(
+      vscode.commands.executeCommand("vscode.executeHoverProvider", document.uri, probePos)
+    );
+    const timeoutPromise = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(null), Math.max(5, timeoutMs));
+      if (timer && typeof timer.unref === "function") timer.unref();
+    });
+    const res = await Promise.race([hoverPromise, timeoutPromise]);
+    if (timer) clearTimeout(timer);
+    if (res === null) return "";
+    const summary = summarizeHoverPayloads(res);
+    if (cache.size >= LSP_CACHE_MAX) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    cache.set(key, { text: summary, ts: Date.now() });
+    return summary;
+  } catch {
+    if (timer) clearTimeout(timer);
+    return "";
+  }
+}
+
+function getCachedLspContext(document, position) {
+  if (!document || !document.uri || !position || !state.lspHoverCache || state.lspHoverCache.size === 0) {
+    return "";
+  }
+  const probePos = findLspProbePosition(document, position);
+  if (!probePos) return "";
+  const hit = state.lspHoverCache.get(makeLspCacheKey(document, probePos));
+  if (!hit || !hit.text) return "";
+  const cmt = commentPrefix(document.languageId);
+  return `${cmt} 相关类型: ${hit.text}\n`;
+}
+
+function recordViewportVisit(editor) {
+  if (!editor || !editor.document || !isEditableCodeDocument(editor.document)) return;
+  const doc = editor.document;
+  if (isSensitiveOrIgnoredDocument(doc)) return;
+  const vis = Array.isArray(editor.visibleRanges) && editor.visibleRanges[0];
+  let startLine = 0;
+  let endLine = Math.min((doc.lineCount || 1) - 1, 24);
+  if (vis && vis.start && vis.end && typeof vis.start.line === "number") {
+    const mid = Math.floor((vis.start.line + vis.end.line) / 2);
+    startLine = Math.max(0, mid - 12);
+    endLine = Math.min((doc.lineCount || 1) - 1, startLine + 24);
+  }
+  const snippetLines = [];
+  for (let ln = startLine; ln <= endLine; ln++) {
+    const t = safeLineAt(doc, ln).text;
+    if (t.length > MAX_LINE_LEN_FOR_COMPLETION) return;
+    if (t.trim()) snippetLines.push(t.trimEnd());
+    if (snippetLines.length >= 20) break;
+  }
+  if (snippetLines.length < 2) return;
+  const uri = doc.uri.toString();
+  const filename = getDocFilename(doc);
+  const text = snippetLines.join("\n").slice(0, 600);
+  const list = state.recentViewports || (state.recentViewports = []);
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].uri === uri && Math.abs(list[i].startLine - startLine) <= 15) {
+      list.splice(i, 1);
+    }
+  }
+  list.push({
+    uri,
+    filename,
+    languageId: doc.languageId || "",
+    startLine,
+    endLine,
+    text,
+    ts: Date.now(),
+  });
+  while (list.length > VIEWPORT_MAX_ITEMS) list.shift();
+}
+
+function extractRecentViewportsContext(document, position) {
+  const list = state.recentViewports;
+  if (!Array.isArray(list) || list.length === 0 || !document || !document.uri) return "";
+  const curUri = document.uri.toString();
+  const curLang = document.languageId || "";
+  const curLine = position ? position.line : 0;
+  const now = Date.now();
+  const cmt = commentPrefix(curLang);
+
+  const picked = [];
+  let used = 0;
+  for (let i = list.length - 1; i >= 0 && picked.length < 2; i--) {
+    const vp = list[i];
+    if (!vp || now - vp.ts > VIEWPORT_TTL_MS) continue;
+    if (isSensitiveOrIgnoredDocument(vp.uri)) continue;
+    if (vp.uri === curUri && Math.abs(vp.startLine - curLine) < 80) continue;
+    if (vp.languageId && curLang && !isCompatibleNeighborLang(curLang, vp.languageId)) continue;
+    const compact = vp.text
+      .split("\n")
+      .map((l) => `${cmt}   ${l.trim()}`)
+      .slice(0, 8)
+      .join("\n");
+    const block = `${cmt} 最近浏览 (${vp.filename}:${vp.startLine + 1}-${vp.endLine + 1}):\n${compact}`;
+    if (used + block.length > VIEWPORT_BUDGET) continue;
+    picked.unshift(block);
+    used += block.length + 1;
+  }
+  return picked.length > 0 ? picked.join("\n") + "\n" : "";
+}
+
+function extractNotebookCellsContext(document) {
+  if (!document || getDocumentUriScheme(document) !== "vscode-notebook-cell") return "";
+  const notebooks = vscode.workspace && Array.isArray(vscode.workspace.notebookDocuments)
+    ? vscode.workspace.notebookDocuments
+    : [];
+  const targetUri = document.uri.toString();
+  const cmt = commentPrefix(document.languageId);
+  for (const nb of notebooks) {
+    const cells = nb && typeof nb.getCells === "function" ? nb.getCells() : (nb && nb.cells) || [];
+    for (let i = 0; i < cells.length; i++) {
+      const cDoc = cells[i] && cells[i].document;
+      if (!cDoc || !cDoc.uri || cDoc.uri.toString() !== targetUri) continue;
+      if (i === 0) return "";
+      const chunks = [];
+      let used = 0;
+      const BUDGET = 1800;
+      for (let j = i - 1; j >= 0 && chunks.length < 4; j--) {
+        const prev = cells[j];
+        if (!prev || (prev.kind !== 2 && prev.kind !== undefined) || !prev.document) continue;
+        const raw = String(prev.document.getText() || "").replace(/\r\n?/g, "\n").trim();
+        if (!raw) continue;
+        const header = `${cmt} --- Notebook Cell [${j + 1}] ---\n`;
+        const body = raw.length > 600 ? raw.slice(0, 600) : raw;
+        if (used + header.length + body.length > BUDGET) break;
+        chunks.unshift(header + body + "\n");
+        used += header.length + body.length + 1;
+      }
+      return chunks.length > 0 ? chunks.join("") + "\n" : "";
+    }
+  }
+  return "";
+}
+
+function extractOptionalEnvContext(document, cfg = config()) {
+  if (!cfg || typeof cfg.get !== "function" || !state.envContext) return "";
+  const cmt = commentPrefix(document && document.languageId);
+  const now = Date.now();
+  let out = "";
+
+  if (cfg.get("contextIncludeClipboard") === true) {
+    const clip = state.envContext.lastClipboard;
+    if (clip && clip.text && now - clip.ts <= 60000) {
+      const scrubbed = scrubSecretsFromSnippet(clip.text);
+      const lines = scrubbed
+        .split(/\r?\n/)
+        .map((l) => l.trimEnd())
+        .filter((l) => l.trim().length > 0)
+        .slice(0, 12);
+      if (lines.length > 0) {
+        const formatted = lines.map((l) => `${cmt}   ${l.slice(0, 100)}`).join("\n").slice(0, 380);
+        out += `${cmt} 剪贴板参考:\n${formatted}\n`;
+      }
+    }
+  }
+
+  if (cfg.get("contextIncludeTerminalErrors") === true) {
+    const term = state.envContext.lastTerminalError;
+    if (term && term.text && now - term.ts <= 120000) {
+      const scrubbed = scrubSecretsFromSnippet(term.text);
+      const lines = scrubbed
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .slice(-5);
+      if (lines.length > 0) {
+        const formatted = lines.map((l) => `${cmt}   ${l.slice(0, 110)}`).join("\n").slice(0, 340);
+        out += `${cmt} 近期终端报错:\n${formatted}\n`;
+      }
+    }
+  }
+
+  if (cfg.get("contextIncludeGitDiff") === true) {
+    const git = state.envContext.gitDiffCache;
+    if (git && git.summary && now - git.ts <= 120000) {
+      const clean = String(git.summary).replace(/\s+/g, " ").trim().slice(0, 280);
+      if (clean) out += `${cmt} Git变更摘要: ${clean}\n`;
+    }
+  }
+  return out;
+}
+
+async function refreshClipboardSnapshotIfEnabled(cfg = config()) {
+  if (!cfg || cfg.get("contextIncludeClipboard") !== true) return;
+  if (!vscode.env || !vscode.env.clipboard || typeof vscode.env.clipboard.readText !== "function") return;
+  try {
+    const raw = await vscode.env.clipboard.readText();
+    const str = String(raw || "").trim();
+    if (!str || str.length > 4000) return;
+    const lines = str.split(/\r?\n/);
+    if (lines.length > 30) return;
+    if (!state.envContext.lastClipboard || state.envContext.lastClipboard.text !== str) {
+      state.envContext.lastClipboard = { text: str, ts: Date.now() };
+    }
+  } catch {}
+}
+
+function recordTerminalErrorOutput(rawText) {
+  const clean = scrubSecretsFromSnippet(String(rawText || "").trim());
+  if (!clean) return;
+  if (!state.envContext) {
+    state.envContext = {
+      lastClipboard: { text: "", ts: 0 },
+      lastTerminalError: { text: "", ts: 0 },
+      gitDiffCache: { summary: "", ts: 0 },
+    };
+  }
+  state.envContext.lastTerminalError = {
+    text: clean.slice(-800),
+    ts: Date.now(),
+  };
+}
+
+function updateGitDiffSummary(summaryText) {
+  if (!state.envContext) return;
+  state.envContext.gitDiffCache = {
+    summary: String(summaryText || "").trim().slice(0, 400),
+    ts: Date.now(),
+  };
+}
+
+async function refreshGitDiffIfEnabled(cfg = config()) {
+  if (!cfg || cfg.get("contextIncludeGitDiff") !== true || !state.envContext) return;
+  const cached = state.envContext.gitDiffCache;
+  if (cached && cached.summary && Date.now() - cached.ts <= 15000) return;
+  try {
+    let summary = "";
+    const gitExt =
+      vscode.extensions && typeof vscode.extensions.getExtension === "function"
+        ? vscode.extensions.getExtension("vscode.git")
+        : null;
+    if (gitExt && gitExt.isActive && gitExt.exports && typeof gitExt.exports.getAPI === "function") {
+      const api = gitExt.exports.getAPI(1);
+      const repo = api && Array.isArray(api.repositories) && api.repositories[0];
+      if (repo && repo.state) {
+        const changes = [
+          ...(Array.isArray(repo.state.workingTreeChanges) ? repo.state.workingTreeChanges : []),
+          ...(Array.isArray(repo.state.indexChanges) ? repo.state.indexChanges : []),
+        ];
+        const names = [];
+        for (const ch of changes) {
+          const u = ch && ch.uri;
+          if (!u || isSensitiveOrIgnoredDocument(u)) continue;
+          const p = String(u.fsPath || u.path || "").replace(/\\/g, "/");
+          const base = p.split("/").pop();
+          if (base && !names.includes(base)) names.push(base);
+          if (names.length >= 6) break;
+        }
+        if (names.length > 0) summary = `modified: ${names.join(", ")}`;
+      }
+    }
+    if (!summary && vscode.workspace && Array.isArray(vscode.workspace.textDocuments)) {
+      const dirty = [];
+      for (const d of vscode.workspace.textDocuments) {
+        if (!d || !d.isDirty || !isEditableCodeDocument(d) || isSensitiveOrIgnoredDocument(d)) continue;
+        const name = getDocFilename(d);
+        if (name && !dirty.includes(name)) dirty.push(name);
+        if (dirty.length >= 6) break;
+      }
+      if (dirty.length > 0) summary = `dirty: ${dirty.join(", ")}`;
+    }
+    if (summary) updateGitDiffSummary(summary);
+  } catch {}
+}
+
 // ── KV-Cache 最优头部构造 & 前缀边界对齐 ──────────────────────────────────
 
 function buildHeaderParts(document, position) {
@@ -1778,9 +2471,11 @@ function buildHeaderParts(document, position) {
   const fileLine = `${cmt} ${filename}\n`;
 
   // 静态元信息优先于动态信息，最大化 DeepSeek KV-Cache 前缀命中率
+  const notebookCtx = extractNotebookCellsContext(document);
   const outline = getCachedOutline(document);
   const neighborOutline = extractNeighborOutline(document);
   const staticMeta =
+    notebookCtx +
     (outline ? `${cmt} 符号: ${outline}\n` : "") +
     neighborOutline;
 
@@ -1788,7 +2483,11 @@ function buildHeaderParts(document, position) {
   if (position) {
     const scope = findScopeChain(document, position);
     if (scope.length > 0) dynamicPart += `${cmt} 作用域: ${scope.join(" > ")}\n`;
+    dynamicPart += getCachedLspContext(document, position);
+    dynamicPart += extractRecentViewportsContext(document, position);
+    dynamicPart += extractDiagnosticsContext(document, position);
     dynamicPart += formatRecentEdits(document, position);
+    dynamicPart += extractOptionalEnvContext(document);
   }
 
   return { fileLine, staticMeta, dynamicPart };
@@ -1993,13 +2692,29 @@ module.exports = {
   getCachedOutline,
   extractNeighborOutline,
   trackEdit,
+  seedDocumentSnapshot,
+  recordTransformDiff,
   formatRecentEdits,
+  formatCrossFileDiffHistories,
   isCommentLine,
   isDocstringOpen,
   findBlockCommentStart,
   findPrecedingCommentLine,
   getPrecedingCommentIndent,
   isCommentBlock,
+  classifyCommentContext,
+  extractDiagnosticsContext,
+  findLspProbePosition,
+  prefetchLspSemanticContext,
+  getCachedLspContext,
+  recordViewportVisit,
+  extractRecentViewportsContext,
+  extractNotebookCellsContext,
+  extractOptionalEnvContext,
+  refreshClipboardSnapshotIfEnabled,
+  recordTerminalErrorOutput,
+  updateGitDiffSummary,
+  refreshGitDiffIfEnabled,
   buildContextHeader,
   findPrefixBoundary,
   buildFIM,

@@ -500,6 +500,19 @@ object DsSelectionHelper {
                         }
                     },
                 )
+                if (uri.isNotEmpty()) {
+                    val editLine = if (doc.lineCount > 0) doc.getLineNumber(startOffset.coerceIn(0, doc.textLength)) else 0
+                    val fileName = DsEditorSupport.resolveFileName(DsEditorSupport.resolveFile(editor))
+                    DsRuntimeService.getInstance().recentEdits.recordStructuredEdit(
+                        uri = uri,
+                        fileName = fileName,
+                        line = editLine,
+                        oldText = expectedOriginalText,
+                        newText = normalized,
+                        isDelete = normalized.isBlank(),
+                        source = "ai_transform",
+                    )
+                }
                 if (!project.isDisposed && !editor.isDisposed && normalized.isNotEmpty()) {
                     val safeStart = startOffset.coerceIn(0, doc.textLength)
                     val endOffsetNew = (safeStart + normalized.length).coerceIn(safeStart, doc.textLength)

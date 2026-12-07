@@ -158,7 +158,7 @@ function scanLineMetrics(s) {
       i = endTb + 2;
       continue;
     }
-    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === '"' || c === "'" || c === "`") { quote = c; continue; }
     if (c === "(") paren++;
     else if (c === ")") paren--;
     else if (c === "[") bracket++;
@@ -171,6 +171,45 @@ function scanLineMetrics(s) {
   const doubleSemi = /;\s*;/.test(codeOnly) && !/\bfor\s*\(/.test(codeOnly);
   const doubleComma = /,\s*,/.test(codeOnly);
   return { paren, bracket, brace, unterminatedQuote: quote, badness, doubleSemi, doubleComma };
+}
+
+/**
+ * Lightweight 1b tail overlap dedup against auto-closed brackets/quotes/backticks/semicolons
+ * on the rest of the current line. Shared by full postProcessCompletion and shrink-on-type paths.
+ */
+function dedupInlineAutoCloseTail(text, beforeOnLineCur, afterOnLineCur, langId = "") {
+  let cleaned = String(text || "");
+  if (!cleaned || !afterOnLineCur || afterOnLineCur.length === 0) return cleaned;
+  if (isCommentLine(beforeOnLineCur, langId)) return cleaned;
+
+  const mBase = scanLineMetrics(beforeOnLineCur);
+  const maxOverlap = Math.min(cleaned.length, afterOnLineCur.length);
+  for (let len = maxOverlap; len >= 1; len--) {
+    const tail = cleaned.slice(-len);
+    if (!/^[)\]}'"`;,\s]/.test(tail)) continue;
+    if (afterOnLineCur.slice(0, len) !== tail) continue;
+    const rem = cleaned.slice(0, -len);
+    if (!rem.length) continue;
+    if ((tail.startsWith('"') || tail.startsWith("'") || tail.startsWith("`")) && rem.endsWith("\\")) continue;
+    const mRem = scanLineMetrics((mBase.unterminatedQuote || "") + rem);
+    const mWithout = scanLineMetrics(beforeOnLineCur + cleaned + afterOnLineCur);
+    const mWith = scanLineMetrics(beforeOnLineCur + rem + afterOnLineCur);
+    if (mWithout.unterminatedQuote === null && mWith.unterminatedQuote !== null) continue;
+    const quoteFixed = mWithout.unterminatedQuote !== null && mWith.unterminatedQuote === null;
+    if (/[)\]}]/.test(tail) && (mRem.paren > 0 || mRem.bracket > 0 || mRem.brace > 0)) continue;
+    if (mWith.badness > mWithout.badness) continue;
+    const delimImproved =
+      quoteFixed ||
+      mWith.badness < mWithout.badness ||
+      (mWithout.doubleSemi && !mWith.doubleSemi) ||
+      (mWithout.doubleComma && !mWith.doubleComma) ||
+      /^\s+$/.test(tail);
+    if (delimImproved) {
+      cleaned = rem;
+      break;
+    }
+  }
+  return cleaned;
 }
 
 function detectIndentUnit(document, cursorIndent, completionLines) {
@@ -715,39 +754,11 @@ function postProcessCompletion(cleaned, document, position, braceCtx = null, opt
     if (!cleaned) return "";
   }
 
-  // 1b. Tail overlap dedup against auto-closed brackets/quotes/semicolons on rest of line
+  // 1b. Tail overlap dedup against auto-closed brackets/quotes/backticks/semicolons on rest of line
   const afterOnLineCur = curLine.slice(charIdx);
   if (afterOnLineCur.length > 0) {
-    if (!isCommentLine(beforeOnLineCur, langId)) {
-      const mBase = scanLineMetrics(beforeOnLineCur);
-      const maxOverlap = Math.min(cleaned.length, afterOnLineCur.length);
-      for (let len = maxOverlap; len >= 1; len--) {
-        const tail = cleaned.slice(-len);
-        if (!/^[)\]}'";,\s]/.test(tail)) continue;
-        if (afterOnLineCur.slice(0, len) !== tail) continue;
-        const rem = cleaned.slice(0, -len);
-        if (!rem.length) continue;
-        if ((tail.startsWith('"') || tail.startsWith("'")) && rem.endsWith("\\")) continue;
-        const mRem = scanLineMetrics((mBase.unterminatedQuote || "") + rem);
-        const mWithout = scanLineMetrics(beforeOnLineCur + cleaned + afterOnLineCur);
-        const mWith = scanLineMetrics(beforeOnLineCur + rem + afterOnLineCur);
-        if (mWithout.unterminatedQuote === null && mWith.unterminatedQuote !== null) continue;
-        const quoteFixed = mWithout.unterminatedQuote !== null && mWith.unterminatedQuote === null;
-        if (/[)\]}]/.test(tail) && (mRem.paren > 0 || mRem.bracket > 0 || mRem.brace > 0)) continue;
-        if (mWith.badness > mWithout.badness) continue;
-        const delimImproved =
-          quoteFixed ||
-          mWith.badness < mWithout.badness ||
-          (mWithout.doubleSemi && !mWith.doubleSemi) ||
-          (mWithout.doubleComma && !mWith.doubleComma) ||
-          /^\s+$/.test(tail);
-        if (delimImproved) {
-          cleaned = rem;
-          break;
-        }
-      }
-      if (!cleaned) return "";
-    }
+    cleaned = dedupInlineAutoCloseTail(cleaned, beforeOnLineCur, afterOnLineCur, langId);
+    if (!cleaned) return "";
   }
 
   // 1c. Multi-line trailing Java text block """ dedup against immediate suffix start
@@ -1202,6 +1213,7 @@ module.exports = {
   firstCodeLineIndex,
   detectCorrectionRange,
   scanLineMetrics,
+  dedupInlineAutoCloseTail,
   detectIndentUnit,
   indentReplaceRange,
   reconcileCompletionBraces,

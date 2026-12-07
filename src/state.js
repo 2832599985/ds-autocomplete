@@ -9,13 +9,19 @@ function createDefaultStats() {
   return {
     shown: 0,
     accepted: 0,
+    partialAccepted: 0,
     rejected: 0,
+    undoneAfterAccept: 0,
+    ignored: 0,
     cacheHits: 0,
     requests: 0,
     retries: 0,
     tokensUsed: 0,
     lastTtftMs: 0,
     avgTtftMs: 0,
+    nesShown: 0,
+    nesAccepted: 0,
+    suppressedByGate: 0,
   };
 }
 
@@ -38,18 +44,40 @@ const state = {
   // Completion LRU cache, fast line-indexed cache, SecretStorage API key cache, and discovered models
   cache: new Map(), // key -> { text, time, ... }
   cacheFastIndex: new Map(), // lineBucketKey -> Map(entryKey -> entry)
-  coalescerSlot: null, // active in-flight coalescer slot
+  coalescerSlot: null, // active interactive in-flight coalescer slot
+  speculativeCoalescerSlot: null, // active speculative next-line in-flight coalescer slot
   speculativePrefetchTimer: null,
   secretApiKey: "",
   remoteModels: [],
   remoteModelsApiBase: "",
   dynamicEnabledLangs: null,
 
-  // Context engine caches & recent edit ring buffer
+  // Snooze, rejection/undo cooldown blacklist & adaptive silence gate
+  snoozeUntil: 0,
+  snoozeTimer: null,
+  rejectionBlacklist: [], // [{ uri, line, linePrefix, text, ts, reason }]
+  lastAcceptedRecord: null, // { uri, line, linePrefix, text, ts }
+  silenceGate: {
+    consecutiveRejects: 0,
+    lastRejectAt: 0,
+    recentOutcomes: [],
+  },
+
+  // Context engine caches, structured diff trajectory, viewports, LSP & ignore caches
   importCache: { uri: "", version: -1, imports: "" },
   outlineCache: { uri: "", version: -1, text: "" },
   neighborSummaryCache: new Map(), // uri -> { version, languageId, text }
-  recentEdits: [], // { uri, filename, line, text, ts }
+  recentEdits: [], // { uri, filename, line, text, oldText, isDelete, source, ts }
+  docLineSnapshots: new Map(), // uri -> string[]
+  recentViewports: [], // [{ uri, filename, languageId, startLine, endLine, text, ts }]
+  viewportTimer: null,
+  lspHoverCache: new Map(), // key -> { text, ts }
+  ignoreRulesCache: new Map(), // rootFsPath -> { loadedAt, rules }
+  envContext: {
+    lastClipboard: { text: "", ts: 0 },
+    lastTerminalError: { text: "", ts: 0 },
+    gitDiffCache: { summary: "", ts: 0 },
+  },
 
   // Warm-up, speculative prefetch, and suggestion lifecycle
   lastWarmUpAt: 0,
@@ -65,10 +93,26 @@ const state = {
   currentRequest: null, // { id, text, uri, line, character, shownAt, status }
   cursorTriggerTimer: null,
   chainedTabTimer: null,
-  activeRequests: { autocomplete: null, command: null },
+  activeRequests: { autocomplete: null, command: null, nes: null },
   activeTransformEditors: new Set(),
   agents: { http: null, https: null },
   lastKeystrokeAt: 0,
+  postLookupTimer: null,
+  lastSuggestActive: null,
+
+  // Phase 2/3 Auto NES, Tab-to-Jump, Cross-file Portal & Tab-to-Import state
+  activeNes: null, // { phase, uri, fileName, range, oldText, newText, reason, version, isDelete, importSpec, createdAt }
+  nesTimer: null,
+  lastCaretDiagProbe: null,
+  nesDecorations: {
+    del: null,
+    add: null,
+    jump: null,
+    portal: null,
+    importPreview: null,
+  },
+  pendingAutoImport: null, // { uri, line, insertText, previewText }
+  importPreviewDecoration: null,
 
   // Inline transform & selection hint decorations/state
   selectionHintDecoration: null,
@@ -78,9 +122,25 @@ const state = {
   hoverProviderActive: false,
   activeHintTarget: null,
 
-  // Hook populated by inlineTransform.js so ui.js does not require it
+  // Hooks populated by inlineTransform.js / nextEdit.js so ui.js does not require them (acyclic DAG)
   refreshSelectionHintIfActive: null,
+  clearActiveNesHook: null,
 };
+
+function disposeSingleSlot(slot) {
+  if (!slot) return;
+  if (typeof slot.dispose === "function") {
+    try { slot.dispose(); } catch {}
+  } else {
+    if (slot.graceTimer) {
+      clearTimeout(slot.graceTimer);
+      slot.graceTimer = null;
+    }
+    if (typeof slot.cancelFn === "function") {
+      try { slot.cancelFn(); } catch {}
+    }
+  }
+}
 
 function clearCoalescerState() {
   if (state.speculativePrefetchTimer) {
@@ -89,19 +149,10 @@ function clearCoalescerState() {
   }
   const slot = state.coalescerSlot;
   state.coalescerSlot = null;
-  if (slot) {
-    if (typeof slot.dispose === "function") {
-      try { slot.dispose(); } catch {}
-    } else {
-      if (slot.graceTimer) {
-        clearTimeout(slot.graceTimer);
-        slot.graceTimer = null;
-      }
-      if (typeof slot.cancelFn === "function") {
-        try { slot.cancelFn(); } catch {}
-      }
-    }
-  }
+  disposeSingleSlot(slot);
+  const specSlot = state.speculativeCoalescerSlot;
+  state.speculativeCoalescerSlot = null;
+  disposeSingleSlot(specSlot);
 }
 
 function clearCaches() {
@@ -113,10 +164,43 @@ function clearCaches() {
   state.neighborSummaryCache.clear();
   state.recentEdits = [];
   state.recentSuggestions = [];
+  state.docLineSnapshots.clear();
+  state.recentViewports = [];
+  state.lspHoverCache.clear();
+  state.ignoreRulesCache.clear();
+  state.rejectionBlacklist = [];
 }
 
 function resetTransientState() {
   clearCaches();
+  if (state.snoozeTimer) {
+    clearTimeout(state.snoozeTimer);
+    state.snoozeTimer = null;
+  }
+  if (state.viewportTimer) {
+    clearTimeout(state.viewportTimer);
+    state.viewportTimer = null;
+  }
+  if (state.postLookupTimer) {
+    clearTimeout(state.postLookupTimer);
+    state.postLookupTimer = null;
+  }
+  if (state.nesTimer) {
+    clearTimeout(state.nesTimer);
+    state.nesTimer = null;
+  }
+  state.snoozeUntil = 0;
+  state.lastAcceptedRecord = null;
+  state.silenceGate = {
+    consecutiveRejects: 0,
+    lastRejectAt: 0,
+    recentOutcomes: [],
+  };
+  state.envContext = {
+    lastClipboard: { text: "", ts: 0 },
+    lastTerminalError: { text: "", ts: 0 },
+    gitDiffCache: { summary: "", ts: 0 },
+  };
   state.lastWarmUpAt = 0;
   state.lastSpeculativeAt = 0;
   state.lastPendingSuggestion = null;
@@ -135,7 +219,25 @@ function resetTransientState() {
   state.currentRequest = null;
   state.activeRequests.autocomplete = null;
   state.activeRequests.command = null;
+  state.activeRequests.nes = null;
   state.activeTransformEditors.clear();
+  state.lastSuggestActive = null;
+  state.activeNes = null;
+  state.lastCaretDiagProbe = null;
+  state.pendingAutoImport = null;
+  if (state.nesDecorations) {
+    for (const k of Object.keys(state.nesDecorations)) {
+      const d = state.nesDecorations[k];
+      if (d && typeof d.dispose === "function") {
+        try { d.dispose(); } catch {}
+      }
+      state.nesDecorations[k] = null;
+    }
+  }
+  if (state.importPreviewDecoration) {
+    try { state.importPreviewDecoration.dispose(); } catch {}
+    state.importPreviewDecoration = null;
+  }
   if (state.agents) {
     if (state.agents.http && typeof state.agents.http.destroy === "function") {
       try { state.agents.http.destroy(); } catch {}
@@ -150,6 +252,7 @@ function resetTransientState() {
   state.hoverProviderActive = false;
   state.activeHintTarget = null;
   state.refreshSelectionHintIfActive = null;
+  state.clearActiveNesHook = null;
 }
 
 module.exports = {

@@ -3,9 +3,12 @@ package com.dsautocomplete.settings
 import com.dsautocomplete.core.cache.InFlightCompletionCoalescer
 import com.dsautocomplete.core.cache.PrefixSlidingCache
 import com.dsautocomplete.core.cache.RecentEditsTracker
+import com.dsautocomplete.core.cache.RecentViewportsTracker
 import com.dsautocomplete.core.context.JavaPsiContextExtractor
 import com.dsautocomplete.core.model.DsConstants
 import com.dsautocomplete.core.model.NeighborFileSnapshot
+import com.dsautocomplete.core.privacy.DsIgnoreFilter
+import com.dsautocomplete.core.telemetry.DsSilenceGate
 import com.dsautocomplete.core.telemetry.DsTelemetry
 import com.dsautocomplete.core.transport.DeepSeekTransport
 import com.dsautocomplete.core.transport.RemoteModelInfo
@@ -23,6 +26,7 @@ import com.intellij.psi.PsiFile
 import com.intellij.util.concurrency.AppExecutorUtil
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -33,14 +37,13 @@ data class PendingSuggestion(
     val uri: String,
     val anchorOffset: Int,
     val text: String,
+    val line: Int = 0,
+    val linePrefix: String = "",
+    val replacePartialWordReplacesPrefix: Boolean = false,
     val createdAtMs: Long = System.currentTimeMillis(),
     val accepted: AtomicBoolean = AtomicBoolean(false),
 )
 
-/**
- * Project-scoped [Disposable] used to bind message-bus and editor listeners cleanly to project
- * and dynamic-plugin lifetimes.
- */
 @Service(Service.Level.PROJECT)
 class DsProjectLifecycleService : Disposable {
     override fun dispose() = Unit
@@ -52,7 +55,7 @@ class DsProjectLifecycleService : Disposable {
 }
 
 /**
- * Application-wide runtime services shared across completion, actions, intentions, and status bar UI.
+ * Application-wide runtime services shared across completion, NES, actions, intentions, and status bar UI.
  */
 @Service(Service.Level.APP)
 class DsRuntimeService : Disposable {
@@ -73,10 +76,11 @@ class DsRuntimeService : Disposable {
         val psiModCount: Long,
     )
 
-    /**
-     * Thread-safe bounded LRU cache for neighbor editor tab snapshots keyed by URI and document
-     * modification stamp, avoiding redundant full-document text copies on unmodified tabs.
-     */
+    private data class TimedEnvSnippet(
+        val text: String,
+        val tsMs: Long,
+    )
+
     private class NeighborDocCache(
         private val maxEntries: Int = 24,
     ) {
@@ -133,10 +137,6 @@ class DsRuntimeService : Disposable {
         }
     }
 
-    /**
-     * Thread-safe bounded LRU cache for extracted Java PSI context keyed by
-     * `(uri, modificationStamp, caretOffset, psiModCount)`.
-     */
     private class JavaPsiContextCache(
         private val maxEntries: Int = 16,
     ) {
@@ -158,12 +158,7 @@ class DsRuntimeService : Disposable {
             psiModCount: Long,
         ): JavaPsiContextExtractor.JavaPsiContext? {
             if (uri.isEmpty()) return null
-            val key = PsiCacheKey(
-                uri = uri,
-                modStamp = modStamp,
-                caretOffset = caretOffset,
-                psiModCount = psiModCount,
-            )
+            val key = PsiCacheKey(uri, modStamp, caretOffset, psiModCount)
             synchronized(lock) {
                 return entries[key]
             }
@@ -177,12 +172,7 @@ class DsRuntimeService : Disposable {
             ctx: JavaPsiContextExtractor.JavaPsiContext,
         ) {
             if (uri.isEmpty()) return
-            val key = PsiCacheKey(
-                uri = uri,
-                modStamp = modStamp,
-                caretOffset = caretOffset,
-                psiModCount = psiModCount,
-            )
+            val key = PsiCacheKey(uri, modStamp, caretOffset, psiModCount)
             synchronized(lock) {
                 entries[key] = ctx
             }
@@ -209,10 +199,12 @@ class DsRuntimeService : Disposable {
     }
 
     val telemetry: DsTelemetry = DsTelemetry()
+    val silenceGate: DsSilenceGate = DsSilenceGate(telemetry)
     val transport: DeepSeekTransport = DeepSeekTransport(telemetry)
     val cache: PrefixSlidingCache = PrefixSlidingCache()
     val coalescer: InFlightCompletionCoalescer = InFlightCompletionCoalescer()
     val recentEdits: RecentEditsTracker = RecentEditsTracker()
+    val recentViewports: RecentViewportsTracker = RecentViewportsTracker()
 
     private val neighborDocCache = NeighborDocCache(maxEntries = 24)
     private val javaPsiContextCache = JavaPsiContextCache(maxEntries = 16)
@@ -224,6 +216,151 @@ class DsRuntimeService : Disposable {
     private val transientStatus = AtomicReference<TransientState?>(null)
     private val transientGeneration = AtomicLong(0L)
     private val statusListeners = CopyOnWriteArrayList<() -> Unit>()
+    private val suggestionClearListeners = CopyOnWriteArrayList<() -> Unit>()
+
+    private val snoozeUntilAtMs = AtomicLong(0L)
+    private val snoozeExpiryFuture = AtomicReference<ScheduledFuture<*>?>(null)
+
+    private val clipboardEnv = AtomicReference<TimedEnvSnippet?>(null)
+    private val terminalErrorEnv = AtomicReference<TimedEnvSnippet?>(null)
+    private val gitDiffEnv = AtomicReference<TimedEnvSnippet?>(null)
+
+    // ── Snooze (timed mute with auto-resume) ──────────────────────────────
+
+    fun isSnoozed(nowMs: Long = System.currentTimeMillis()): Boolean {
+        val until = snoozeUntilAtMs.get()
+        if (until <= 0L) return false
+        if (nowMs >= until) {
+            snoozeUntilAtMs.compareAndSet(until, 0L)
+            return false
+        }
+        return true
+    }
+
+    fun snoozeRemainingMs(nowMs: Long = System.currentTimeMillis()): Long {
+        val until = snoozeUntilAtMs.get()
+        return if (until > nowMs) until - nowMs else 0L
+    }
+
+    fun setSnooze(durationMs: Long, nowMs: Long = System.currentTimeMillis()) {
+        snoozeExpiryFuture.getAndSet(null)?.cancel(false)
+        if (durationMs <= 0L) {
+            snoozeUntilAtMs.set(0L)
+            notifyStatusChanged()
+            return
+        }
+        clearActiveSuggestions()
+        val targetUntil = nowMs + durationMs
+        snoozeUntilAtMs.set(targetUntil)
+        try {
+            val future = AppExecutorUtil.getAppScheduledExecutorService().schedule(
+                {
+                    if (snoozeUntilAtMs.get() <= System.currentTimeMillis() + 50L) {
+                        snoozeUntilAtMs.set(0L)
+                        notifyStatusChanged()
+                    }
+                },
+                durationMs,
+                TimeUnit.MILLISECONDS,
+            )
+            snoozeExpiryFuture.set(future)
+        } catch (_: Throwable) {
+        }
+        notifyStatusChanged()
+    }
+
+    // ── Optional Phase 4 Privacy-Gated Environment Context ───────────────
+
+    fun recordClipboardSnapshot(rawText: String, nowMs: Long = System.currentTimeMillis()) {
+        val trimmed = rawText.trim()
+        if (trimmed.isEmpty() || trimmed.length > 4000) return
+        if (trimmed.lines().size > 30) return
+        clipboardEnv.set(TimedEnvSnippet(DsIgnoreFilter.scrubSecrets(trimmed), nowMs))
+    }
+
+    fun recordTerminalError(rawText: String, nowMs: Long = System.currentTimeMillis()) {
+        val trimmed = rawText.trim()
+        if (trimmed.isEmpty()) return
+        terminalErrorEnv.set(TimedEnvSnippet(DsIgnoreFilter.scrubSecrets(trimmed.takeLast(800)), nowMs))
+    }
+
+    fun updateGitDiffSummary(summary: String, nowMs: Long = System.currentTimeMillis()) {
+        val trimmed = summary.trim().take(360)
+        if (trimmed.isEmpty()) return
+        gitDiffEnv.set(TimedEnvSnippet(DsIgnoreFilter.scrubSecrets(trimmed), nowMs))
+    }
+
+    fun buildOptionalEnvContext(
+        languageId: String,
+        includeClipboard: Boolean,
+        includeTerminalErrors: Boolean,
+        includeGitDiff: Boolean,
+        nowMs: Long = System.currentTimeMillis(),
+    ): String {
+        if (!includeClipboard && !includeTerminalErrors && !includeGitDiff) return ""
+        val cmt = DsConstants.commentPrefix(languageId)
+        val sb = StringBuilder()
+
+        if (includeClipboard) {
+            val clip = clipboardEnv.get()
+            if (clip != null && clip.text.isNotEmpty() && nowMs - clip.tsMs <= 60_000L) {
+                val formatted = clip.text
+                    .lineSequence()
+                    .map { it.trimEnd() }
+                    .filter { it.isNotBlank() }
+                    .take(12)
+                    .map { "$cmt   ${it.take(100)}" }
+                    .joinToString("\n")
+                    .take(380)
+                if (formatted.isNotEmpty()) {
+                    sb.append(cmt).append(" 剪贴板参考:\n").append(formatted).append('\n')
+                }
+            }
+        }
+        if (includeTerminalErrors) {
+            val term = terminalErrorEnv.get()
+            if (term != null && term.text.isNotEmpty() && nowMs - term.tsMs <= 120_000L) {
+                val formatted = term.text
+                    .lineSequence()
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .toList()
+                    .takeLast(5)
+                    .joinToString("\n") { "$cmt   ${it.take(110)}" }
+                    .take(340)
+                if (formatted.isNotEmpty()) {
+                    sb.append(cmt).append(" 近期终端报错:\n").append(formatted).append('\n')
+                }
+            }
+        }
+        if (includeGitDiff) {
+            val git = gitDiffEnv.get()
+            if (git != null && git.text.isNotEmpty() && nowMs - git.tsMs <= 120_000L) {
+                val oneLine = git.text.replace(Regex("\\s+"), " ").trim().take(280)
+                if (oneLine.isNotEmpty()) {
+                    sb.append(cmt).append(" Git变更摘要: ").append(oneLine).append('\n')
+                }
+            }
+        }
+        return sb.toString()
+    }
+
+    // ── Active Suggestion & NES Lifecycle ────────────────────────────────
+
+    fun addSuggestionClearListener(listener: () -> Unit): () -> Unit {
+        suggestionClearListeners.add(listener)
+        return { suggestionClearListeners.remove(listener) }
+    }
+
+    fun clearActiveSuggestions() {
+        lastSuggestion.set(null)
+        for (listener in suggestionClearListeners) {
+            try {
+                listener()
+            } catch (_: Throwable) {
+            }
+        }
+    }
 
     fun setRemoteModels(apiBase: String, models: List<RemoteModelInfo>) {
         val normBase = apiBase.trim().ifEmpty { DsConstants.DEFAULT_FIM_URL }
@@ -240,10 +377,6 @@ class DsRuntimeService : Disposable {
         remoteModelsState.set(null)
     }
 
-    /**
-     * Marks [uri] as undergoing an inline transform so background ghost-text autocomplete stays quiet.
-     * Returns an idempotent release callback.
-     */
     fun acquireTransform(uri: String): () -> Unit {
         if (uri.isEmpty()) return {}
         activeTransformingUris.computeIfAbsent(uri) { AtomicInteger(0) }.incrementAndGet()
@@ -295,10 +428,6 @@ class DsRuntimeService : Disposable {
         }
     }
 
-    /**
-     * Atomically marks the current pending suggestion as accepted once, preventing duplicate
-     * telemetry counting between [InlineCompletionInsertHandler] and [DocumentListener].
-     */
     fun markPendingAccepted(uri: String, expectedText: String? = null, expectedOffset: Int? = null): Boolean {
         val cur = lastSuggestion.get() ?: return false
         if (cur.uri != uri) return false
@@ -370,11 +499,6 @@ class DsRuntimeService : Disposable {
         javaPsiContextCache.clear()
     }
 
-    /**
-     * Schedules a transient status update after [delayMs], returning an idempotent cancellation
-     * callback. If cancelled before [delayMs] elapses, no status bar update or listener notification
-     * occurs, eliminating status bar flicker on fast completions.
-     */
     fun showDelayedTransientStatus(
         text: String,
         delayMs: Long = 280L,
@@ -427,10 +551,6 @@ class DsRuntimeService : Disposable {
         }
     }
 
-    /**
-     * Asynchronously warms the HTTP connection pool against [apiBase] and pre-populates remote
-     * models if none are cached for that endpoint yet.
-     */
     fun warmUpTransportAsync(apiBase: String, apiKey: String) {
         val trimmedKey = apiKey.trim()
         if (trimmedKey.isEmpty()) return
@@ -469,14 +589,18 @@ class DsRuntimeService : Disposable {
     }
 
     override fun dispose() {
+        snoozeExpiryFuture.getAndSet(null)?.cancel(false)
         coalescer.cancelAll()
         transport.supersedeAll()
         cache.clear()
+        silenceGate.clear()
+        recentViewports.clear()
         neighborDocCache.clear()
         javaPsiContextCache.clear()
         lastSpeculativePrefetchAtMs.set(0L)
         remoteModelsState.set(null)
         statusListeners.clear()
+        suggestionClearListeners.clear()
         activeTransformingUris.clear()
     }
 
@@ -490,10 +614,6 @@ class DsRuntimeService : Disposable {
     }
 }
 
-/**
- * Shared editor metadata & notification helpers so completion, actions, and UI never duplicate
- * language resolution or balloon dispatch logic.
- */
 object DsEditorSupport {
     fun resolveFile(editor: Editor): VirtualFile? =
         editor.virtualFile ?: FileDocumentManager.getInstance().getFile(editor.document)
@@ -530,6 +650,13 @@ object DsEditorSupport {
 
     fun resolveFileName(virtualFile: VirtualFile?, psiFile: PsiFile? = null): String =
         (virtualFile ?: psiFile?.virtualFile)?.name ?: psiFile?.name ?: "untitled"
+
+    fun isSensitiveOrIgnored(project: Project?, virtualFile: VirtualFile?, psiFile: PsiFile? = null): Boolean {
+        val vf = virtualFile ?: psiFile?.virtualFile
+        val pathOrUri = vf?.path ?: vf?.url.orEmpty()
+        val fileName = vf?.name ?: psiFile?.name.orEmpty()
+        return DsIgnoreFilter.isSensitiveOrIgnored(project?.basePath, pathOrUri, fileName)
+    }
 
     fun notify(
         project: Project?,

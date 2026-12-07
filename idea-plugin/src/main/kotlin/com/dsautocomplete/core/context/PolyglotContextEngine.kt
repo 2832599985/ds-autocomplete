@@ -6,6 +6,13 @@ import com.dsautocomplete.core.model.DocumentSnapshot
 import com.dsautocomplete.core.model.DsConstants
 import com.dsautocomplete.core.model.NeighborFileSnapshot
 import com.dsautocomplete.core.model.RecentEdit
+import com.dsautocomplete.core.privacy.DsIgnoreFilter
+
+enum class CommentContextKind {
+    NONE,
+    IN_COMMENT,
+    AFTER_COMMENT,
+}
 
 data class ContextOptions(
     val maxPrefixChars: Int = 8000,
@@ -14,6 +21,9 @@ data class ContextOptions(
     val multiLine: Boolean = true,
     val commentToCode: Boolean = true,
     val skipInString: Boolean = false,
+    val suggestInComments: String = "prose",
+    val maxLineLength: Int = DsIgnoreFilter.MAX_LINE_LENGTH_FOR_COMPLETION,
+    val checkGitConflict: Boolean = true,
 )
 
 data class FimPromptPayload(
@@ -138,6 +148,15 @@ object PolyglotContextEngine {
         val safeOffset = safeRawCaretOffset(doc, caretOffset)
         val before = normalizeLineEndings(doc.text.substring(0, safeOffset))
         if (before.trim().isEmpty()) return true
+
+        val caretPos = doc.positionAt(safeOffset)
+        val curLine = doc.lineAt(caretPos.line)
+        if (opts.maxLineLength > 0 && DsIgnoreFilter.isMinifiedLine(curLine, opts.maxLineLength)) {
+            return true
+        }
+        if (opts.checkGitConflict && DsIgnoreFilter.isInsideGitConflict(doc.lines, caretPos.line)) {
+            return true
+        }
 
         if (opts.skipInString) {
             val lang = normalizeLang(doc)
@@ -2268,6 +2287,7 @@ object PolyglotContextEngine {
             val uri = n.uri.ifBlank { n.fileName }
             if (uri.isEmpty() || !seen.add(uri)) continue
             if (isExcludedUriScheme(uri)) continue
+            if (DsIgnoreFilter.isBuiltinSensitiveOrNoise(uri, n.fileName)) continue
             val nLang = normalizeLangId(n.languageId.ifBlank { n.fileName.substringAfterLast('.', "") })
             if (!isCompatibleNeighborLang(curLang, nLang)) continue
             scanned++
@@ -2314,19 +2334,35 @@ object PolyglotContextEngine {
         if (recentEdits.isEmpty()) return ""
         val fresh = recentEdits.filter { e ->
             nowMs - e.ts < RECENT_EDITS_TTL_MS &&
-                !(e.uri == doc.uri && kotlin.math.abs(e.line - caretLine) <= 1)
+                !DsIgnoreFilter.isBuiltinSensitiveOrNoise(e.uri, e.fileName) &&
+                !(e.uri == doc.uri && !e.isDelete && kotlin.math.abs(e.line - caretLine) <= 1)
         }
         if (fresh.isEmpty()) return ""
         val lang = normalizeLang(doc)
         val cmt = DsConstants.commentPrefix(lang)
+        val hasStructured = fresh.any { it.isDelete || it.oldText.isNotEmpty() }
+        val budget = if (hasStructured) DsConstants.STRUCTURED_DIFF_BUDGET else RECENT_EDITS_BUDGET
         val out = mutableListOf<String>()
         var used = 0
         for (i in (fresh.size - 1) downTo 0) {
             if (out.size >= 5) break
             val e = fresh[i]
-            val fname = if (e.uri == doc.uri && doc.fileName.isNotBlank()) doc.fileName else uriFileName(e.uri)
-            val entry = "$cmt   $fname:${e.line + 1}: ${e.text}"
-            if (used + entry.length > RECENT_EDITS_BUDGET) break
+            val fname = when {
+                e.fileName.isNotBlank() -> e.fileName
+                e.uri == doc.uri && doc.fileName.isNotBlank() -> doc.fileName
+                else -> uriFileName(e.uri)
+            }
+            val entry = when {
+                e.isDelete -> {
+                    val delBody = if (e.oldText.isNotEmpty()) "- ${e.oldText}" else e.text
+                    "$cmt   $fname:${e.line + 1}: [删] $delBody"
+                }
+                e.oldText.isNotEmpty() && e.oldText != e.text ->
+                    "$cmt   $fname:${e.line + 1}: - ${e.oldText} -> + ${e.text}"
+                else ->
+                    "$cmt   $fname:${e.line + 1}: ${e.text}"
+            }
+            if (used + entry.length > budget) break
             out.add(0, entry)
             used += entry.length
         }
@@ -2422,6 +2458,50 @@ object PolyglotContextEngine {
             return findPrecedingCommentLine(beforeLines, caretLine, lang) >= 0
         }
         return isCommentLine(trimmedBefore, lang)
+    }
+
+    /**
+     * Distinguishes actively typing ON a comment line ([CommentContextKind.IN_COMMENT]) from
+     * standing on a blank/indented line BELOW a finished comment block ([CommentContextKind.AFTER_COMMENT]),
+     * allowing `suggestInComments` (`prose`/`off`/`code`) to be cleanly decoupled from `commentToCode`.
+     */
+    fun classifyCommentContext(
+        doc: DocumentSnapshot,
+        caretOffset: Int,
+        opts: ContextOptions = ContextOptions(),
+    ): CommentContextKind {
+        val safeOffset = safeRawCaretOffset(doc, caretOffset)
+        val before = normalizeLineEndings(doc.text.substring(0, safeOffset))
+        val lang = normalizeLang(doc)
+        if (isInsideJavaTextBlock(lang, before)) return CommentContextKind.NONE
+
+        val beforeLines = before.split('\n')
+        val caretLine = beforeLines.size - 1
+        val trimmedBefore = beforeLines.last().trim()
+
+        if (trimmedBefore.isEmpty()) {
+            if (opts.commentToCode && opts.multiLine && findPrecedingCommentLine(beforeLines, caretLine, lang) >= 0) {
+                return CommentContextKind.AFTER_COMMENT
+            }
+            val scanStart = (caretLine - 40).coerceAtLeast(0)
+            var inOpenBlock = false
+            for (i in scanStart..caretLine) {
+                val lt = beforeLines[i]
+                val openIdx = lt.lastIndexOf("/*")
+                val closeIdx = lt.lastIndexOf("*/")
+                if (openIdx >= 0 && openIdx > closeIdx) inOpenBlock = true
+                if (closeIdx >= 0 && closeIdx > openIdx) inOpenBlock = false
+            }
+            return if (inOpenBlock) CommentContextKind.IN_COMMENT else CommentContextKind.NONE
+        }
+
+        if (isCommentLine(trimmedBefore, lang)) return CommentContextKind.IN_COMMENT
+        if ((trimmedBefore.startsWith("/*") && "*/" !in trimmedBefore) ||
+            (trimmedBefore.startsWith("*") && !trimmedBefore.startsWith("*/"))
+        ) {
+            return CommentContextKind.IN_COMMENT
+        }
+        return CommentContextKind.NONE
     }
 
     // ── 前缀边界对齐 & KV-Cache 最优 FIM 构造 ──────────────────────────────
@@ -2596,6 +2676,10 @@ object PolyglotContextEngine {
         psiTypeContext: String = "",
         psiScopeOverride: String? = null,
         psiOutlineOverride: String? = null,
+        diagnosticsContext: String = "",
+        recentViewportsContext: String = "",
+        notebookCellsContext: String = "",
+        optionalEnvContext: String = "",
     ): FimPromptPayload {
         val safeOffset = safeRawCaretOffset(doc, caretOffset)
         val before = normalizeLineEndings(doc.text.substring(0, safeOffset))
@@ -2621,6 +2705,9 @@ object PolyglotContextEngine {
             if (outline.isNotEmpty()) append(cmt).append(" 符号: ").append(outline).append('\n')
             if (cleanTypeCtx.isNotEmpty()) append(cmt).append(" 相关类型: ").append(cleanTypeCtx).append('\n')
             if (neighborOutline.isNotEmpty()) append(neighborOutline)
+            if (notebookCellsContext.isNotBlank()) {
+                append(notebookCellsContext.trimEnd()).append('\n')
+            }
         }
 
         val scopeStr = psiScopeOverride?.takeIf { it.isNotBlank() }?.trim()
@@ -2629,7 +2716,10 @@ object PolyglotContextEngine {
 
         val dynamicPart = buildString {
             if (scopeStr.isNotEmpty()) append(cmt).append(" 作用域: ").append(scopeStr).append('\n')
+            if (recentViewportsContext.isNotBlank()) append(recentViewportsContext.trimEnd()).append('\n')
             if (recentStr.isNotEmpty()) append(recentStr)
+            if (diagnosticsContext.isNotBlank()) append(diagnosticsContext.trimEnd()).append('\n')
+            if (optionalEnvContext.isNotBlank()) append(optionalEnvContext.trimEnd()).append('\n')
         }
 
         val imports = getCachedImports(doc.uri, full, lang)

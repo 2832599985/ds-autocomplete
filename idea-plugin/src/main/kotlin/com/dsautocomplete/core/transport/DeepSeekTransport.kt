@@ -41,6 +41,7 @@ import kotlin.math.abs
 enum class RequestChannel {
     AUTOCOMPLETE,
     COMMAND,
+    NES,
 }
 
 data class TransportConfig(
@@ -72,6 +73,7 @@ data class NextEditPrediction(
     val oldText: String,
     val newText: String,
     val reason: String,
+    val fileName: String = "",
 )
 
 class TransportException(
@@ -105,8 +107,10 @@ class DeepSeekTransport(
 
     private val autocompleteHandle = AtomicReference<InFlightHandle?>(null)
     private val commandHandle = AtomicReference<InFlightHandle?>(null)
+    private val nesHandle = AtomicReference<InFlightHandle?>(null)
     private val autocompleteHandles = ConcurrentHashMap.newKeySet<InFlightHandle>()
     private val commandHandles = ConcurrentHashMap.newKeySet<InFlightHandle>()
+    private val nesHandles = ConcurrentHashMap.newKeySet<InFlightHandle>()
 
     private val proxySelector: ProxySelector = object : ProxySelector() {
         override fun select(uri: URI?): List<Proxy> {
@@ -140,11 +144,13 @@ class DeepSeekTransport(
     private fun handleRef(channel: RequestChannel): AtomicReference<InFlightHandle?> = when (channel) {
         RequestChannel.AUTOCOMPLETE -> autocompleteHandle
         RequestChannel.COMMAND -> commandHandle
+        RequestChannel.NES -> nesHandle
     }
 
     private fun handleSet(channel: RequestChannel): MutableSet<InFlightHandle> = when (channel) {
         RequestChannel.AUTOCOMPLETE -> autocompleteHandles
         RequestChannel.COMMAND -> commandHandles
+        RequestChannel.NES -> nesHandles
     }
 
     fun supersedeChannel(channel: RequestChannel) {
@@ -158,6 +164,7 @@ class DeepSeekTransport(
     fun supersedeAll() {
         supersedeChannel(RequestChannel.AUTOCOMPLETE)
         supersedeChannel(RequestChannel.COMMAND)
+        supersedeChannel(RequestChannel.NES)
     }
 
     fun isStreamBracketsUnclosed(
@@ -191,6 +198,7 @@ class DeepSeekTransport(
         isCancelled: () -> Boolean = { false },
         registerCancelHook: ((() -> Unit) -> () -> Unit)? = null,
         supersedePrevious: Boolean = true,
+        onStreamChunk: ((accumulated: String) -> Unit)? = null,
     ): String? {
         return executeFIM(
             prompt = prompt,
@@ -201,6 +209,7 @@ class DeepSeekTransport(
             isCancelled = isCancelled,
             registerCancelHook = registerCancelHook,
             supersedePrevious = supersedePrevious,
+            onStreamChunk = onStreamChunk,
         )
     }
 
@@ -213,6 +222,7 @@ class DeepSeekTransport(
         isCancelled: () -> Boolean = { false },
         registerCancelHook: ((() -> Unit) -> () -> Unit)? = null,
         supersedePrevious: Boolean = true,
+        onStreamChunk: ((accumulated: String) -> Unit)? = null,
     ): String? {
         val maxRetry = 1
         var attempt = 0
@@ -228,6 +238,7 @@ class DeepSeekTransport(
                     isCancelled = isCancelled,
                     registerCancelHook = registerCancelHook,
                     supersedePrevious = supersedePrevious,
+                    onStreamChunk = onStreamChunk,
                 )
             } catch (err: TransportException) {
                 if (isCancelled()) return null
@@ -528,6 +539,7 @@ class DeepSeekTransport(
         isCancelled: () -> Boolean,
         registerCancelHook: ((() -> Unit) -> () -> Unit)? = null,
         supersedePrevious: Boolean = true,
+        onStreamChunk: ((accumulated: String) -> Unit)? = null,
     ): String? {
         if (isCancelled()) return null
         val key = cfg.apiKey.trim()
@@ -666,6 +678,12 @@ class DeepSeekTransport(
                         if (!multiLine && accStr.contains('\n')) {
                             earlyStop(accStr.substringBefore('\n'))
                             return@sendSseStream true
+                        }
+                    }
+                    if (onStreamChunk != null && !isCancelled()) {
+                        try {
+                            onStreamChunk(accStr)
+                        } catch (_: Throwable) {
                         }
                     }
                 }
@@ -1283,22 +1301,126 @@ old 必须逐字存在于文件(含缩进),可以跨行;没有值得预测的修
 
         @JvmStatic
         fun parseNextEditJson(raw: String): NextEditPrediction? {
-            val trimmed = raw.trim()
-            if (trimmed.isEmpty()) return null
-            var obj = MiniJson.parseObject(trimmed)
+            return parseAutoNesResponse(raw, editableRegionOld = "")
+        }
+
+        data class AutoNesPromptBundle(
+            val systemMsg: String,
+            val userMsg: String,
+            val editableRegionOld: String = "",
+        )
+
+        @JvmStatic
+        fun buildAutoNesPrompts(
+            fileName: String,
+            documentText: String,
+            caretLine: Int,
+            diffHistories: String,
+            diagnosticsText: String = "",
+            crossFileSummaries: List<Pair<String, String>> = emptyList(),
+            promptFormat: String = "json",
+            triggerSource: String = "edit_pause",
+        ): AutoNesPromptBundle {
+            val normDoc = documentText.replace("\r\n", "\n").replace('\r', '\n')
+            if (promptFormat.trim().equals("zeta", ignoreCase = true)) {
+                val lines = normDoc.split('\n')
+                val safeCursor = caretLine.coerceIn(0, (lines.size - 1).coerceAtLeast(0))
+                val editStart = (safeCursor - 15).coerceAtLeast(0)
+                val editEnd = (safeCursor + 20).coerceAtMost((lines.size - 1).coerceAtLeast(0))
+                val beforeStart = (editStart - 30).coerceAtLeast(0)
+                val afterEnd = (editEnd + 25).coerceAtMost((lines.size - 1).coerceAtLeast(0))
+
+                val beforeBlock = if (beforeStart < editStart) lines.subList(beforeStart, editStart).joinToString("\n") else ""
+                val rawOldLines = mutableListOf<String>()
+                val cursorTaggedLines = mutableListOf<String>()
+                for (i in editStart..editEnd) {
+                    val l = lines.getOrElse(i) { "" }
+                    rawOldLines.add(l)
+                    cursorTaggedLines.add(if (i == safeCursor) "$l<|user_cursor_is_here|>" else l)
+                }
+                val afterBlock = if (editEnd + 1 <= afterEnd) lines.subList(editEnd + 1, afterEnd + 1).joinToString("\n") else ""
+                val editableOld = rawOldLines.joinToString("\n")
+
+                val sys =
+                    "You are a next-edit prediction engine. Rewrite ONLY the region inside <|editable_region_start|>...<|editable_region_end|> if a high-confidence follow-up edit or fix is clearly needed. If no edit is needed, output {\"old\":\"\",\"new\":\"\"}."
+                val usr = buildString {
+                    append("File: ").append(fileName).append("\n\n")
+                    append("Recent Diff History:\n").append(diffHistories.ifBlank { "(none)" }).append("\n\n")
+                    if (diagnosticsText.isNotBlank()) {
+                        append("Diagnostics:\n").append(diagnosticsText.trim()).append("\n\n")
+                    }
+                    if (beforeBlock.isNotEmpty()) append(beforeBlock).append('\n')
+                    append("<|editable_region_start|>\n")
+                    append(cursorTaggedLines.joinToString("\n")).append('\n')
+                    append("<|editable_region_end|>")
+                    if (afterBlock.isNotEmpty()) append('\n').append(afterBlock)
+                }
+                return AutoNesPromptBundle(systemMsg = sys, userMsg = usr, editableRegionOld = editableOld)
+            }
+
+            val neighborBlock = if (crossFileSummaries.isNotEmpty()) {
+                "\n\n其他已打开相关文件:\n" + crossFileSummaries.joinToString("\n\n") { (name, snippet) ->
+                    "=== $name ===\n$snippet"
+                }
+            } else {
+                ""
+            }
+            val sys =
+                "你是低打扰的下一处代码编辑预测器(Cursor Tab NES)。仅在存在高置信度的联动修改(如签名变更同步、重命名联动、编译报错修复、冗余清理)时才输出修改；不确定或无需修改时必须返回空 old，保持沉默不打扰用户。只输出 JSON。"
+            val usr = buildString {
+                append("当前文件: ").append(fileName)
+                    .append(" (光标第 ").append(caretLine + 1).append(" 行, 触发源: ").append(triggerSource).append(")\n\n")
+                append("跨文件最近编辑轨迹:\n").append(diffHistories.ifBlank { "(无)" }).append("\n\n")
+                if (diagnosticsText.isNotBlank()) {
+                    append("实时编译器/Linter 诊断:\n").append(diagnosticsText.trim()).append("\n\n")
+                }
+                append("当前文件代码:\n").append(normDoc).append(neighborBlock).append("\n\n")
+                append("严格输出 JSON: {\"file\": \"").append(fileName)
+                    .append(" 或上述其他相关文件名\", \"old\": \"目标文件中逐字存在的待替换原代码\", \"new\": \"替换后的新代码(纯删除则为空串)\", \"reason\": \"简短中文原因\"}\n")
+                append("若无把握或无需修改，严格输出 {\"file\": \"\", \"old\": \"\", \"new\": \"\", \"reason\": \"\"}。")
+            }
+            return AutoNesPromptBundle(systemMsg = sys, userMsg = usr, editableRegionOld = "")
+        }
+
+        @JvmStatic
+        fun parseAutoNesResponse(raw: String, editableRegionOld: String = ""): NextEditPrediction? {
+            val cleaned = raw.replace(DsConstants.RE_DSML_TAIL, "").trim()
+            if (cleaned.isEmpty()) return null
+
+            if (editableRegionOld.isNotEmpty()) {
+                val zetaRegex = Regex("<\\|editable_region_start\\|>\\r?\\n?([\\s\\S]*?)\\r?\\n?<\\|editable_region_end\\|>")
+                val zetaMatch = zetaRegex.find(cleaned)
+                if (zetaMatch != null) {
+                    val newRegion = zetaMatch.groupValues[1].replace("<|user_cursor_is_here|>", "")
+                    if (newRegion.replace("\r\n", "\n") == editableRegionOld.replace("\r\n", "\n")) {
+                        return null
+                    }
+                    return NextEditPrediction(
+                        oldText = editableRegionOld,
+                        newText = newRegion,
+                        reason = "局部窗口改写",
+                        fileName = "",
+                    )
+                }
+            }
+
+            val fenceMatch = Regex("```(?:json)?\\s*\\r?\\n?([\\s\\S]*?)\\r?\\n?```", RegexOption.IGNORE_CASE).find(cleaned)
+            val candidateStr = fenceMatch?.groupValues?.get(1)?.trim() ?: cleaned
+
+            var obj = MiniJson.parseObject(candidateStr)
             if (obj == null) {
                 var searchFrom = 0
-                while (searchFrom < trimmed.length) {
-                    val braceIdx = trimmed.indexOf('{', searchFrom)
+                while (searchFrom < candidateStr.length) {
+                    val braceIdx = candidateStr.indexOf('{', searchFrom)
                     if (braceIdx < 0) break
-                    val balanced = extractBalancedJsonObject(trimmed, braceIdx)
+                    val balanced = extractBalancedJsonObject(candidateStr, braceIdx)
                     if (balanced == null) {
                         searchFrom = braceIdx + 1
                         continue
                     }
                     val (candidate, nextIdx) = balanced
                     val parsed = MiniJson.parseObject(candidate)
-                    if (parsed != null && ("old" in parsed || "new" in parsed)) {
+                    if (parsed != null && ("old" in parsed || "new" in parsed || "edits" in parsed)) {
                         obj = parsed
                         break
                     }
@@ -1306,11 +1428,25 @@ old 必须逐字存在于文件(含缩进),可以跨行;没有值得预测的修
                 }
             }
             if (obj == null) return null
-            val oldText = obj["old"] as? String ?: return null
+
+            val editsList = obj["edits"] as? List<*>
+            val targetMap: Map<*, *> = if (!editsList.isNullOrEmpty() && editsList[0] is Map<*, *>) {
+                editsList[0] as Map<*, *>
+            } else {
+                obj
+            }
+            val oldText = targetMap["old"] as? String ?: return null
             if (oldText.isEmpty()) return null
-            val newText = obj["new"] as? String ?: ""
-            val reason = obj["reason"] as? String ?: ""
-            return NextEditPrediction(oldText = oldText, newText = newText, reason = reason)
+            val newText = (targetMap["new"] as? String) ?: (targetMap["newCode"] as? String) ?: ""
+            if (oldText == newText) return null
+            val reason = targetMap["reason"] as? String ?: ""
+            val fileName = (targetMap["file"] as? String)?.trim().orEmpty()
+            return NextEditPrediction(
+                oldText = oldText,
+                newText = newText,
+                reason = reason,
+                fileName = fileName,
+            )
         }
 
         @JvmStatic

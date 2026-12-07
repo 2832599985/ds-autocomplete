@@ -34,11 +34,17 @@ const {
 
 const WARMUP_COOLDOWN_MS = 30000;
 const WARMUP_TIMEOUT_MS = 1500;
-const activeChannelReqs = { autocomplete: new Set(), command: new Set() };
+const activeChannelReqs = { autocomplete: new Set(), command: new Set(), nes: new Set() };
+
+function normalizeChannel(channel) {
+  if (channel === "command") return "command";
+  if (channel === "nes") return "nes";
+  return "autocomplete";
+}
 
 // 顺替指定通道在途请求: 标记 _superseded 后 destroy, 其 finish 会 resolve(null) 而不是 reject "socket hang up"
 function supersedeChannel(channel) {
-  const ch = channel === "command" ? "command" : "autocomplete";
+  const ch = normalizeChannel(channel);
   const prev = state.activeRequests && state.activeRequests[ch];
   if (state.activeRequests) state.activeRequests[ch] = null;
   const toCancel = new Set(activeChannelReqs[ch]);
@@ -50,10 +56,11 @@ function supersedeChannel(channel) {
   }
 }
 
-// 停用或全局重置: 同时清空双通道在途请求并销毁连接池，防止句柄泄漏
+// 停用或全局重置: 同时清空三通道在途请求并销毁连接池，防止句柄泄漏
 function supersedeActiveRequest() {
   supersedeChannel("autocomplete");
   supersedeChannel("command");
+  supersedeChannel("nes");
   if (state.agents) {
     for (const key of ["http", "https"]) {
       const a = state.agents[key];
@@ -436,7 +443,7 @@ function sendSseStream({
 }) {
   if (cancelToken && cancelToken.isCancellationRequested) return Promise.resolve(null);
   return new Promise((resolve, reject) => {
-    const ch = channel === "command" ? "command" : "autocomplete";
+    const ch = normalizeChannel(channel);
     if (supersedePrevious !== false) {
       // 新请求顶替同通道旧请求: 先标记 superseded 再 destroy
       supersedeChannel(ch);
@@ -816,10 +823,10 @@ function requestChat(systemMsgArg, userMsgArg, cancelTokenArg, optsArg) {
 
   if (cancelToken && cancelToken.isCancellationRequested) return Promise.resolve(null);
   const cfg = config();
-  const key = getApiKey();
+  const key = String(opts.apiKeyOverride || getApiKey() || "").trim();
   if (!key) return Promise.reject(new Error("No API key"));
 
-  const thinkCfg = resolveThinkingConfig(cfg.get("chatThinking"));
+  const thinkCfg = resolveThinkingConfig(opts.thinkingOverride || cfg.get("chatThinking"));
   const chatBudget = cfg.get("chatMaxTokens") || thinkCfg.defaultMaxTokens;
   const maxTokens = (typeof opts.maxTokens === "number" && opts.maxTokens > 0)
     ? opts.maxTokens
@@ -832,8 +839,9 @@ function requestChat(systemMsgArg, userMsgArg, cancelTokenArg, optsArg) {
         ? Math.max(rawTimeout || 0, thinkCfg.minTimeoutMs)
         : rawTimeout);
 
+  const effectiveModel = String(opts.modelOverride || cfg.get("model") || "").trim() || cfg.get("model");
   const bodyObj = {
-    model: cfg.get("model"),
+    model: effectiveModel,
     messages: [
       ...(systemMsg ? [{ role: "system", content: systemMsg }] : []),
       { role: "user", content: userMsg },
@@ -874,7 +882,8 @@ function requestChat(systemMsgArg, userMsgArg, cancelTokenArg, optsArg) {
       onProgress({ ttftMs, chars: accumulated.length, chunk: chunkToSend });
     } catch {}
   };
-  const chatUrl = resolveChatUrl(cfg.get("apiBase"));
+  const effectiveApiBase = String(opts.apiBaseOverride || cfg.get("apiBase") || "").trim() || cfg.get("apiBase");
+  const chatUrl = resolveChatUrl(effectiveApiBase);
 
   return sendSseStream({
     url: chatUrl,

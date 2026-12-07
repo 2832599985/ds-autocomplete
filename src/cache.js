@@ -1,8 +1,9 @@
 "use strict";
 
 const crypto = require("crypto");
+const { safeLineAt, isAutoCloseCompatibleSuffix } = require("./constants");
 const { state } = require("./state");
-const { statBump } = require("./stats");
+const { statBump, isSuggestionBlacklisted } = require("./stats");
 
 // ══════════════════════════════════════════════════════════════════════
 // 补全缓存 — 相同上下文 5 分钟内秒回，key = 模型+prefix尾+suffix头
@@ -107,14 +108,27 @@ function cacheSet(key, text, meta = null) {
   }
 }
 
+function trimAddedAutoCloser(text, addedCloser) {
+  if (!addedCloser || !text) return text;
+  if (!text.includes("\n") && text.endsWith(addedCloser)) {
+    const trimmed = text.slice(0, -addedCloser.length);
+    return trimmed;
+  }
+  return text;
+}
+
 function matchFastEntry(entry, linePrefix, suffixHead, model, uri, line) {
   if (typeof entry.linePrefix !== "string") return null;
-  if (entry.model !== model || entry.uri !== uri || entry.line !== line || entry.suffixHead !== suffixHead) {
+  if (entry.model !== model || entry.uri !== uri || entry.line !== line) {
     return null;
   }
+  const sufCompat = isAutoCloseCompatibleSuffix(entry.suffixHead, suffixHead);
+  if (!sufCompat.ok) return null;
+
   if (entry.linePrefix === linePrefix) {
-    if (entry.text && entry.text.trim().length > 0) {
-      return { text: entry.text, isExactLine: true };
+    const outExact = trimAddedAutoCloser(entry.text, sufCompat.addedCloser);
+    if (outExact && outExact.trim().length > 0) {
+      return { text: outExact, isExactLine: true };
     }
     return null;
   }
@@ -124,8 +138,8 @@ function matchFastEntry(entry, linePrefix, suffixHead, model, uri, line) {
   const typedExtra = linePrefix.slice(entry.linePrefix.length);
   if (typedExtra.length < 1 || typedExtra.length > 40) return null;
   if (!entry.text.startsWith(typedExtra)) return null;
-  const remainder = entry.text.slice(typedExtra.length);
-  if (remainder.trim().length === 0) return null;
+  const remainder = trimAddedAutoCloser(entry.text.slice(typedExtra.length), sufCompat.addedCloser);
+  if (!remainder || remainder.trim().length === 0) return null;
   return { text: remainder, isExactLine: false };
 }
 
@@ -212,9 +226,11 @@ function cacheGetSliding(query) {
       continue;
     }
     if (typeof entry.linePrefix !== "string") continue;
-    if (entry.model !== model || entry.uri !== uri || entry.line !== line || entry.suffixHead !== suffixHead) {
+    if (entry.model !== model || entry.uri !== uri || entry.line !== line) {
       continue;
     }
+    const sufCompat = isAutoCloseCompatibleSuffix(entry.suffixHead, suffixHead);
+    if (!sufCompat.ok) continue;
     if (multiLineTag !== undefined && entry.multiLineTag !== multiLineTag) continue;
     if (apiBase !== undefined && entry.apiBase !== apiBase) continue;
     if (linePrefix.length <= entry.linePrefix.length || !linePrefix.startsWith(entry.linePrefix)) {
@@ -223,8 +239,8 @@ function cacheGetSliding(query) {
     const typedExtra = linePrefix.slice(entry.linePrefix.length);
     if (typedExtra.length < 1 || typedExtra.length > 40) continue;
     if (!entry.text.startsWith(typedExtra)) continue;
-    const remainder = entry.text.slice(typedExtra.length);
-    if (remainder.trim().length === 0) continue;
+    const remainder = trimAddedAutoCloser(entry.text.slice(typedExtra.length), sufCompat.addedCloser);
+    if (!remainder || remainder.trim().length === 0) continue;
 
     state.cache.delete(key);
     state.cache.set(key, entry);
@@ -238,11 +254,20 @@ const RECENT_MAX = 8;
 const HISTORY_TTL = 15000; // 15s — survives widget flicker + IME pause
 
 function rememberSuggestion(sug) {
-  // Dedup: same text at same position → just update timestamp
+  if (!sug || !sug.text) return;
+  // Dedup: same text at same position & prefix → just update timestamp
   const history = state.recentSuggestions;
   const last = history[history.length - 1];
-  if (last && last.text === sug.text && last.uri === sug.uri && last.line === sug.line) {
+  if (
+    last &&
+    last.text === sug.text &&
+    last.uri === sug.uri &&
+    last.line === sug.line &&
+    last.character === sug.character &&
+    last.linePrefix === sug.linePrefix
+  ) {
     last.ts = Date.now();
+    if (sug.suffixHead !== undefined) last.suffixHead = sug.suffixHead;
     return;
   }
   history.push({
@@ -250,6 +275,9 @@ function rememberSuggestion(sug) {
     uri: sug.uri,
     line: sug.line,
     character: sug.character,
+    linePrefix: typeof sug.linePrefix === "string" ? sug.linePrefix : undefined,
+    suffixHead: typeof sug.suffixHead === "string" ? sug.suffixHead : undefined,
+    version: typeof sug.version === "number" ? sug.version : undefined,
     ts: Date.now(),
   });
   const cutoff = Date.now() - HISTORY_TTL;
@@ -257,20 +285,36 @@ function rememberSuggestion(sug) {
   if (state.recentSuggestions.length > RECENT_MAX) state.recentSuggestions.shift();
 }
 
-function recoverSuggestion(uri, pos) {
+function recoverSuggestion(uri, pos, document = null) {
   const history = state.recentSuggestions;
+  const curLineText = document ? safeLineAt(document, pos.line).text : null;
+  const curLinePrefix = curLineText !== null ? curLineText.slice(0, pos.character) : "";
   for (let i = history.length - 1; i >= 0; i--) {
     const s = history[i];
     if (Date.now() - s.ts > HISTORY_TTL) continue;
     if (s.uri !== uri || s.line !== pos.line || s.character > pos.character) continue;
-    return { text: s.text, uri: s.uri, line: s.line, character: s.character };
+    if (curLineText !== null && typeof s.linePrefix === "string") {
+      // Prevent dirty prefix cross-talk when earlier tokens on the same line were edited
+      if (curLineText.slice(0, s.character) !== s.linePrefix) continue;
+    }
+    if (isSuggestionBlacklisted(uri, pos.line, curLinePrefix, s.text)) {
+      continue;
+    }
+    return {
+      text: s.text,
+      uri: s.uri,
+      line: s.line,
+      character: s.character,
+      linePrefix: s.linePrefix,
+      suffixHead: s.suffixHead,
+    };
   }
   return null;
 }
 
 let _nextCoalescerId = 0;
 
-function unpackCoalesceArgs(modelOrOpts, uri, line, linePrefix, suffixHead, cancelFn) {
+function unpackCoalesceArgs(modelOrOpts, uri, line, linePrefix, suffixHead, cancelFn, extraOpts) {
   if (modelOrOpts && typeof modelOrOpts === "object") {
     return {
       model: String(modelOrOpts.model || ""),
@@ -279,6 +323,7 @@ function unpackCoalesceArgs(modelOrOpts, uri, line, linePrefix, suffixHead, canc
       linePrefix: typeof modelOrOpts.linePrefix === "string" ? modelOrOpts.linePrefix : "",
       suffixHead: String(modelOrOpts.suffixHead || ""),
       cancelFn: typeof modelOrOpts.cancelFn === "function" ? modelOrOpts.cancelFn : () => {},
+      speculative: Boolean(modelOrOpts.speculative),
     };
   }
   return {
@@ -288,6 +333,7 @@ function unpackCoalesceArgs(modelOrOpts, uri, line, linePrefix, suffixHead, canc
     linePrefix: typeof linePrefix === "string" ? linePrefix : "",
     suffixHead: String(suffixHead || ""),
     cancelFn: typeof cancelFn === "function" ? cancelFn : () => {},
+    speculative: Boolean(extraOpts && extraOpts.speculative),
   };
 }
 
@@ -296,9 +342,11 @@ function isSlotCompatible(slot, q) {
   if (
     slot.model !== q.model ||
     slot.uri !== q.uri ||
-    slot.line !== q.line ||
-    slot.suffixHead !== q.suffixHead
+    slot.line !== q.line
   ) {
+    return false;
+  }
+  if (!isAutoCloseCompatibleSuffix(slot.suffixHead, q.suffixHead).ok) {
     return false;
   }
   if (!q.linePrefix.startsWith(slot.linePrefix)) return false;
@@ -316,6 +364,9 @@ function terminateCoalescerSlot(slot) {
   if (state.coalescerSlot && state.coalescerSlot.id === slot.id) {
     state.coalescerSlot = null;
   }
+  if (state.speculativeCoalescerSlot && state.speculativeCoalescerSlot.id === slot.id) {
+    state.speculativeCoalescerSlot = null;
+  }
   if (slot.completed) return;
   slot.completed = true;
   if (typeof slot._resolve === "function") {
@@ -327,14 +378,15 @@ function terminateCoalescerSlot(slot) {
 }
 
 /**
- * Coalesces compatible rapid-keystroke autocomplete requests onto a single
- * in-flight HTTP stream with a short orphan grace period before cancellation.
+ * Dual-slot in-flight coalescer (`interactiveSlot` + `speculativeSlot`) so chainedTab
+ * on line N never prematurely kills a speculative next-line prefetch on line N+1.
  */
 class InFlightCompletionCoalescer {
-  register(model, uri, line, linePrefix, suffixHead, cancelFn) {
-    const q = unpackCoalesceArgs(model, uri, line, linePrefix, suffixHead, cancelFn);
-    if (state.coalescerSlot) {
-      terminateCoalescerSlot(state.coalescerSlot);
+  register(model, uri, line, linePrefix, suffixHead, cancelFn, extraOpts) {
+    const q = unpackCoalesceArgs(model, uri, line, linePrefix, suffixHead, cancelFn, extraOpts);
+    const slotField = q.speculative ? "speculativeCoalescerSlot" : "coalescerSlot";
+    if (state[slotField]) {
+      terminateCoalescerSlot(state[slotField]);
     }
     let resolveFn = null;
     const promise = new Promise((resolve) => {
@@ -342,6 +394,7 @@ class InFlightCompletionCoalescer {
     });
     const slot = {
       id: ++_nextCoalescerId,
+      speculative: q.speculative,
       model: q.model,
       uri: q.uri,
       line: q.line,
@@ -366,6 +419,9 @@ class InFlightCompletionCoalescer {
         if (state.coalescerSlot && state.coalescerSlot.id === slot.id) {
           state.coalescerSlot = null;
         }
+        if (state.speculativeCoalescerSlot && state.speculativeCoalescerSlot.id === slot.id) {
+          state.speculativeCoalescerSlot = null;
+        }
         slot._resolve(result === undefined ? null : result);
         return true;
       },
@@ -376,19 +432,27 @@ class InFlightCompletionCoalescer {
         terminateCoalescerSlot(slot);
       },
     };
-    state.coalescerSlot = slot;
+    state[slotField] = slot;
     return slot;
   }
 
   hasCompatibleInFlight(model, uri, line, linePrefix, suffixHead) {
     const q = unpackCoalesceArgs(model, uri, line, linePrefix, suffixHead);
-    return isSlotCompatible(state.coalescerSlot, q);
+    return (
+      isSlotCompatible(state.coalescerSlot, q) ||
+      isSlotCompatible(state.speculativeCoalescerSlot, q)
+    );
   }
 
   tryAdopt(model, uri, line, linePrefix, suffixHead) {
     const q = unpackCoalesceArgs(model, uri, line, linePrefix, suffixHead);
-    const slot = state.coalescerSlot;
-    if (!isSlotCompatible(slot, q)) return null;
+    let slot = null;
+    if (isSlotCompatible(state.coalescerSlot, q)) {
+      slot = state.coalescerSlot;
+    } else if (isSlotCompatible(state.speculativeCoalescerSlot, q)) {
+      slot = state.speculativeCoalescerSlot;
+    }
+    if (!slot) return null;
 
     slot.graceToken++;
     if (slot.graceTimer) {
@@ -397,6 +461,7 @@ class InFlightCompletionCoalescer {
     }
     slot.waiters++;
     const extraTyped = q.linePrefix.slice(slot.linePrefix.length);
+    const sufCompat = isAutoCloseCompatibleSuffix(slot.suffixHead, q.suffixHead);
     const graceMs = DEFAULT_COALESCE_GRACE_MS;
     let detached = false;
     const cancelAdopt = () => {
@@ -408,7 +473,10 @@ class InFlightCompletionCoalescer {
       }
     };
     return {
-      promise: slot.promise,
+      slot,
+      promise: slot.promise.then((val) =>
+        typeof val === "string" ? trimAddedAutoCloser(val, sufCompat.addedCloser) : val
+      ),
       cancelAdopt,
       extraTyped,
     };
@@ -453,6 +521,9 @@ class InFlightCompletionCoalescer {
   clear() {
     if (state.coalescerSlot) {
       terminateCoalescerSlot(state.coalescerSlot);
+    }
+    if (state.speculativeCoalescerSlot) {
+      terminateCoalescerSlot(state.speculativeCoalescerSlot);
     }
   }
 }

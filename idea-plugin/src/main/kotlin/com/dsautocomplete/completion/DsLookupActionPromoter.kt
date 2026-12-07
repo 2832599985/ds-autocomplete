@@ -1,5 +1,7 @@
 package com.dsautocomplete.completion
 
+import com.dsautocomplete.actions.DsAcceptNesTabAction
+import com.dsautocomplete.actions.DsDismissNesEscapeAction
 import com.dsautocomplete.settings.DsSettingsService
 import com.intellij.codeInsight.inline.completion.InlineCompletionEvent
 import com.intellij.codeInsight.inline.completion.InlineCompletionRequest
@@ -23,8 +25,8 @@ import com.intellij.psi.impl.source.tree.injected.InjectedLanguageEditorUtil
 import java.util.concurrent.CancellationException
 
 /**
- * Custom inline-completion trigger emitted right after the user accepts a native IDE Lookup item,
- * allowing DeepSeek to seamlessly continue completing the remainder of the statement.
+ * Custom inline-completion trigger emitted right after the user accepts a native IDE Lookup item
+ * or partial word, allowing DeepSeek to seamlessly continue completing the remainder of the statement.
  */
 class DsPostLookupInlineEvent(
     val editor: Editor,
@@ -79,29 +81,63 @@ object DsIdeCompletionConflictDetector {
 }
 
 /**
- * Resolves the `Tab` key collision between IntelliJ Platform's built-in `InlineCompletionActionsPromoter`
- * and IntelliJ's native Java syntax Lookup popup / Live Templates (`sout`, `psvm`, `fori`, parameter hints).
- *
- * When a [DsInlineCompletionProvider] session is active and `preferIdeLookupOnTab` is enabled, any
- * competing [ChooseItemAction], [NextVariableAction], or enabled [ExpandLiveTemplateByTabAction]
- * suppresses [InsertInlineCompletionAction] so `Tab` executes IDEA's native action first.
+ * Coordinates `Tab` and `Esc` priority cleanly across:
+ * 1. IntelliJ's native Lookup popup & Live Templates (`sout`, `psvm`, `fori`, parameter hints)
+ * 2. Active in-place [DsNesService] Red/Green Diff / Tab-to-Jump / Cross-File Portal (`DsAcceptNesTabAction` / `DsDismissNesEscapeAction`)
+ * 3. Native [InsertInlineCompletionAction] ghost-text acceptance
  */
 class DsLookupActionPromoter : ActionPromoter {
+    override fun promote(actions: List<AnAction>, context: DataContext): List<AnAction> {
+        val editor = CommonDataKeys.EDITOR.getData(context) ?: return emptyList()
+        if (editor.isDisposed || !DsNesService.hasActiveNesForEditor(editor)) return emptyList()
+
+        val nesTab = actions.filterIsInstance<DsAcceptNesTabAction>()
+        val nesEsc = actions.filterIsInstance<DsDismissNesEscapeAction>()
+        if (nesTab.isEmpty() && nesEsc.isEmpty()) return emptyList()
+
+        val stateCheck = runReadActionBlocking {
+            if (editor.isDisposed) return@runReadActionBlocking -1
+            if (editor.caretModel.caretCount > 1) return@runReadActionBlocking -1
+            if (DsIdeCompletionConflictDetector.isIdeLookupOrTemplateActive(editor)) return@runReadActionBlocking -1
+            val sel = editor.selectionModel
+            val isMultiLineSel = if (sel.hasSelection()) {
+                val doc = editor.document
+                val l1 = doc.getLineNumber(sel.selectionStart.coerceIn(0, doc.textLength))
+                val l2 = doc.getLineNumber(sel.selectionEnd.coerceIn(0, doc.textLength))
+                l1 != l2
+            } else {
+                false
+            }
+            if (isMultiLineSel) 1 else 0
+        }
+        if (stateCheck < 0) return emptyList()
+        if (stateCheck == 1) {
+            if (nesTab.isNotEmpty()) {
+                DsNesService.clearActiveNes()
+                return emptyList()
+            }
+            return nesEsc
+        }
+
+        return nesTab + nesEsc
+    }
+
     override fun suppress(actions: List<AnAction>, context: DataContext): List<AnAction> {
         val settings = DsSettingsService.getInstanceOrNull()?.state ?: return emptyList()
-        if (!settings.preferIdeLookupOnTab) return emptyList()
-
         val editor = CommonDataKeys.EDITOR.getData(context) ?: return emptyList()
         if (editor.isDisposed) return emptyList()
 
+        val nesTabActions = actions.filterIsInstance<DsAcceptNesTabAction>()
         val topEditor = InjectedLanguageEditorUtil.getTopLevelEditor(editor)
         val session = (if (!topEditor.isDisposed) InlineCompletionSession.getOrNull(topEditor) else null)
             ?: InlineCompletionSession.getOrNull(editor)
-            ?: return emptyList()
-        if (session.provider !is DsInlineCompletionProvider) return emptyList()
+        val insertActions = if (settings.preferIdeLookupOnTab && session?.provider is DsInlineCompletionProvider) {
+            actions.filterIsInstance<InsertInlineCompletionAction>()
+        } else {
+            emptyList()
+        }
 
-        val insertActions = actions.filterIsInstance<InsertInlineCompletionAction>()
-        if (insertActions.isEmpty()) return emptyList()
+        if (insertActions.isEmpty() && nesTabActions.isEmpty()) return emptyList()
 
         val chooseItemActions = actions.filterIsInstance<ChooseItemAction>()
         val nextVarActions = actions.filterIsInstance<NextVariableAction>()
@@ -143,6 +179,6 @@ class DsLookupActionPromoter : ActionPromoter {
             expandTemplateActions.any { isActionHandlerEnabled(it) }
         }
 
-        return if (shouldSuppress) insertActions else emptyList()
+        return if (shouldSuppress) (insertActions + nesTabActions) else emptyList()
     }
 }

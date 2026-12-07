@@ -10,15 +10,15 @@ import java.util.concurrent.ExecutorService
 
 /**
  * Thread-safe credential helper backed by JetBrains [PasswordSafe], with fallback to
- * [DsSettingsState.apiKeyFallback] and the `DS_AUTOCOMPLETE_API_KEY` environment variable.
- *
- * Reads avoid blocking the EDT once warmed up; callers on background threads lazily populate
- * the in-memory cache from [PasswordSafe] when not yet initialized.
+ * [DsSettingsState.apiKeyFallback] and the `DS_AUTOCOMPLETE_API_KEY` environment variable,
+ * plus optional independent `nesApiKey` for Phase 4 Dual-Track Next-Edit routing.
  */
 object DsCredentialStore {
     const val ENV_VAR_NAME = "DS_AUTOCOMPLETE_API_KEY"
+    const val NES_ENV_VAR_NAME = "DS_AUTOCOMPLETE_NES_API_KEY"
     private const val SERVICE_SUBSYSTEM = "DsAutocomplete"
     private const val ACCOUNT_KEY = "apiKey"
+    private const val NES_ACCOUNT_KEY = "nesApiKey"
 
     private val lock = Any()
     private val writeExecutor: ExecutorService =
@@ -30,8 +30,15 @@ object DsCredentialStore {
     @Volatile
     private var cachedSafeKey: String? = null
 
+    @Volatile
+    private var cachedNesSafeKey: String? = null
+
     private val credentialAttributes: CredentialAttributes by lazy {
         CredentialAttributes(generateServiceName(SERVICE_SUBSYSTEM, ACCOUNT_KEY))
+    }
+
+    private val nesCredentialAttributes: CredentialAttributes by lazy {
+        CredentialAttributes(generateServiceName(SERVICE_SUBSYSTEM, NES_ACCOUNT_KEY))
     }
 
     fun warmUpAsync(onLoaded: (() -> Unit)? = null) {
@@ -49,10 +56,8 @@ object DsCredentialStore {
 
     fun getCachedSafeKey(): String? = cachedSafeKey
 
-    /**
-     * Resolves the active API key synchronously from [PasswordSafe] (when off-EDT), then
-     * falls back to [fallbackSetting] and finally `DS_AUTOCOMPLETE_API_KEY`.
-     */
+    fun getCachedNesSafeKey(): String? = cachedNesSafeKey
+
     fun resolveApiKey(fallbackSetting: String? = null): String {
         if (!cacheLoaded && ApplicationManager.getApplication() != null) {
             loadFromPasswordSafe()
@@ -60,10 +65,6 @@ object DsCredentialStore {
         return selectEffectiveKey(cachedSafeKey, fallbackSetting)
     }
 
-    /**
-     * Non-blocking key lookup safe to call from the EDT: never blocks on [PasswordSafe] if the
-     * cache has not been warmed yet, triggering async warm-up instead and falling back cleanly.
-     */
     fun resolveApiKeySafe(fallbackSetting: String? = null): String {
         val app = ApplicationManager.getApplication()
         if (app != null && !cacheLoaded) {
@@ -76,23 +77,54 @@ object DsCredentialStore {
         return selectEffectiveKey(cachedSafeKey, fallbackSetting)
     }
 
+    fun resolveNesApiKey(nesFallbackSetting: String? = null, primaryFallbackSetting: String? = null): String {
+        if (!cacheLoaded && ApplicationManager.getApplication() != null) {
+            loadFromPasswordSafe()
+        }
+        return selectEffectiveNesKey(cachedNesSafeKey, nesFallbackSetting, primaryFallbackSetting)
+    }
+
+    fun resolveNesApiKeySafe(nesFallbackSetting: String? = null, primaryFallbackSetting: String? = null): String {
+        val app = ApplicationManager.getApplication()
+        if (app != null && !cacheLoaded) {
+            if (app.isDispatchThread) {
+                warmUpAsync()
+            } else {
+                loadFromPasswordSafe()
+            }
+        }
+        return selectEffectiveNesKey(cachedNesSafeKey, nesFallbackSetting, primaryFallbackSetting)
+    }
+
     fun saveApiKey(rawKey: String) {
         val trimmed = rawKey.trim()
         synchronized(lock) {
             cachedSafeKey = trimmed
             cacheLoaded = true
         }
+        persistToSafe(credentialAttributes, ACCOUNT_KEY, trimmed)
+    }
+
+    fun saveNesApiKey(rawKey: String) {
+        val trimmed = rawKey.trim()
+        synchronized(lock) {
+            cachedNesSafeKey = trimmed
+            cacheLoaded = true
+        }
+        persistToSafe(nesCredentialAttributes, NES_ACCOUNT_KEY, trimmed)
+    }
+
+    private fun persistToSafe(attrs: CredentialAttributes, account: String, trimmed: String) {
         val app = ApplicationManager.getApplication() ?: return
         val writeTask = Runnable {
             try {
                 val safe = PasswordSafe.instance
                 if (trimmed.isEmpty()) {
-                    safe.set(credentialAttributes, null)
+                    safe.set(attrs, null)
                 } else {
-                    safe.set(credentialAttributes, Credentials(ACCOUNT_KEY, trimmed))
+                    safe.set(attrs, Credentials(account, trimmed))
                 }
             } catch (_: Throwable) {
-                // Keep in-memory cache even if credential backend is temporarily unavailable.
             }
         }
         if (app.isDispatchThread) {
@@ -110,12 +142,18 @@ object DsCredentialStore {
     private fun loadFromPasswordSafe() {
         synchronized(lock) {
             if (cacheLoaded) return
-            val loaded = try {
+            val loadedPrimary = try {
                 PasswordSafe.instance.getPassword(credentialAttributes)?.trim().orEmpty()
             } catch (_: Throwable) {
                 ""
             }
-            cachedSafeKey = loaded
+            val loadedNes = try {
+                PasswordSafe.instance.getPassword(nesCredentialAttributes)?.trim().orEmpty()
+            } catch (_: Throwable) {
+                ""
+            }
+            cachedSafeKey = loadedPrimary
+            cachedNesSafeKey = loadedNes
             cacheLoaded = true
         }
     }
@@ -131,5 +169,25 @@ object DsCredentialStore {
         if (fallback.isNotEmpty()) return fallback
 
         return System.getenv(ENV_VAR_NAME)?.trim().orEmpty()
+    }
+
+    private fun selectEffectiveNesKey(
+        nesSafeKey: String?,
+        nesFallbackSetting: String?,
+        primaryFallbackSetting: String?,
+    ): String {
+        val fromNesSafe = nesSafeKey?.trim().orEmpty()
+        if (fromNesSafe.isNotEmpty()) return fromNesSafe
+
+        val nesFallback = (nesFallbackSetting
+            ?: DsSettingsService.getInstanceOrNull()?.state?.nesApiKeyFallback)
+            ?.trim()
+            .orEmpty()
+        if (nesFallback.isNotEmpty()) return nesFallback
+
+        val fromNesEnv = System.getenv(NES_ENV_VAR_NAME)?.trim().orEmpty()
+        if (fromNesEnv.isNotEmpty()) return fromNesEnv
+
+        return selectEffectiveKey(cachedSafeKey, primaryFallbackSetting)
     }
 }

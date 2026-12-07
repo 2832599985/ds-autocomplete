@@ -1848,23 +1848,25 @@ test("Suite 4: State Machine & Editor UX", "S4-09", "acceptWord/acceptLine witho
   ]);
 });
 
-test("Suite 4: State Machine & Editor UX", "S4-10", "selectedCompletionInfo: shrink returns null, full returns [], mismatch falls through", async () => {
+test("Suite 4: State Machine & Editor UX", "S4-10", "selectedCompletionInfo: debounced live lookahead splices continuation, full returns [], mismatch falls through", async () => {
   await clearProviderState();
   resetSettings();
   resetServer();
-  enqueueHandlers(makeSSEHandler(["fallback_val"]));
+  enqueueHandlers(makeSSEHandler(["(a, b)"]), makeSSEHandler(["fallback_val"]));
 
   const doc = new FakeDocument("x = com");
   const range = new Range(new Position(0, 4), new Position(0, 7));
 
-  const shrinkRes = await capturedProvider.provideInlineCompletionItems(
+  const lookaheadRes = await capturedProvider.provideInlineCompletionItems(
     doc,
     new Position(0, 7),
-    { triggerKind: 0, selectedCompletionInfo: { text: "compute(a)", range } },
+    { triggerKind: 0, selectedCompletionInfo: { text: "compute", range } },
     makeCancelToken()
   );
-  assert.strictEqual(shrinkRes, null);
-  assert.strictEqual(serverRequests.length, 0);
+  assert(Array.isArray(lookaheadRes) && lookaheadRes.length === 1);
+  assert.strictEqual(lookaheadRes[0].insertText, "compute(a, b)");
+  assert.strictEqual(lookaheadRes[0].range, range);
+  assert.strictEqual(serverRequests.length, 1);
 
   const fullDoc = new FakeDocument("x = compute(a)");
   const fullRes = await capturedProvider.provideInlineCompletionItems(
@@ -1874,7 +1876,7 @@ test("Suite 4: State Machine & Editor UX", "S4-10", "selectedCompletionInfo: shr
     makeCancelToken()
   );
   assert.deepStrictEqual(fullRes, []);
-  assert.strictEqual(serverRequests.length, 0);
+  assert.strictEqual(serverRequests.length, 1);
 
   const divDoc = new FakeDocument("x = other");
   const divRes = await capturedProvider.provideInlineCompletionItems(
@@ -1883,7 +1885,7 @@ test("Suite 4: State Machine & Editor UX", "S4-10", "selectedCompletionInfo: shr
     { triggerKind: 0, selectedCompletionInfo: { text: "compute(a)", range: new Range(new Position(0, 4), new Position(0, 9)) } },
     makeCancelToken()
   );
-  assert.strictEqual(serverRequests.length, 1);
+  assert.strictEqual(serverRequests.length, 2);
   assert.strictEqual(divRes[0].insertText, "fallback_val");
 });
 

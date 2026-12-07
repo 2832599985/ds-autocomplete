@@ -2,6 +2,7 @@ package com.dsautocomplete.ui
 
 import com.dsautocomplete.core.model.CompletionLengthMode
 import com.dsautocomplete.core.model.DsConstants
+import com.dsautocomplete.core.model.SuggestInCommentsMode
 import com.dsautocomplete.core.model.ThinkingLevel
 import com.dsautocomplete.core.transport.RemoteModelInfo
 import com.dsautocomplete.settings.DsCredentialStore
@@ -13,6 +14,7 @@ import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.DataContext
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.progress.Task
@@ -23,6 +25,7 @@ import com.intellij.openapi.ui.popup.ListPopup
 import com.intellij.openapi.ui.popup.ListSeparator
 import com.intellij.openapi.ui.popup.PopupStep
 import com.intellij.openapi.ui.popup.util.BaseListPopupStep
+import com.intellij.psi.PsiDocumentManager
 import com.intellij.ui.awt.RelativePoint
 import java.awt.Component
 import java.awt.Point
@@ -40,6 +43,11 @@ object DsControlCenter {
         val text: String,
         val separatorTitle: String? = null,
         val action: () -> Unit,
+    )
+
+    private data class SnoozePickItem(
+        val minutes: Int,
+        val label: String,
     )
 
     private data class RemoteModelPickItem(
@@ -69,9 +77,19 @@ object DsControlCenter {
         editor: Editor? = null,
         component: Component? = null,
     ) {
-        val popup = createControlCenterPopup(project)
+        val popup = createControlCenterPopup(project, editor)
+        showPopupAtBestLocation(popup, project, dataContext, editor, component)
+    }
+
+    private fun showPopupAtBestLocation(
+        popup: ListPopup,
+        project: Project?,
+        dataContext: DataContext? = null,
+        editor: Editor? = null,
+        component: Component? = null,
+    ) {
         when {
-            editor != null -> popup.showInBestPositionFor(editor)
+            editor != null && !editor.isDisposed -> popup.showInBestPositionFor(editor)
             dataContext != null -> popup.showInBestPositionFor(dataContext)
             component is JComponent -> {
                 val prefHeight = popup.content.preferredSize.height.coerceAtLeast(240)
@@ -83,12 +101,16 @@ object DsControlCenter {
         }
     }
 
-    fun createControlCenterPopup(project: Project?): ListPopup {
+    fun createControlCenterPopup(project: Project?, explicitEditor: Editor? = null): ListPopup {
         val settings = DsSettingsService.getInstance().state
         val runtime = DsRuntimeService.getInstance()
         val curLengthMode = settings.effectiveCompletionLengthMode()
         val curThink = settings.effectiveThinkingLevel()
         val curModel = settings.effectiveModel()
+        val curSuggestInComments = settings.effectiveSuggestInCommentsMode()
+        val snoozeRemMs = runtime.snoozeRemainingMs()
+        val activeLang = resolveActiveLanguageId(project, explicitEditor)
+        val activeLangDisabled = activeLang.isNotEmpty() && settings.isLanguageDisabled(activeLang)
 
         val items = mutableListOf<ControlItem>()
 
@@ -100,12 +122,74 @@ object DsControlCenter {
         )
         items.add(
             ControlItem(
+                text = if (snoozeRemMs > 0L) {
+                    val mins = ((snoozeRemMs + 59_999L) / 60_000L).coerceAtLeast(1L)
+                    "取消限时静音 (剩余约 ${mins} 分钟)"
+                } else {
+                    "限时静音自动补全 (Snooze: 1m / 5m / 15m / 30m / 1h / 3h)..."
+                },
+                action = {
+                    if (snoozeRemMs > 0L) {
+                        applySnoozeMinutes(project, 0)
+                    } else {
+                        showSnoozePopup(project, editor = explicitEditor)
+                    }
+                },
+            ),
+        )
+        if (activeLang.isNotEmpty()) {
+            items.add(
+                ControlItem(
+                    text = if (activeLangDisabled) {
+                        "启用当前语言 ($activeLang) 自动补全"
+                    } else {
+                        "禁用当前语言 ($activeLang) 自动补全"
+                    },
+                    action = { toggleCurrentLanguage(project, explicitEditor) },
+                ),
+            )
+        }
+        items.add(
+            ControlItem(
                 text = if (settings.preferIdeLookupOnTab) {
                     "Tab 优先级: 让出给 IDEA 语法联想 [当前]"
                 } else {
                     "Tab 优先级: 优先采纳 AI 补全 [当前]"
                 },
                 action = { togglePreferIdeLookupOnTab(project) },
+            ),
+        )
+
+        // Quick Cursor-parity feature toggles
+        items.add(
+            ControlItem(
+                text = "写注释时策略: ${curSuggestInComments.label}",
+                separatorTitle = "Cursor Tab 细节策略",
+                action = { cycleSuggestInComments(project) },
+            ),
+        )
+        items.add(
+            ControlItem(
+                text = "自动编辑预测 & Tab-to-Jump: ${if (settings.cursorPrediction) "已开启" else "已关闭"}",
+                action = { toggleCursorPrediction(project) },
+            ),
+        )
+        items.add(
+            ControlItem(
+                text = "Tab-to-Import 自动导包: ${if (settings.autoImport) "已开启" else "已关闭"}",
+                action = { toggleAutoImport(project) },
+            ),
+        )
+        items.add(
+            ControlItem(
+                text = "幽灵文语法高亮渲染: ${if (settings.syntaxHighlightGhostText) "已开启" else "已关闭"}",
+                action = { toggleSyntaxHighlightGhostText(project) },
+            ),
+        )
+        items.add(
+            ControlItem(
+                text = "过滤纯空白补全建议: ${if (settings.filterWhitespaceOnly) "已开启" else "已关闭"}",
+                action = { toggleFilterWhitespaceOnly(project) },
             ),
         )
 
@@ -184,14 +268,10 @@ object DsControlCenter {
 
         val step = object : BaseListPopupStep<ControlItem>("DS Autocomplete 控制中心", items) {
             override fun getTextFor(value: ControlItem): String = value.text
-
             override fun getIconFor(value: ControlItem): Icon? = null
-
             override fun getSeparatorAbove(value: ControlItem): ListSeparator? =
                 value.separatorTitle?.let { ListSeparator(it) }
-
             override fun isSpeedSearchEnabled(): Boolean = true
-
             override fun onChosen(selectedValue: ControlItem, finalChoice: Boolean): PopupStep<*>? {
                 return doFinalStep {
                     selectedValue.action()
@@ -200,6 +280,144 @@ object DsControlCenter {
         }
 
         return JBPopupFactory.getInstance().createListPopup(step)
+    }
+
+    fun showSnoozePopup(
+        project: Project?,
+        dataContext: DataContext? = null,
+        editor: Editor? = null,
+    ) {
+        val runtime = DsRuntimeService.getInstance()
+        val remMs = runtime.snoozeRemainingMs()
+        val options = mutableListOf<SnoozePickItem>()
+        if (remMs > 0L) {
+            val mins = ((remMs + 59_999L) / 60_000L).coerceAtLeast(1L)
+            options.add(SnoozePickItem(0, "立即取消静音并恢复自动补全 (剩余约 ${mins} 分钟)"))
+        }
+        options.addAll(
+            listOf(
+                SnoozePickItem(1, "静音 1 分钟 (1m) - 短暂手写思考，到期自动恢复"),
+                SnoozePickItem(5, "静音 5 分钟 (5m) - 5 分钟后自动恢复"),
+                SnoozePickItem(15, "静音 15 分钟 (15m) - 录屏 / 演示常用档位"),
+                SnoozePickItem(30, "静音 30 分钟 (30m) - 结对编程常用档位"),
+                SnoozePickItem(60, "静音 1 小时 (1h) - 深度手写编码"),
+                SnoozePickItem(180, "静音 3 小时 (3h) - 长时段静音"),
+            ),
+        )
+        val step = object : BaseListPopupStep<SnoozePickItem>("选择限时静音时长 (Snooze)", options) {
+            override fun getTextFor(value: SnoozePickItem): String = value.label
+            override fun getIconFor(value: SnoozePickItem): Icon? = null
+            override fun onChosen(selectedValue: SnoozePickItem, finalChoice: Boolean): PopupStep<*>? {
+                return doFinalStep {
+                    applySnoozeMinutes(project, selectedValue.minutes)
+                }
+            }
+        }
+        val popup = JBPopupFactory.getInstance().createListPopup(step)
+        showPopupAtBestLocation(popup, project, dataContext, editor)
+    }
+
+    fun applySnoozeMinutes(project: Project?, minutes: Int) {
+        val runtime = DsRuntimeService.getInstance()
+        if (minutes <= 0) {
+            runtime.setSnooze(0L)
+            DsEditorSupport.notify(project, "已取消限时静音并恢复自动补全")
+        } else {
+            runtime.setSnooze(minutes * 60_000L)
+            DsEditorSupport.notify(project, "行内代码自动补全已限时静音 $minutes 分钟（到期自动恢复）")
+        }
+    }
+
+    fun toggleCurrentLanguage(project: Project?, explicitEditor: Editor? = null) {
+        val lang = resolveActiveLanguageId(project, explicitEditor)
+        if (lang.isEmpty()) {
+            DsEditorSupport.notify(project, "当前无活动代码编辑器，无法切换语言开关")
+            return
+        }
+        val state = DsSettingsService.getInstance().state
+        val nowDisabled = state.toggleLanguageDisabled(lang)
+        val runtime = DsRuntimeService.getInstance()
+        runtime.clearActiveSuggestions()
+        runtime.notifyStatusChanged()
+        DsEditorSupport.notify(
+            project,
+            if (nowDisabled) "已对当前语言 ($lang) 禁用自动补全" else "已对当前语言 ($lang) 重新启用自动补全",
+        )
+    }
+
+    private fun resolveActiveLanguageId(project: Project?, explicitEditor: Editor?): String {
+        val editor = explicitEditor?.takeIf { !it.isDisposed }
+            ?: project?.takeIf { !it.isDisposed }?.let {
+                try {
+                    FileEditorManager.getInstance(it).selectedTextEditor
+                } catch (_: Throwable) {
+                    null
+                }
+            }?.takeIf { !it.isDisposed }
+            ?: return ""
+        val vf = DsEditorSupport.resolveFile(editor)
+        val psiFile = project?.takeIf { !it.isDisposed }?.let { proj ->
+            try {
+                PsiDocumentManager.getInstance(proj).getCachedPsiFile(editor.document)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        return DsEditorSupport.resolveLanguageId(psiFile, vf)
+    }
+
+    private fun cycleSuggestInComments(project: Project?) {
+        val state = DsSettingsService.getInstance().state
+        val entries = SuggestInCommentsMode.entries
+        val cur = state.effectiveSuggestInCommentsMode()
+        val next = entries[(entries.indexOf(cur) + 1) % entries.size]
+        state.suggestInComments = next.value
+        val runtime = DsRuntimeService.getInstance()
+        runtime.clearActiveSuggestions()
+        runtime.notifyStatusChanged()
+        DsEditorSupport.notify(project, "写注释时策略已切换为: ${next.label}")
+    }
+
+    private fun toggleCursorPrediction(project: Project?) {
+        val state = DsSettingsService.getInstance().state
+        state.cursorPrediction = !state.cursorPrediction
+        val runtime = DsRuntimeService.getInstance()
+        runtime.clearActiveSuggestions()
+        runtime.notifyStatusChanged()
+        DsEditorSupport.notify(
+            project,
+            "自动编辑预测 & Tab-to-Jump: ${if (state.cursorPrediction) "已开启" else "已关闭"}",
+        )
+    }
+
+    private fun toggleAutoImport(project: Project?) {
+        val state = DsSettingsService.getInstance().state
+        state.autoImport = !state.autoImport
+        DsRuntimeService.getInstance().notifyStatusChanged()
+        DsEditorSupport.notify(
+            project,
+            "Tab-to-Import 自动导包: ${if (state.autoImport) "已开启" else "已关闭"}",
+        )
+    }
+
+    private fun toggleSyntaxHighlightGhostText(project: Project?) {
+        val state = DsSettingsService.getInstance().state
+        state.syntaxHighlightGhostText = !state.syntaxHighlightGhostText
+        DsRuntimeService.getInstance().notifyStatusChanged()
+        DsEditorSupport.notify(
+            project,
+            "幽灵文语法高亮渲染: ${if (state.syntaxHighlightGhostText) "已开启" else "已关闭"}",
+        )
+    }
+
+    private fun toggleFilterWhitespaceOnly(project: Project?) {
+        val state = DsSettingsService.getInstance().state
+        state.filterWhitespaceOnly = !state.filterWhitespaceOnly
+        DsRuntimeService.getInstance().notifyStatusChanged()
+        DsEditorSupport.notify(
+            project,
+            "过滤纯空白补全建议: ${if (state.filterWhitespaceOnly) "已开启" else "已关闭"}",
+        )
     }
 
     private fun formatRemoteModelOption(info: RemoteModelInfo, currentModel: String): RemoteModelPickItem {
@@ -218,7 +436,9 @@ object DsControlCenter {
         val state = DsSettingsService.getInstance().state
         val next = !state.enabled
         state.enabled = next
-        DsRuntimeService.getInstance().notifyStatusChanged()
+        val runtime = DsRuntimeService.getInstance()
+        runtime.clearActiveSuggestions()
+        runtime.notifyStatusChanged()
         DsEditorSupport.notify(
             project,
             if (next) "行内代码自动补全已恢复" else "行内代码自动补全已暂停（保留 AI 修改、注释与编辑预测）",
@@ -246,13 +466,17 @@ object DsControlCenter {
         if (!state.multiLine && mode != CompletionLengthMode.LINE) {
             state.multiLine = true
         }
-        DsRuntimeService.getInstance().notifyStatusChanged()
+        val runtime = DsRuntimeService.getInstance()
+        runtime.clearActiveSuggestions()
+        runtime.notifyStatusChanged()
         DsEditorSupport.notify(project, "补全长度策略已切换为: ${mode.label}")
     }
 
     fun applyThinkingLevel(project: Project?, level: ThinkingLevel) {
         DsSettingsService.getInstance().state.chatThinking = level.value
-        DsRuntimeService.getInstance().notifyStatusChanged()
+        val runtime = DsRuntimeService.getInstance()
+        runtime.clearActiveSuggestions()
+        runtime.notifyStatusChanged()
         DsEditorSupport.notify(project, "思考强度已切换为: ${level.label}")
     }
 
@@ -260,7 +484,9 @@ object DsControlCenter {
         val trimmed = modelValue.trim()
         if (trimmed.isEmpty()) return
         DsSettingsService.getInstance().state.model = trimmed
-        DsRuntimeService.getInstance().notifyStatusChanged()
+        val runtime = DsRuntimeService.getInstance()
+        runtime.clearActiveSuggestions()
+        runtime.notifyStatusChanged()
         val cleanHint = sanitizePlainText(displayHint).substringBefore(" [当前]").substringBefore(" - ").trim()
         DsEditorSupport.notify(project, "补全模型已切换为: ${cleanHint.ifEmpty { trimmed }}")
     }

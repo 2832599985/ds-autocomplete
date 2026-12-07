@@ -2,6 +2,8 @@ package com.dsautocomplete.settings
 
 import com.dsautocomplete.core.model.CompletionLengthMode
 import com.dsautocomplete.core.model.DsConstants
+import com.dsautocomplete.core.model.NesPromptFormat
+import com.dsautocomplete.core.model.SuggestInCommentsMode
 import com.dsautocomplete.core.model.ThinkingLevel
 import com.dsautocomplete.core.transport.RemoteModelInfo
 import com.dsautocomplete.core.transport.RequestChannel
@@ -13,6 +15,7 @@ import com.intellij.openapi.ui.ComboBox
 import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBPasswordField
+import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextField
 import com.intellij.util.concurrency.AppExecutorUtil
 import com.intellij.util.ui.JBUI
@@ -38,22 +41,41 @@ import javax.swing.event.DocumentListener
  * Uses clean plain-text Swing/GridBagLayout with zero emoji characters.
  */
 class DsSettingsConfigurable : SearchableConfigurable {
-    private var rootPanel: JPanel? = null
+    private var rootComponent: JComponent? = null
 
     private val enabledCheck = JBCheckBox("启用行内代码自动补全 (Ghost Text)")
     private val preferIdeLookupCheck = JBCheckBox("原生代码联想弹窗 / Live Template 激活时让出 Tab (优先 IDEA 语法补全)")
     private val multiLineCheck = JBCheckBox("启用多行代码补全")
-    private val commentToCodeCheck = JBCheckBox("注释转代码 (在注释下方触发 Chat 生成)")
+    private val commentToCodeCheck = JBCheckBox("注释转代码 (在注释下方空行触发 Chat 生成)")
+    private val filterWhitespaceCheck = JBCheckBox("过滤纯空白补全建议 (抑制无代码的空白/缩进抖动)")
+    private val syntaxHighlightGhostCheck = JBCheckBox("幽灵文语法高亮渲染 (按当前语言词法着色)")
+    private val progressiveStreamEmitCheck = JBCheckBox("启用多行补全渐进流式首行输出 (TTFT 时刻先行渲染首行幽灵文)")
+    private val cursorPredictionCheck = JBCheckBox("启用自动下一处编辑预测 & Tab-to-Jump / 跨文件传送门 (NES)")
+    private val autoImportCheck = JBCheckBox("启用 Tab-to-Import 确定性自动导包 (同一撤销事务原子写入)")
+    private val backspaceTriggerCheck = JBCheckBox("启用退格 (Backspace) 触发即时重写补全")
+    private val chainedTabCheck = JBCheckBox("启用连续 Tab (Chained Tab) 采纳后无缝续接下一处补全")
+    private val adaptiveSilenceGateCheck = JBCheckBox("启用自适应静默门控 (连续拒绝时退避防抖并抑制低置信度噪声)")
     private val javaPsiContextCheck = JBCheckBox("启用 Java PSI 类型上下文增强")
-    private val replacePartialWordCheck = JBCheckBox("补全时替换光标处残缺词缀")
+    private val replacePartialWordCheck = JBCheckBox("补全时去重光标前残缺词缀")
     private val skipInStringCheck = JBCheckBox("跳过字符串字面量内部补全")
+
+    private val contextIncludeClipboardCheck = JBCheckBox("上下文包含近期系统剪贴板短代码片段 (默认关闭 · 自动脱敏密钥)")
+    private val contextIncludeTerminalCheck = JBCheckBox("上下文包含近期终端失败报错信息 (默认关闭 · 自动脱敏密钥)")
+    private val contextIncludeGitDiffCheck = JBCheckBox("上下文包含当前工作区变更文件摘要 (默认关闭)")
 
     private val apiKeyField = JBPasswordField()
     private val apiBaseField = JBTextField()
     private val modelCombo = ComboBox<String>()
     private val fetchModelsBtn = JButton("拉取模型 (/v1/models)")
     private val lengthModeCombo = ComboBox(CompletionLengthMode.entries.toTypedArray())
+    private val suggestInCommentsCombo = ComboBox(SuggestInCommentsMode.entries.toTypedArray())
     private val thinkingCombo = ComboBox(ThinkingLevel.entries.toTypedArray())
+
+    // Phase 4: Dual-Track Independent Next-Edit (NES) overrides
+    private val nesModelField = JBTextField()
+    private val nesApiBaseField = JBTextField()
+    private val nesApiKeyField = JBPasswordField()
+    private val nesPromptFormatCombo = ComboBox(NesPromptFormat.entries.toTypedArray())
 
     private val maxTokensSpinner = JSpinner(SpinnerNumberModel(96, 16, 4096, 16))
     private val temperatureSpinner = JSpinner(SpinnerNumberModel(0.0, 0.0, 2.0, 0.1))
@@ -69,8 +91,10 @@ class DsSettingsConfigurable : SearchableConfigurable {
     private val actionStatusLabel = JBLabel("")
 
     private val apiKeyModifiedByUser = AtomicBoolean(false)
+    private val nesApiKeyModifiedByUser = AtomicBoolean(false)
     private val suppressedDocEvents = AtomicBoolean(false)
     private var loadedSafeKey: String = ""
+    private var loadedNesSafeKey: String = ""
     private var stagedRemoteModelsBase: String = ""
     private var stagedRemoteModels: List<RemoteModelInfo> = emptyList()
     private var syncingLengthMode: Boolean = false
@@ -81,17 +105,27 @@ class DsSettingsConfigurable : SearchableConfigurable {
     override fun getDisplayName(): String = "DS Autocomplete"
 
     override fun createComponent(): JComponent {
-        rootPanel?.let { return it }
+        rootComponent?.let { return it }
 
         apiKeyField.emptyText.text = "留空则尝试读取环境变量 ${DsCredentialStore.ENV_VAR_NAME}"
         apiKeyField.document.addDocumentListener(object : DocumentListener {
-            override fun insertUpdate(e: DocumentEvent?) = markKeyDirty()
-            override fun removeUpdate(e: DocumentEvent?) = markKeyDirty()
-            override fun changedUpdate(e: DocumentEvent?) = markKeyDirty()
-            private fun markKeyDirty() {
-                if (!suppressedDocEvents.get()) {
-                    apiKeyModifiedByUser.set(true)
-                }
+            override fun insertUpdate(e: DocumentEvent?) = markDirty()
+            override fun removeUpdate(e: DocumentEvent?) = markDirty()
+            override fun changedUpdate(e: DocumentEvent?) = markDirty()
+            private fun markDirty() {
+                if (!suppressedDocEvents.get()) apiKeyModifiedByUser.set(true)
+            }
+        })
+
+        nesModelField.emptyText.text = "可选独立 Edit 模型 (留空复用主补全模型)"
+        nesApiBaseField.emptyText.text = "可选独立 NES 网关地址 (如本地 vLLM / SGLang Zeta 端点，留空复用主网关)"
+        nesApiKeyField.emptyText.text = "可选独立 NES 密钥 (留空复用主 API Key)"
+        nesApiKeyField.document.addDocumentListener(object : DocumentListener {
+            override fun insertUpdate(e: DocumentEvent?) = markDirty()
+            override fun removeUpdate(e: DocumentEvent?) = markDirty()
+            override fun changedUpdate(e: DocumentEvent?) = markDirty()
+            private fun markDirty() {
+                if (!suppressedDocEvents.get()) nesApiKeyModifiedByUser.set(true)
             }
         })
 
@@ -105,9 +139,20 @@ class DsSettingsConfigurable : SearchableConfigurable {
                 cellHasFocus: Boolean,
             ): Component {
                 val label = super.getListCellRendererComponent(list, value, index, isSelected, cellHasFocus)
-                if (value is CompletionLengthMode) {
-                    text = "${value.label} - ${value.description}"
-                }
+                if (value is CompletionLengthMode) text = "${value.label} - ${value.description}"
+                return label
+            }
+        }
+        suggestInCommentsCombo.renderer = object : DefaultListCellRenderer() {
+            override fun getListCellRendererComponent(
+                list: JList<*>?,
+                value: Any?,
+                index: Int,
+                isSelected: Boolean,
+                cellHasFocus: Boolean,
+            ): Component {
+                val label = super.getListCellRendererComponent(list, value, index, isSelected, cellHasFocus)
+                if (value is SuggestInCommentsMode) text = "${value.label} - ${value.description}"
                 return label
             }
         }
@@ -120,9 +165,20 @@ class DsSettingsConfigurable : SearchableConfigurable {
                 cellHasFocus: Boolean,
             ): Component {
                 val label = super.getListCellRendererComponent(list, value, index, isSelected, cellHasFocus)
-                if (value is ThinkingLevel) {
-                    text = "${value.label} - ${value.description}"
-                }
+                if (value is ThinkingLevel) text = "${value.label} - ${value.description}"
+                return label
+            }
+        }
+        nesPromptFormatCombo.renderer = object : DefaultListCellRenderer() {
+            override fun getListCellRendererComponent(
+                list: JList<*>?,
+                value: Any?,
+                index: Int,
+                isSelected: Boolean,
+                cellHasFocus: Boolean,
+            ): Component {
+                val label = super.getListCellRendererComponent(list, value, index, isSelected, cellHasFocus)
+                if (value is NesPromptFormat) text = "${value.label} - ${value.description}"
                 return label
             }
         }
@@ -205,6 +261,14 @@ class DsSettingsConfigurable : SearchableConfigurable {
         addFullRow(preferIdeLookupCheck)
         addFullRow(multiLineCheck)
         addFullRow(commentToCodeCheck)
+        addFullRow(filterWhitespaceCheck)
+        addFullRow(syntaxHighlightGhostCheck)
+        addFullRow(progressiveStreamEmitCheck)
+        addFullRow(cursorPredictionCheck)
+        addFullRow(autoImportCheck)
+        addFullRow(backspaceTriggerCheck)
+        addFullRow(chainedTabCheck)
+        addFullRow(adaptiveSilenceGateCheck)
         addFullRow(javaPsiContextCheck)
         addFullRow(replacePartialWordCheck)
         addFullRow(skipInStringCheck)
@@ -218,6 +282,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
         }
         addLabeledRow("模型 (Model):", modelRowPanel)
         addLabeledRow("补全长度策略 (自动补全):", lengthModeCombo)
+        addLabeledRow("写注释时策略 (Suggestions While Commenting):", suggestInCommentsCombo)
         addLabeledRow("思考强度 (Chat / 注释 / 编辑):", thinkingCombo)
         addLabeledRow("单次补全 Max Tokens:", maxTokensSpinner)
         addLabeledRow("Temperature:", temperatureSpinner)
@@ -229,6 +294,15 @@ class DsSettingsConfigurable : SearchableConfigurable {
         addLabeledRow("整文件阈值 (字符):", wholeFileMaxCharsSpinner)
         addLabeledRow("禁用语言 (disabledLanguages):", disabledLanguagesField)
 
+        addLabeledRow("独立 NES 模型 (可选双轨路由):", nesModelField)
+        addLabeledRow("独立 NES API Base (可选):", nesApiBaseField)
+        addLabeledRow("独立 NES API Key (可选安全存储):", nesApiKeyField)
+        addLabeledRow("NES 提示词协议:", nesPromptFormatCombo)
+
+        addFullRow(contextIncludeClipboardCheck)
+        addFullRow(contextIncludeTerminalCheck)
+        addFullRow(contextIncludeGitDiffCheck)
+
         val testRow = JPanel(FlowLayout(FlowLayout.LEFT, 0, 0)).apply {
             add(testConnectionBtn)
             actionStatusLabel.border = JBUI.Borders.emptyLeft(12)
@@ -236,11 +310,15 @@ class DsSettingsConfigurable : SearchableConfigurable {
         }
         addLabeledRow("连接诊断:", testRow)
 
-        val wrapper = JPanel(BorderLayout())
-        wrapper.add(form, BorderLayout.NORTH)
-        rootPanel = wrapper
+        val northWrapper = JPanel(BorderLayout()).apply {
+            add(form, BorderLayout.NORTH)
+        }
+        val scroll = JBScrollPane(northWrapper).apply {
+            border = JBUI.Borders.empty()
+        }
+        rootComponent = scroll
         reset()
-        return wrapper
+        return scroll
     }
 
     override fun isModified(): Boolean {
@@ -248,21 +326,41 @@ class DsSettingsConfigurable : SearchableConfigurable {
         val currentModel = currentModelText()
         val currentKey = String(apiKeyField.password).trim()
         val keyChanged = apiKeyModifiedByUser.get() && currentKey != loadedSafeKey
+        val currentNesKey = String(nesApiKeyField.password).trim()
+        val nesKeyChanged = nesApiKeyModifiedByUser.get() && currentNesKey != loadedNesSafeKey
         val selectedThinking = (thinkingCombo.selectedItem as? ThinkingLevel)?.value ?: "fast"
         val selectedLengthMode = (lengthModeCombo.selectedItem as? CompletionLengthMode)?.value ?: "smart"
+        val selectedSuggestComments = (suggestInCommentsCombo.selectedItem as? SuggestInCommentsMode)?.value ?: "prose"
+        val selectedNesFormat = (nesPromptFormatCombo.selectedItem as? NesPromptFormat)?.value ?: "json"
 
         return enabledCheck.isSelected != state.enabled ||
             preferIdeLookupCheck.isSelected != state.preferIdeLookupOnTab ||
             multiLineCheck.isSelected != state.multiLine ||
             commentToCodeCheck.isSelected != state.commentToCode ||
+            filterWhitespaceCheck.isSelected != state.filterWhitespaceOnly ||
+            syntaxHighlightGhostCheck.isSelected != state.syntaxHighlightGhostText ||
+            progressiveStreamEmitCheck.isSelected != state.progressiveStreamEmit ||
+            cursorPredictionCheck.isSelected != state.cursorPrediction ||
+            autoImportCheck.isSelected != state.autoImport ||
+            backspaceTriggerCheck.isSelected != state.enableBackspaceTrigger ||
+            chainedTabCheck.isSelected != state.chainedTab ||
+            adaptiveSilenceGateCheck.isSelected != state.adaptiveSilenceGate ||
             javaPsiContextCheck.isSelected != state.enableJavaPsiContext ||
             replacePartialWordCheck.isSelected != state.replacePartialWord ||
             skipInStringCheck.isSelected != state.skipInString ||
+            contextIncludeClipboardCheck.isSelected != state.contextIncludeClipboard ||
+            contextIncludeTerminalCheck.isSelected != state.contextIncludeTerminalErrors ||
+            contextIncludeGitDiffCheck.isSelected != state.contextIncludeGitDiff ||
             keyChanged ||
+            nesKeyChanged ||
             apiBaseField.text.trim() != state.effectiveApiBase() ||
             currentModel != state.effectiveModel() ||
             selectedLengthMode != state.effectiveCompletionLengthMode().value ||
+            selectedSuggestComments != state.effectiveSuggestInCommentsMode().value ||
             selectedThinking != state.effectiveThinkingLevel().value ||
+            nesModelField.text.trim() != (state.nesModel ?: "").trim() ||
+            nesApiBaseField.text.trim() != (state.nesApiBase ?: "").trim() ||
+            selectedNesFormat != state.effectiveNesPromptFormat().value ||
             (maxTokensSpinner.value as Number).toInt() != state.maxTokens ||
             kotlin.math.abs((temperatureSpinner.value as Number).toDouble() - state.temperature.toDouble()) > 1e-4 ||
             (debounceSpinner.value as Number).toInt() != state.debounceMs ||
@@ -293,14 +391,29 @@ class DsSettingsConfigurable : SearchableConfigurable {
         state.preferIdeLookupOnTab = preferIdeLookupCheck.isSelected
         state.multiLine = finalMultiLine
         state.commentToCode = commentToCodeCheck.isSelected
+        state.filterWhitespaceOnly = filterWhitespaceCheck.isSelected
+        state.syntaxHighlightGhostText = syntaxHighlightGhostCheck.isSelected
+        state.progressiveStreamEmit = progressiveStreamEmitCheck.isSelected
+        state.cursorPrediction = cursorPredictionCheck.isSelected
+        state.autoImport = autoImportCheck.isSelected
+        state.enableBackspaceTrigger = backspaceTriggerCheck.isSelected
+        state.chainedTab = chainedTabCheck.isSelected
+        state.adaptiveSilenceGate = adaptiveSilenceGateCheck.isSelected
         state.enableJavaPsiContext = javaPsiContextCheck.isSelected
         state.replacePartialWord = replacePartialWordCheck.isSelected
         state.skipInString = skipInStringCheck.isSelected
+        state.contextIncludeClipboard = contextIncludeClipboardCheck.isSelected
+        state.contextIncludeTerminalErrors = contextIncludeTerminalCheck.isSelected
+        state.contextIncludeGitDiff = contextIncludeGitDiffCheck.isSelected
 
         state.apiBase = normalizedApiBase
         state.model = normalizedModel
         state.completionLengthMode = selectedLengthMode.value
+        state.suggestInComments = (suggestInCommentsCombo.selectedItem as? SuggestInCommentsMode)?.value ?: "prose"
         state.chatThinking = (thinkingCombo.selectedItem as? ThinkingLevel)?.value ?: "fast"
+        state.nesModel = nesModelField.text.trim()
+        state.nesApiBase = nesApiBaseField.text.trim()
+        state.nesPromptFormat = (nesPromptFormatCombo.selectedItem as? NesPromptFormat)?.value ?: "json"
         state.maxTokens = (maxTokensSpinner.value as Number).toInt()
         state.temperature = (temperatureSpinner.value as Number).toFloat()
         state.debounceMs = (debounceSpinner.value as Number).toInt()
@@ -311,7 +424,6 @@ class DsSettingsConfigurable : SearchableConfigurable {
         state.wholeFileMaxChars = (wholeFileMaxCharsSpinner.value as Number).toInt()
         state.disabledLanguages = normalizedDisabledLangs
 
-        // Normalize blank/untrimmed inputs back into UI controls so isModified() becomes false immediately.
         if (multiLineCheck.isSelected != finalMultiLine) {
             syncingLengthMode = true
             try {
@@ -320,26 +432,28 @@ class DsSettingsConfigurable : SearchableConfigurable {
                 syncingLengthMode = false
             }
         }
-        if (apiBaseField.text != normalizedApiBase) {
-            apiBaseField.text = normalizedApiBase
-        }
-        if (disabledLanguagesField.text != normalizedDisabledLangs) {
-            disabledLanguagesField.text = normalizedDisabledLangs
-        }
+        if (apiBaseField.text != normalizedApiBase) apiBaseField.text = normalizedApiBase
+        if (disabledLanguagesField.text != normalizedDisabledLangs) disabledLanguagesField.text = normalizedDisabledLangs
 
         var keyChanged = false
         if (apiKeyModifiedByUser.get()) {
             val enteredKey = String(apiKeyField.password).trim()
             keyChanged = enteredKey != loadedSafeKey
             DsCredentialStore.saveApiKey(enteredKey)
-            if (enteredKey.isEmpty()) {
-                state.apiKeyFallback = ""
-            }
+            if (enteredKey.isEmpty()) state.apiKeyFallback = ""
             setPasswordTextSilently(enteredKey)
             apiKeyModifiedByUser.set(false)
         }
+        if (nesApiKeyModifiedByUser.get()) {
+            val enteredNesKey = String(nesApiKeyField.password).trim()
+            DsCredentialStore.saveNesApiKey(enteredNesKey)
+            if (enteredNesKey.isEmpty()) state.nesApiKeyFallback = ""
+            setNesPasswordTextSilently(enteredNesKey)
+            nesApiKeyModifiedByUser.set(false)
+        }
 
         val runtime = DsRuntimeService.getInstance()
+        runtime.clearActiveSuggestions()
         if (stagedRemoteModelsBase == normalizedApiBase && stagedRemoteModels.isNotEmpty()) {
             runtime.setRemoteModels(normalizedApiBase, stagedRemoteModels)
         } else if (normalizedApiBase != oldApiBase && runtime.getRemoteModelsForBase(normalizedApiBase).isEmpty()) {
@@ -378,9 +492,20 @@ class DsSettingsConfigurable : SearchableConfigurable {
         enabledCheck.isSelected = state.enabled
         preferIdeLookupCheck.isSelected = state.preferIdeLookupOnTab
         commentToCodeCheck.isSelected = state.commentToCode
+        filterWhitespaceCheck.isSelected = state.filterWhitespaceOnly
+        syntaxHighlightGhostCheck.isSelected = state.syntaxHighlightGhostText
+        progressiveStreamEmitCheck.isSelected = state.progressiveStreamEmit
+        cursorPredictionCheck.isSelected = state.cursorPrediction
+        autoImportCheck.isSelected = state.autoImport
+        backspaceTriggerCheck.isSelected = state.enableBackspaceTrigger
+        chainedTabCheck.isSelected = state.chainedTab
+        adaptiveSilenceGateCheck.isSelected = state.adaptiveSilenceGate
         javaPsiContextCheck.isSelected = state.enableJavaPsiContext
         replacePartialWordCheck.isSelected = state.replacePartialWord
         skipInStringCheck.isSelected = state.skipInString
+        contextIncludeClipboardCheck.isSelected = state.contextIncludeClipboard
+        contextIncludeTerminalCheck.isSelected = state.contextIncludeTerminalErrors
+        contextIncludeGitDiffCheck.isSelected = state.contextIncludeGitDiff
 
         val effectiveApiBase = state.effectiveApiBase()
         apiBaseField.text = effectiveApiBase
@@ -396,7 +521,11 @@ class DsSettingsConfigurable : SearchableConfigurable {
         } finally {
             syncingLengthMode = false
         }
+        suggestInCommentsCombo.selectedItem = state.effectiveSuggestInCommentsMode()
         thinkingCombo.selectedItem = state.effectiveThinkingLevel()
+        nesModelField.text = state.nesModel ?: ""
+        nesApiBaseField.text = state.nesApiBase ?: ""
+        nesPromptFormatCombo.selectedItem = state.effectiveNesPromptFormat()
 
         maxTokensSpinner.value = state.maxTokens.coerceIn(16, 4096)
         temperatureSpinner.value = state.temperature.toDouble().coerceIn(0.0, 2.0)
@@ -410,22 +539,27 @@ class DsSettingsConfigurable : SearchableConfigurable {
 
         val cachedKey = DsCredentialStore.getCachedSafeKey()?.takeIf { it.isNotEmpty() }
             ?: state.apiKeyFallback.orEmpty()
+        val cachedNesKey = DsCredentialStore.getCachedNesSafeKey()?.takeIf { it.isNotEmpty() }
+            ?: state.nesApiKeyFallback.orEmpty()
         setPasswordTextSilently(cachedKey)
+        setNesPasswordTextSilently(cachedNesKey)
         apiKeyModifiedByUser.set(false)
+        nesApiKeyModifiedByUser.set(false)
         actionStatusLabel.text = ""
 
         if (!DsCredentialStore.isSafeLoaded()) {
-            val expectedPanel = rootPanel
+            val expectedComp = rootComponent
             val modality = currentUiModality()
             DsCredentialStore.warmUpAsync {
                 val safeVal = DsCredentialStore.getCachedSafeKey()?.takeIf { it.isNotEmpty() }
                     ?: DsSettingsService.getInstanceOrNull()?.state?.apiKeyFallback.orEmpty()
+                val safeNesVal = DsCredentialStore.getCachedNesSafeKey()?.takeIf { it.isNotEmpty() }
+                    ?: DsSettingsService.getInstanceOrNull()?.state?.nesApiKeyFallback.orEmpty()
                 ApplicationManager.getApplication()?.invokeLater(
                     {
-                        if (rootPanel == null || rootPanel !== expectedPanel) return@invokeLater
-                        if (!apiKeyModifiedByUser.get()) {
-                            setPasswordTextSilently(safeVal)
-                        }
+                        if (rootComponent == null || rootComponent !== expectedComp) return@invokeLater
+                        if (!apiKeyModifiedByUser.get()) setPasswordTextSilently(safeVal)
+                        if (!nesApiKeyModifiedByUser.get()) setNesPasswordTextSilently(safeNesVal)
                     },
                     modality,
                 )
@@ -434,13 +568,13 @@ class DsSettingsConfigurable : SearchableConfigurable {
     }
 
     override fun disposeUIResources() {
-        rootPanel = null
+        rootComponent = null
     }
 
     private fun currentUiModality(): ModalityState {
-        val panel = rootPanel
-        return if (panel != null && panel.isShowing) {
-            ModalityState.stateForComponent(panel)
+        val comp = rootComponent
+        return if (comp != null && comp.isShowing) {
+            ModalityState.stateForComponent(comp)
         } else {
             ModalityState.any()
         }
@@ -451,6 +585,16 @@ class DsSettingsConfigurable : SearchableConfigurable {
         suppressedDocEvents.set(true)
         try {
             apiKeyField.text = value
+        } finally {
+            suppressedDocEvents.set(false)
+        }
+    }
+
+    private fun setNesPasswordTextSilently(value: String) {
+        loadedNesSafeKey = value
+        suppressedDocEvents.set(true)
+        try {
+            nesApiKeyField.text = value
         } finally {
             suppressedDocEvents.set(false)
         }
@@ -490,7 +634,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
     }
 
     private fun runFetchModels() {
-        val expectedPanel = rootPanel ?: return
+        val expectedComp = rootComponent ?: return
         val modality = currentUiModality()
         val apiBase = apiBaseField.text.trim().ifEmpty { DsConstants.DEFAULT_FIM_URL }
         fetchModelsBtn.isEnabled = false
@@ -502,7 +646,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
             val fetched = runtime.transport.fetchRemoteModels(apiBase, apiKey)
             ApplicationManager.getApplication()?.invokeLater(
                 {
-                    if (rootPanel == null || rootPanel !== expectedPanel) return@invokeLater
+                    if (rootComponent == null || rootComponent !== expectedComp) return@invokeLater
                     fetchModelsBtn.isEnabled = true
                     if (fetched.isEmpty()) {
                         actionStatusLabel.text = "未拉取到模型，请检查 API Base 与 API Key"
@@ -520,7 +664,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
     }
 
     private fun runTestConnection() {
-        val expectedPanel = rootPanel ?: return
+        val expectedComp = rootComponent ?: return
         val modality = currentUiModality()
         val apiBase = apiBaseField.text.trim().ifEmpty { DsConstants.DEFAULT_FIM_URL }
         val model = currentModelText().ifEmpty { DsConstants.DEFAULT_MODEL }
@@ -534,7 +678,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
             if (apiKey.isEmpty()) {
                 ApplicationManager.getApplication()?.invokeLater(
                     {
-                        if (rootPanel == null || rootPanel !== expectedPanel) return@invokeLater
+                        if (rootComponent == null || rootComponent !== expectedComp) return@invokeLater
                         testConnectionBtn.isEnabled = true
                         actionStatusLabel.text = "测试失败: 未配置 API Key"
                     },
@@ -581,7 +725,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
 
             ApplicationManager.getApplication()?.invokeLater(
                 {
-                    if (rootPanel == null || rootPanel !== expectedPanel) return@invokeLater
+                    if (rootComponent == null || rootComponent !== expectedComp) return@invokeLater
                     testConnectionBtn.isEnabled = true
                     actionStatusLabel.text = statusMessage
                 },

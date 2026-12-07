@@ -211,6 +211,60 @@ data class DocumentSnapshot(
     }
 }
 
+enum class SuggestInCommentsMode(
+    val value: String,
+    val label: String,
+    val description: String,
+) {
+    PROSE(
+        value = "prose",
+        label = "Prose (轻量单行续写注释)",
+        description = "在注释行内仅使用单行 FIM 续写注释文本，不强吐多行代码（默认）",
+    ),
+    OFF(
+        value = "off",
+        label = "Off (写注释期间静默)",
+        description = "在注释行内完全抑制自动补全，仅在注释下方空行按需生成代码",
+    ),
+    CODE(
+        value = "code",
+        label = "Code (注释行尾直接生成代码)",
+        description = "在注释行尾与注释下方空行均允许触发注释转代码",
+    );
+
+    companion object {
+        fun resolve(raw: String?): SuggestInCommentsMode = when (raw?.trim()?.lowercase()) {
+            "off", "silent", "none", "false" -> OFF
+            "code", "full", "true" -> CODE
+            else -> PROSE
+        }
+    }
+}
+
+enum class NesPromptFormat(
+    val value: String,
+    val label: String,
+    val description: String,
+) {
+    JSON(
+        value = "json",
+        label = "JSON (DeepSeek / OpenAI 通用)",
+        description = "结构化 JSON 输出，支持当前文件与跨文件联动修改（默认）",
+    ),
+    ZETA(
+        value = "zeta",
+        label = "Zeta (<|editable_region|> 专用窗口)",
+        description = "适配 Zeta / Sweep 等微调 Next-Edit 模型的局部可编辑窗口协议",
+    );
+
+    companion object {
+        fun resolve(raw: String?): NesPromptFormat = when (raw?.trim()?.lowercase()) {
+            "zeta", "editable_region" -> ZETA
+            else -> JSON
+        }
+    }
+}
+
 data class PostProcessOptions(
     val multiLine: Boolean = true,
     val replacePartialWord: Boolean = false,
@@ -220,6 +274,20 @@ data class PostProcessOptions(
 data class RecentEdit(
     val uri: String,
     val line: Int,
+    val text: String,
+    val ts: Long,
+    val fileName: String = "",
+    val oldText: String = "",
+    val isDelete: Boolean = false,
+    val source: String = "user",
+)
+
+data class ViewportSnippet(
+    val uri: String,
+    val fileName: String,
+    val languageId: String,
+    val startLine: Int,
+    val endLine: Int,
     val text: String,
     val ts: Long,
 )
@@ -427,6 +495,9 @@ object DsConstants {
     const val RECENT_EDITS_MAX = 20
     const val RECENT_EDITS_TTL_MS = 120_000L
     const val RECENT_EDITS_BUDGET = 300
+    const val STRUCTURED_DIFF_BUDGET = 750
+
+    val AUTO_CLOSE_CLOSERS: Set<Char> = setOf(')', ']', '}', '"', '\'', '`')
 
     val availableModels: List<ModelOption> = listOf(
         ModelOption(
@@ -662,5 +733,82 @@ object DsConstants {
             LANGUAGE_ALIASES[ext]?.let { return it }
         }
         return raw
+    }
+
+    /**
+     * Checks whether [querySuffix] matches [entrySuffix] either identically or after the IDE
+     * automatically inserted 1..2 closing delimiters (`)`, `]`, `}`, `"`, `'`, `` ` ``).
+     */
+    fun isAutoCloseCompatibleSuffix(entrySuffix: String, querySuffix: String): Pair<Boolean, String> {
+        if (entrySuffix == querySuffix) return true to ""
+        if (querySuffix.length > entrySuffix.length && querySuffix.length - entrySuffix.length <= 2) {
+            val added = querySuffix.substring(0, querySuffix.length - entrySuffix.length)
+            if (querySuffix.substring(added.length) == entrySuffix &&
+                added.all { it in AUTO_CLOSE_CLOSERS }
+            ) {
+                return true to added
+            }
+        }
+        return false to ""
+    }
+
+    fun trimAddedAutoCloser(text: String, addedCloser: String): String {
+        if (addedCloser.isEmpty() || text.isEmpty()) return text
+        if ('\n' !in text && text.endsWith(addedCloser)) {
+            return text.substring(0, text.length - addedCloser.length)
+        }
+        return text
+    }
+
+    /**
+     * Fine-grained sub-word splitter for `acceptWord` (`Ctrl+Right`), splitting camelCase,
+     * PascalCase, acronyms (`HTTPClient` -> `HTTP` + `Client`), and punctuation while keeping
+     * `snake_case` and CJK words intact.
+     */
+    fun splitNextAcceptWord(full: String): Pair<String, String> {
+        if (full.isEmpty()) return "" to ""
+        var wsEnd = 0
+        while (wsEnd < full.length && full[wsEnd].isWhitespace()) wsEnd++
+        val leadWs = full.substring(0, wsEnd)
+        val rest = full.substring(wsEnd)
+        if (rest.isEmpty()) return full to ""
+
+        val c0 = rest[0]
+        var token: String
+        if (c0 in 'A'..'Z' || c0 in 'a'..'z' || c0 in '0'..'9' || c0 == '_' || c0 == '$') {
+            var end = 1
+            while (end < rest.length) {
+                val prev = rest[end - 1]
+                val cur = rest[end]
+                val isIdent = cur in 'A'..'Z' || cur in 'a'..'z' || cur in '0'..'9' || cur == '_' || cur == '$'
+                if (!isIdent) break
+                // camelCase boundary: lower/digit -> Upper (`computeTotal` -> `compute` | `Total`)
+                if ((prev in 'a'..'z' || prev in '0'..'9') && cur in 'A'..'Z') break
+                // Acronym boundary: Upper -> Upper followed by lower (`HTTPClient` -> `HTTP` | `Client`)
+                if (prev in 'A'..'Z' && cur in 'A'..'Z' && end + 1 < rest.length && rest[end + 1] in 'a'..'z') {
+                    break
+                }
+                end++
+            }
+            token = rest.substring(0, end)
+        } else if (c0.code > 0x7F && Character.isLetterOrDigit(c0)) {
+            var end = 1
+            while (end < rest.length && rest[end].code > 0x7F && Character.isLetterOrDigit(rest[end])) {
+                end++
+            }
+            token = rest.substring(0, end)
+        } else {
+            val two = if (rest.length >= 2) rest.substring(0, 2) else ""
+            token = if (two in setOf("->", "=>", "::", "==", "!=", "<=", ">=", "&&", "||", "?.", "?:")) {
+                two
+            } else {
+                rest.substring(0, 1)
+            }
+        }
+
+        val consumed = leadWs.length + token.length
+        val after = full.substring(consumed)
+        val trailingSpace = if (after.startsWith(" ")) " " else ""
+        return (leadWs + token + trailingSpace) to after.substring(trailingSpace.length)
     }
 }

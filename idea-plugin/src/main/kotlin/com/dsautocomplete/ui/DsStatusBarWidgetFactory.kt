@@ -21,7 +21,7 @@ import java.awt.event.MouseEvent
 import java.util.concurrent.CancellationException
 
 /**
- * Status bar widget factory displaying active model, thinking tier, and pause/disabled state.
+ * Status bar widget factory displaying active model, thinking tier, snooze timer, and pause/disabled state.
  * Clicking the widget opens the DS Autocomplete Control Center popup. Zero emojis/icons.
  */
 class DsStatusBarWidgetFactory : StatusBarWidgetFactory {
@@ -87,6 +87,12 @@ class DsStatusBarWidgetFactory : StatusBarWidgetFactory {
                 return "DS: 已暂停 · $thinkShort"
             }
 
+            val snoozeRemMs = runtime.snoozeRemainingMs()
+            if (snoozeRemMs > 0L) {
+                val mins = ((snoozeRemMs + 59_999L) / 60_000L).coerceAtLeast(1L)
+                return "DS: 静音 ${mins}m · $thinkShort"
+            }
+
             val modelLabel = DsControlCenter.formatShortModelLabel(settings.effectiveModel())
             val activeLang = activeEditorLanguageId()
             if (activeLang.isNotEmpty() && settings.isLanguageDisabled(activeLang)) {
@@ -110,13 +116,16 @@ class DsStatusBarWidgetFactory : StatusBarWidgetFactory {
             } else {
                 ""
             }
+            val snoozeRemMs = runtime.snoozeRemainingMs()
             val langPart = if (activeLang.isNotEmpty()) " ($activeLang)" else ""
             val statusPart = when {
                 !settings.enabled -> " · 已暂停自动补全"
+                snoozeRemMs > 0L -> " · 限时静音剩余约 ${((snoozeRemMs + 59_999L) / 60_000L).coerceAtLeast(1L)} 分钟"
                 activeLang.isNotEmpty() && settings.isLanguageDisabled(activeLang) -> " · 当前语言已禁用"
                 else -> ""
             }
-            return "DeepSeek: $model$statusPart · 粒度: ${lengthMode.shortLabel} · 思考: ${thinking.label}$langPart$ttftPart (点击打开控制中心)"
+            val nesPart = if (settings.cursorPrediction) " · NES: 开启" else " · NES: 关闭"
+            return "DeepSeek: $model$statusPart · 粒度: ${lengthMode.shortLabel} · 思考: ${thinking.label}$nesPart$langPart$ttftPart (点击打开控制中心)"
         }
 
         override fun getAlignment(): Float = Component.CENTER_ALIGNMENT

@@ -183,7 +183,7 @@ object PostProcessor {
                 i = endTb + 3
                 continue
             }
-            if (c == '"' || c == '\'') {
+            if (c == '"' || c == '\'' || c == '`') {
                 quote = c
                 i++
                 continue
@@ -363,54 +363,12 @@ object PostProcessor {
             if (out.isEmpty()) return ""
         }
 
-        // 1b. Tail overlap dedup against auto-closed brackets/quotes/semicolons on rest of line
+        // 1b. Tail overlap dedup against auto-closed brackets/quotes/backticks/semicolons on rest of line
         val beforeOnLineCur = curLine.substring(0, charIdx)
         val afterOnLineCur = curLine.substring(charIdx)
         if (afterOnLineCur.isNotEmpty()) {
-            if (!CodeLexer.isCommentLine(beforeOnLineCur, langId)) {
-                val mBase = scanLineMetrics(beforeOnLineCur)
-                val maxOverlap = minOf(out.length, afterOnLineCur.length)
-                for (len in maxOverlap downTo 1) {
-                    val tail = out.substring(out.length - len)
-                    val firstTail = tail[0]
-                    val tailDelimOrSuffix =
-                        firstTail in charArrayOf(')', ']', '}', '\'', '"', ';', ',') ||
-                            firstTail.isWhitespace() ||
-                            (len == afterOnLineCur.length && afterOnLineCur.trim().length >= 3 && '\n' !in out)
-                    if (!tailDelimOrSuffix) {
-                        continue
-                    }
-                    if (afterOnLineCur.substring(0, len) != tail) continue
-                    val rem = out.substring(0, out.length - len)
-                    if (rem.isBlank()) continue
-                    if ((tail.startsWith("\"") || tail.startsWith("'")) && rem.endsWith("\\")) continue
-                    val mRem = scanLineMetrics((mBase.unterminatedQuote?.toString() ?: "") + rem)
-                    val mWithout = scanLineMetrics(beforeOnLineCur + out + afterOnLineCur)
-                    val mWith = scanLineMetrics(beforeOnLineCur + rem + afterOnLineCur)
-                    if (mWithout.unterminatedQuote == null && mWith.unterminatedQuote != null) continue
-                    val quoteFixed = mWithout.unterminatedQuote != null && mWith.unterminatedQuote == null
-                    if (tail.any { it == ')' || it == ']' || it == '}' } &&
-                        (mRem.paren > 0 || mRem.bracket > 0 || mRem.brace > 0)
-                    ) {
-                        continue
-                    }
-                    if (mWith.badness > mWithout.badness) continue
-                    val exactInlineSuffixOverlap =
-                        len == afterOnLineCur.length && afterOnLineCur.trim().length >= 3 && '\n' !in out
-                    val delimImproved =
-                        quoteFixed ||
-                            mWith.badness < mWithout.badness ||
-                            (mWithout.doubleSemi && !mWith.doubleSemi) ||
-                            (mWithout.doubleComma && !mWith.doubleComma) ||
-                            tail.isBlank() ||
-                            exactInlineSuffixOverlap
-                    if (delimImproved) {
-                        out = rem
-                        break
-                    }
-                }
-                if (out.isEmpty()) return ""
-            }
+            out = dedupInlineAutoCloseTail(out, beforeOnLineCur, afterOnLineCur, langId)
+            if (out.isEmpty()) return ""
         }
 
         // 1c. Multi-line trailing Java text block """ dedup against immediate suffix start
@@ -777,6 +735,64 @@ object PostProcessor {
         return out
     }
 
+    /**
+     * Reusable 1b inline auto-close tail deduplicator (`)`, `]`, `}`, `"`, `'`, `` ` ``, `;`, `,`),
+     * shared between full post-processing, lookahead splicing, and shrink-on-type paths.
+     */
+    fun dedupInlineAutoCloseTail(
+        candidate: String,
+        beforeOnLineCur: String,
+        afterOnLineCur: String,
+        langId: String,
+    ): String {
+        if (candidate.isEmpty() || afterOnLineCur.isEmpty()) return candidate
+        if (CodeLexer.isCommentLine(beforeOnLineCur, langId)) return candidate
+
+        var out = candidate
+        val mBase = scanLineMetrics(beforeOnLineCur)
+        val maxOverlap = minOf(out.length, afterOnLineCur.length)
+        for (len in maxOverlap downTo 1) {
+            val tail = out.substring(out.length - len)
+            val firstTail = tail[0]
+            val tailDelimOrSuffix =
+                firstTail in charArrayOf(')', ']', '}', '\'', '"', '`', ';', ',') ||
+                    firstTail.isWhitespace() ||
+                    (len == afterOnLineCur.length && afterOnLineCur.trim().length >= 3 && '\n' !in out)
+            if (!tailDelimOrSuffix) continue
+            if (afterOnLineCur.substring(0, len) != tail) continue
+            val rem = out.substring(0, out.length - len)
+            if (rem.isBlank()) continue
+            if ((tail.startsWith("\"") || tail.startsWith("'") || tail.startsWith("`")) && rem.endsWith("\\")) {
+                continue
+            }
+            val mRem = scanLineMetrics((mBase.unterminatedQuote?.toString() ?: "") + rem)
+            val mWithout = scanLineMetrics(beforeOnLineCur + out + afterOnLineCur)
+            val mWith = scanLineMetrics(beforeOnLineCur + rem + afterOnLineCur)
+            if (mWithout.unterminatedQuote == null && mWith.unterminatedQuote != null) continue
+            val quoteFixed = mWithout.unterminatedQuote != null && mWith.unterminatedQuote == null
+            if (tail.any { it == ')' || it == ']' || it == '}' } &&
+                (mRem.paren > 0 || mRem.bracket > 0 || mRem.brace > 0)
+            ) {
+                continue
+            }
+            if (mWith.badness > mWithout.badness) continue
+            val exactInlineSuffixOverlap =
+                len == afterOnLineCur.length && afterOnLineCur.trim().length >= 3 && '\n' !in out
+            val delimImproved =
+                quoteFixed ||
+                    mWith.badness < mWithout.badness ||
+                    (mWithout.doubleSemi && !mWith.doubleSemi) ||
+                    (mWithout.doubleComma && !mWith.doubleComma) ||
+                    tail.isBlank() ||
+                    exactInlineSuffixOverlap
+            if (delimImproved) {
+                out = rem
+                break
+            }
+        }
+        return out
+    }
+
     private fun hasTopLevelAssignmentEquals(s: String): Boolean {
         var paren = 0
         var bracket = 0
@@ -812,7 +828,7 @@ object PostProcessor {
                 i = endTb + 3
                 continue
             }
-            if (c == '"' || c == '\'') {
+            if (c == '"' || c == '\'' || c == '`') {
                 quote = c
                 i++
                 continue

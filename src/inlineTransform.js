@@ -20,6 +20,7 @@ const {
 const { state } = require("./state");
 const { config, getApiKey, isEditorReadonly, getLanguageSelectors } = require("./config");
 const { stripTrailingLineComment, stripDocCommentTags, verifyCodePreserved } = require("./lexer");
+const { recordTransformDiff } = require("./contextEngine");
 const { requestChat } = require("./transport");
 const { updateStatusBarModel, showStatus, flashError, showMissingApiKeyWarning } = require("./ui");
 
@@ -562,6 +563,9 @@ async function applyTransformEdit(editor, targetRange, originalText, finalCode, 
   }
 
   if (applied) {
+    try {
+      recordTransformDiff(document, targetRange, originalText, finalCode);
+    } catch {}
     const lineCount = finalCode.replace(/\r\n?/g, "\n").split("\n").length;
     const flashEndLine = targetRange.start.line + lineCount - 1;
     const flashRange = new vscode.Range(
