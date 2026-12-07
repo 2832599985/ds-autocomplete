@@ -19,6 +19,8 @@ class DsOptimizeSelectionAction : AnAction() {
     }
 
     override fun actionPerformed(e: AnActionEvent) {
+        val editor = e.getData(CommonDataKeys.EDITOR)
+        DsInlineDiffPreview.dismissPreviewForEditor(editor)
         DsSelectionHelper.executePresetInlineEdit(e, DsSelectionHelper.PRESET_OPTIMIZE)
     }
 }

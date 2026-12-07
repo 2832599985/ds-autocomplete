@@ -22,6 +22,17 @@ const { config, getApiKey, isEditorReadonly, getLanguageSelectors } = require(".
 const { stripTrailingLineComment, stripDocCommentTags, verifyCodePreserved } = require("./lexer");
 const { requestChat } = require("./transport");
 const { updateStatusBarModel, showStatus, flashError, showMissingApiKeyWarning } = require("./ui");
+const {
+  computeLineDiffHunks,
+  applySelectedHunks,
+  formatUnifiedDiffPreview,
+  detectFileCommentConvention,
+  isInlinePreviewSupported,
+  showInlineDiffPreview,
+  clearInlinePreview,
+  clearAllInlinePreviews,
+  registerInlineDiffPreviewFeatures,
+} = require("./inlineDiffPreview");
 
 // ══════════════════════════════════════════════════════════════════════
 // 选中代码行尾提示 + AI 行内编辑 (Cursor Cmd+K 同款) + 右键生成注释
@@ -577,6 +588,137 @@ async function applyTransformEdit(editor, targetRange, originalText, finalCode, 
   return false;
 }
 
+async function executeInlineEdit(editor, editRange, selectedText, instruction, isBlockSelection, hasTrailingCodeOnLine) {
+  const document = editor.document;
+  const cfg = config();
+  if (!getApiKey()) {
+    flashError("DS: 未配置 API key");
+    showMissingApiKeyWarning();
+    return;
+  }
+
+  const fullText = document.getText();
+  const startOff = document.offsetAt(editRange.start);
+  const endOff = document.offsetAt(editRange.end);
+  const prefixCtx = fullText.slice(Math.max(0, startOff - 6000), startOff).replace(/\r\n?/g, "\n");
+  const suffixCtx = fullText.slice(endOff, endOff + 3000).replace(/\r\n?/g, "\n");
+  const selectedNorm = selectedText.replace(/\r\n?/g, "\n");
+  const fileName = document.uri && document.uri.fsPath
+    ? path.basename(document.uri.fsPath)
+    : (document.uri ? document.uri.toString().split("/").pop() : "untitled");
+  const lang = document.languageId || "";
+
+  const systemMsg =
+    "You are an in-place code editor (NOT a chat assistant). " +
+    "Replace ONLY the code inside <SELECTED_CODE>...</SELECTED_CODE> according to the user's instruction.\n" +
+    "Rules:\n" +
+    "1. Output ONLY the replacement code for <SELECTED_CODE> — NO markdown code fences (```), NO explanations, NO preamble or trailing chatter, NO XML tags.\n" +
+    "2. Preserve the original outer/base indentation and surrounding code conventions.\n" +
+    "3. Do NOT repeat prefix or suffix code outside <SELECTED_CODE>.\n" +
+    (isBlockSelection
+      ? "4. If asked to optimize or fix bugs, apply all fixes directly in code and add concise inline comments explaining key fixes.\n"
+      : "4. SUB-LINE / EXPRESSION MODE: Output ONLY a valid inline expression/fragment matching the selection boundaries. STRICTLY FORBID adding any `//`, `/*`, or `#` comments (even if asked to explain/comment)" +
+        (hasTrailingCodeOnLine ? " — there is code after the selection on the same line, so any line comment would comment out the rest of the line!" : ".") + "\n") +
+    "5. If <SELECTED_CODE> does not include the file's import section, do NOT introduce unqualified external types, classes, or symbols (such as Java Set/HashSet/Collectors) that are not already imported in the preceding context — either reuse existing imported types or use fully-qualified names (e.g. java.util.HashSet).";
+
+  const userMsg =
+    `语言: ${lang}\n` +
+    `文件: ${fileName}\n` +
+    `模式: ${isBlockSelection ? "代码块替换（保持原有外层缩进）" : "行内片段替换（只输出替换该片段的表达式/文本）"}\n\n` +
+    (prefixCtx ? `上文代码(仅供参考，不要重复输出):\n${prefixCtx}\n\n` : "") +
+    `<SELECTED_CODE>\n${selectedNorm}\n</SELECTED_CODE>\n\n` +
+    (suffixCtx ? `下文代码(仅供参考，不要重复输出):\n${suffixCtx}\n\n` : "") +
+    `修改要求:\n${instruction}\n\n` +
+    `只输出替换 <SELECTED_CODE> 的最终代码:`;
+
+  const { thinkCfg, maxTokens } = resolveTransformBudget(cfg, Math.ceil(selectedText.length / 2) + 4000);
+  const reqOpts = {
+    channel: "command",
+    disableStop: true,
+    maxTokens,
+    timeoutMs: Math.max(cfg.get("requestTimeoutMs") || 12000, thinkCfg.minTimeoutMs, 45000),
+  };
+
+  const docUri = document.uri && typeof document.uri.toString === "function" ? document.uri.toString() : "";
+  if (docUri) clearInlinePreview(docUri);
+  const releaseActiveTransform = acquireActiveTransformEditor(docUri);
+  showStatus("DS: AI 修改中…", "$(sync~spin)");
+  try {
+    const raw = await withProgressHelper("DS: AI 正在修改选中代码…", (token, progress) =>
+      requestChat(systemMsg, userMsg, token, {
+        ...reqOpts,
+        onProgress: createTransformProgressReporter(progress),
+        progressThrottleMs: 120,
+      })
+    );
+    if (raw === null) {
+      updateStatusBarModel();
+      return;
+    }
+    if (!raw || !raw.trim()) {
+      showStatus("DS: 空响应", "$(warning)", 4000);
+      return;
+    }
+
+    const finalCode = cleanTransformOutput(raw, document, editRange, selectedText, isBlockSelection);
+    if (!finalCode || !finalCode.trim()) {
+      showStatus("DS: 模型返回为空，未修改", "$(warning)", 4000);
+      return;
+    }
+
+    const successStatus = "DS: 已完成代码修改 (Ctrl+Z 可撤销)";
+    const conflictMsg = "DS: 选中代码在生成期间已发生修改，已取消替换以免覆盖新编辑";
+
+    if (finalCode !== selectedText && isInlinePreviewSupported(cfg)) {
+      clearSelectionHint(editor);
+      showInlineDiffPreview({
+        editor,
+        targetRange: editRange,
+        originalText: selectedText,
+        proposedText: finalCode,
+        successStatus,
+        conflictMsg,
+        retryFn: async () => {
+          if (!editor || !editor.document || isEditorReadonly(editor)) return;
+          if (editor.document.getText(editRange) !== selectedText) {
+            vscode.window.showWarningMessage(
+              "DS: 选中代码在预览期间已发生修改，已取消重试以免覆盖新编辑"
+            );
+            return;
+          }
+          await executeInlineEdit(
+            editor,
+            editRange,
+            selectedText,
+            instruction,
+            isBlockSelection,
+            hasTrailingCodeOnLine
+          );
+        },
+        onAfterApply: (appliedEditor, flashRange) => {
+          flashAppliedRange(appliedEditor, flashRange);
+          clearSelectionHint(appliedEditor);
+        },
+      });
+      return;
+    }
+
+    await applyTransformEdit(
+      editor,
+      editRange,
+      selectedText,
+      finalCode,
+      successStatus,
+      conflictMsg
+    );
+  } catch (e) {
+    updateStatusBarModel();
+    flashError("DS: 修改失败 " + String(e.message).slice(0, 40));
+  } finally {
+    releaseActiveTransform();
+  }
+}
+
 async function inlineEditCommand(presetInstruction) {
   const editor = vscode.window.activeTextEditor;
   if (!editor || !editor.document) {
@@ -622,104 +764,51 @@ async function inlineEditCommand(presetInstruction) {
     ? rawInstruction.replace(/[，,]?\s*在关键修复处添加简明行内注释说明/g, "")
     : rawInstruction;
 
-  const cfg = config();
-  if (!getApiKey()) {
-    flashError("DS: 未配置 API key");
-    showMissingApiKeyWarning();
-    return;
-  }
-
-  const fullText = document.getText();
-  const startOff = document.offsetAt(editRange.start);
-  const endOff = document.offsetAt(editRange.end);
-  const prefixCtx = fullText.slice(Math.max(0, startOff - 6000), startOff).replace(/\r\n?/g, "\n");
-  const suffixCtx = fullText.slice(endOff, endOff + 3000).replace(/\r\n?/g, "\n");
-  const selectedNorm = selectedText.replace(/\r\n?/g, "\n");
-  const fileName = document.uri && document.uri.fsPath
-    ? path.basename(document.uri.fsPath)
-    : (document.uri ? document.uri.toString().split("/").pop() : "untitled");
-  const lang = document.languageId || "";
   const hasTrailingCodeOnLine = !isBlockSelection && endLineAfter.trim().length > 0;
-
-  const systemMsg =
-    "You are an in-place code editor (NOT a chat assistant). " +
-    "Replace ONLY the code inside <SELECTED_CODE>...</SELECTED_CODE> according to the user's instruction.\n" +
-    "Rules:\n" +
-    "1. Output ONLY the replacement code for <SELECTED_CODE> — NO markdown code fences (```), NO explanations, NO preamble or trailing chatter, NO XML tags.\n" +
-    "2. Preserve the original outer/base indentation and surrounding code conventions.\n" +
-    "3. Do NOT repeat prefix or suffix code outside <SELECTED_CODE>.\n" +
-    (isBlockSelection
-      ? "4. If asked to optimize or fix bugs, apply all fixes directly in code and add concise inline comments explaining key fixes.\n"
-      : "4. SUB-LINE / EXPRESSION MODE: Output ONLY a valid inline expression/fragment matching the selection boundaries. STRICTLY FORBID adding any `//`, `/*`, or `#` comments (even if asked to explain/comment)" +
-        (hasTrailingCodeOnLine ? " — there is code after the selection on the same line, so any line comment would comment out the rest of the line!" : ".") + "\n") +
-    "5. If <SELECTED_CODE> does not include the file's import section, do NOT introduce unqualified external types, classes, or symbols (such as Java Set/HashSet/Collectors) that are not already imported in the preceding context — either reuse existing imported types or use fully-qualified names (e.g. java.util.HashSet).";
-
-  const userMsg =
-    `语言: ${lang}\n` +
-    `文件: ${fileName}\n` +
-    `模式: ${isBlockSelection ? "代码块替换（保持原有外层缩进）" : "行内片段替换（只输出替换该片段的表达式/文本）"}\n\n` +
-    (prefixCtx ? `上文代码(仅供参考，不要重复输出):\n${prefixCtx}\n\n` : "") +
-    `<SELECTED_CODE>\n${selectedNorm}\n</SELECTED_CODE>\n\n` +
-    (suffixCtx ? `下文代码(仅供参考，不要重复输出):\n${suffixCtx}\n\n` : "") +
-    `修改要求:\n${instruction}\n\n` +
-    `只输出替换 <SELECTED_CODE> 的最终代码:`;
-
-  const { thinkCfg, maxTokens } = resolveTransformBudget(cfg, Math.ceil(selectedText.length / 2) + 4000);
-  const reqOpts = {
-    channel: "command",
-    disableStop: true,
-    maxTokens,
-    timeoutMs: Math.max(cfg.get("requestTimeoutMs") || 12000, thinkCfg.minTimeoutMs, 45000),
-  };
-
-  const docUri = document.uri && typeof document.uri.toString === "function" ? document.uri.toString() : "";
-  const releaseActiveTransform = acquireActiveTransformEditor(docUri);
-  showStatus("DS: AI 修改中…", "$(sync~spin)");
-  try {
-    const raw = await withProgressHelper("DS: AI 正在修改选中代码…", (token, progress) =>
-      requestChat(systemMsg, userMsg, token, {
-        ...reqOpts,
-        onProgress: createTransformProgressReporter(progress),
-        progressThrottleMs: 120,
-      })
-    );
-    if (raw === null) {
-      updateStatusBarModel();
-      return;
-    }
-    if (!raw || !raw.trim()) {
-      showStatus("DS: 空响应", "$(warning)", 4000);
-      return;
-    }
-
-    const finalCode = cleanTransformOutput(raw, document, editRange, selectedText, isBlockSelection);
-    if (!finalCode || !finalCode.trim()) {
-      showStatus("DS: 模型返回为空，未修改", "$(warning)", 4000);
-      return;
-    }
-
-    await applyTransformEdit(
-      editor,
-      editRange,
-      selectedText,
-      finalCode,
-      "DS: 已完成代码修改 (Ctrl+Z 可撤销)",
-      "DS: 选中代码在生成期间已发生修改，已取消替换以免覆盖新编辑"
-    );
-  } catch (e) {
-    updateStatusBarModel();
-    flashError("DS: 修改失败 " + String(e.message).slice(0, 40));
-  } finally {
-    releaseActiveTransform();
-  }
+  await executeInlineEdit(editor, editRange, selectedText, instruction, isBlockSelection, hasTrailingCodeOnLine);
 }
 
-function commentStyleFor(languageId) {
+function commentStyleFor(languageId, convention = "zh") {
   const lang = String(languageId || "").toLowerCase();
+  if (convention === "en") {
+    const plainDocRuleEn =
+      "Write concise, idiomatic plain-English documentation comments (1-3 lines for simple types/methods; include @param / @return / @throws ONLY when parameters, non-void return values, or thrown exceptions exist)." +
+      "STRICTLY FORBID any HTML tags (<p>, </p>, <br>, <ul>, <li>, <code>) or Javadoc inline tags ({@link}, {@code}, {@literal}) — mention type or method names directly in plain English prose (e.g., \"Fly interface\", \"fly()\", never \"{@link Fly}\" or \"{@code fly()}\")." +
+      "Skip declarations that already have clear, adequate documentation instead of stacking duplicate comments; if a brief redundant // comment sits immediately above a declaration, merge it cleanly into a single /** ... */ doc comment.";
+    if (lang === "java") {
+      return "Java style: Use /** ... */ English Javadoc on classes/interfaces/enums/methods/constructors/key fields, and concise // English inline comments in complex branches." + plainDocRuleEn;
+    }
+    if (lang === "javascript" || lang === "typescript" || lang === "javascriptreact" || lang === "typescriptreact") {
+      return "JS/TS style: Use /** ... */ English JSDoc on functions/classes/methods/exported interfaces, and concise // English inline comments on key logic." + plainDocRuleEn;
+    }
+    if (lang === "python") {
+      return 'Python style: For whole-file comments place a module """...""" docstring at the very top before imports (right after shebang/encoding declaration if present, per PEP 257); use """...""" English docstrings on classes/functions/methods (documenting parameters and return values) and concise # English inline comments in complex branches. Do NOT duplicate existing docstrings.';
+    }
+    if (lang === "go") {
+      return "Go style: Use standard // IdentifierName ... English doc comments above types/functions/methods, and concise // English inline comments on key logic. Do NOT duplicate existing doc comments.";
+    }
+    if (lang === "rust") {
+      return "Rust style: Use /// English doc comments above structs/enums/traits/functions/methods, and concise // English inline comments on key logic. Do NOT duplicate existing doc comments.";
+    }
+    if (lang === "csharp") {
+      return "C# style: Use /// <summary>...</summary> English XML doc comments above types/methods, and concise // English inline comments on key logic. Do NOT duplicate existing doc comments.";
+    }
+    if (C_FAMILY_LANGS.has(lang)) {
+      return "Style: Use /** ... */ or /// English doc comments above types/functions/methods, and concise // English inline comments in complex branches." + plainDocRuleEn;
+    }
+    if (DASH_COMMENT_LANGS.has(lang)) {
+      return "Style: Use -- English comments to explain modules, functions, and key logic without duplicating existing comments.";
+    }
+    if (lang === "html" || lang === "xml" || lang === "svg" || lang === "vue") {
+      return "Style: Use <!-- ... --> English comments to explain main structures and sections without duplicating existing comments.";
+    }
+    return `Style: Use ${commentPrefix(lang)} English comments to explain main definitions and key logic without duplicating existing comments.`;
+  }
+
   const plainDocRule =
     "使用简洁自然的纯文本中文说明(简单类/方法 1-3 行即可; 仅在确实存在参数、非 void 返回值或抛出异常时才写 @param / @return / @throws)。" +
     "严禁使用任何 HTML 标签(<p>、</p>、<br>、<ul>、<li>、<code>)或 Javadoc 内联标签({@link}、{@code}、{@literal}), 直接在中文叙述中写出类型或方法名(如“Fly 接口”、“fly()”, 不要写“{@link Fly}”、“{@code fly()}”)。" +
-    "若方法/字段/类型上方紧邻已有简短 // 注释(如“// 抽象方法”), 请将其语义合并进单个 /** ... */ 文档注释中, 不要保留冗余的 // + /** ... */ 堆叠注释。";
+    "若类/方法/字段上方已有清晰完整的文档注释，请勿重复叠加冗余注释；若方法/字段/类型上方紧邻已有简短 // 注释(如“// 抽象方法”), 请将其语义合并进单个 /** ... */ 文档注释中, 不要保留冗余的 // + /** ... */ 堆叠注释。";
   if (lang === "java") {
     return "Java 规范: 类/接口/枚举/方法/构造器/关键字段使用 /** ... */ 中文 Javadoc, 复杂分支内使用简明 // 中文行内注释。" + plainDocRule;
   }
@@ -727,27 +816,27 @@ function commentStyleFor(languageId) {
     return "JS/TS 规范: 函数/类/方法/导出接口使用 /** ... */ 中文 JSDoc, 关键逻辑处使用简明 // 中文行内注释。" + plainDocRule;
   }
   if (lang === "python") {
-    return 'Python 规范: 全文件注释时将模块 """...""" docstring 放在文件最顶部 import 语句之前(如有 shebang/编码声明则紧跟其后，符合 PEP 257); 类/函数/方法使用 """...""" 中文 docstring(写清参数与返回值), 复杂分支内使用简明 # 中文行内注释';
+    return 'Python 规范: 全文件注释时将模块 """...""" docstring 放在文件最顶部 import 语句之前(如有 shebang/编码声明则紧跟其后，符合 PEP 257); 类/函数/方法使用 """...""" 中文 docstring(写清参数与返回值), 复杂分支内使用简明 # 中文行内注释；已有清晰 docstring 的定义不要重复添加';
   }
   if (lang === "go") {
-    return "Go 规范: 类型/函数/方法上方使用标准 // 标识符名称 ... 中文文档注释, 关键逻辑处使用简明 // 中文行内注释";
+    return "Go 规范: 类型/函数/方法上方使用标准 // 标识符名称 ... 中文文档注释, 关键逻辑处使用简明 // 中文行内注释；已有清晰文档注释的定义不要重复添加";
   }
   if (lang === "rust") {
-    return "Rust 规范: 结构体/枚举/Trait/函数/方法上方使用 /// 中文文档注释, 关键逻辑处使用简明 // 中文行内注释";
+    return "Rust 规范: 结构体/枚举/Trait/函数/方法上方使用 /// 中文文档注释, 关键逻辑处使用简明 // 中文行内注释；已有清晰文档注释的定义不要重复添加";
   }
   if (lang === "csharp") {
-    return "C# 规范: 类型/方法上方使用 /// <summary>...</summary> 中文 XML 文档注释, 关键逻辑处使用简明 // 中文行内注释";
+    return "C# 规范: 类型/方法上方使用 /// <summary>...</summary> 中文 XML 文档注释, 关键逻辑处使用简明 // 中文行内注释；已有清晰文档注释的定义不要重复添加";
   }
   if (C_FAMILY_LANGS.has(lang)) {
     return "规范: 类型/函数/方法上方使用 /** ... */ 或 /// 中文文档注释, 复杂分支内使用简明 // 中文行内注释。" + plainDocRule;
   }
   if (DASH_COMMENT_LANGS.has(lang)) {
-    return "规范: 使用 -- 中文注释说明模块、函数与关键逻辑";
+    return "规范: 使用 -- 中文注释说明模块、函数与关键逻辑，已有清晰注释处不要重复添加";
   }
   if (lang === "html" || lang === "xml" || lang === "svg" || lang === "vue") {
-    return "规范: 使用 <!-- ... --> 中文注释说明主要结构与模块";
+    return "规范: 使用 <!-- ... --> 中文注释说明主要结构与模块，已有清晰注释处不要重复添加";
   }
-  return `规范: 使用 ${commentPrefix(lang)} 中文注释说明主要定义与关键逻辑`;
+  return `规范: 使用 ${commentPrefix(lang)} 中文注释说明主要定义与关键逻辑，已有清晰注释处不要重复添加`;
 }
 
 async function runCommentGeneration(editor, targetRange, isWholeFile) {
@@ -771,8 +860,9 @@ async function runCommentGeneration(editor, targetRange, isWholeFile) {
   const fileName = document.uri && document.uri.fsPath
     ? path.basename(document.uri.fsPath)
     : (document.uri ? document.uri.toString().split("/").pop() : "untitled");
-  const styleDesc = commentStyleFor(lang);
   const fullText = document.getText();
+  const convention = detectFileCommentConvention(fullText, lang);
+  const styleDesc = commentStyleFor(lang, convention);
   const startOff = document.offsetAt(targetRange.start);
   const endOff = document.offsetAt(targetRange.end);
   const prefixCtx = !isWholeFile
@@ -783,25 +873,41 @@ async function runCommentGeneration(editor, targetRange, isWholeFile) {
     : "";
   const targetNorm = targetText.replace(/\r\n?/g, "\n");
 
-  const systemMsg =
-    "You are an automated code documentation & commenting tool (NOT a chat assistant or refactorer).\n" +
-    "Your ONLY job is to add clear, concise Chinese doc comments and inline comments to <TARGET_CODE>.\n" +
-    "STRICT INVARIANTS:\n" +
-    "1. ONLY add, enrich, or consolidate comments (you may merge a brief redundant `//` comment immediately above a declaration into a single clean doc comment rather than leaving stacked `//` + `/** ... */` clutter). NEVER delete, modify, rename, reorder, simplify, or abbreviate ANY existing executable code, imports, packages, annotations/decorators, signatures, literals, or statements.\n" +
-    "2. NEVER output omission placeholders such as `...`, `// ... 其余代码`, `// ... existing code`, `/* ... */`, `# ... 省略`. Output the COMPLETE <TARGET_CODE> with comments added.\n" +
-    "3. Output ONLY the resulting code — NO markdown code fences (```), NO explanations, NO XML tags.\n" +
-    "4. Write concise plain-Chinese `/** ... */` doc comments (1-3 lines for simple types/methods; include @param/@return/@throws ONLY when applicable). STRICTLY FORBID HTML tags (`<p>`, `</p>`, `<br>`, `<ul>`, `<li>`, `<code>`) and Javadoc inline tags (`{@link}`, `{@code}`, `{@literal}`) inside `/** ... */` doc comments — write plain type/method names directly in prose.\n" +
-    "5. Preserve the original indentation and code lines faithfully.";
+  const systemMsg = convention === "en"
+    ? "You are an automated code documentation & commenting tool (NOT a chat assistant or refactorer).\n" +
+      "Your ONLY job is to add clear, concise English doc comments and inline comments to <TARGET_CODE> matching the existing English codebase style.\n" +
+      "STRICT INVARIANTS:\n" +
+      "1. ONLY add, enrich, or consolidate comments (skip declarations that already have clear, adequate documentation instead of adding duplicate comments; you may merge a brief redundant `//` comment immediately above a declaration into a single clean doc comment rather than leaving stacked `//` + `/** ... */` clutter). NEVER delete, modify, rename, reorder, simplify, or abbreviate ANY existing executable code, imports, packages, annotations/decorators, signatures, literals, or statements.\n" +
+      "2. NEVER output omission placeholders such as `...`, `// ... rest of code`, `// ... existing code`, `/* ... */`, `# ... omitted`. Output the COMPLETE <TARGET_CODE> with comments added.\n" +
+      "3. Output ONLY the resulting code — NO markdown code fences (```), NO explanations, NO XML tags.\n" +
+      "4. Write concise plain-English `/** ... */` doc comments (1-3 lines for simple types/methods; include @param/@return/@throws ONLY when applicable). STRICTLY FORBID HTML tags (`<p>`, `</p>`, `<br>`, `<ul>`, `<li>`, `<code>`) and Javadoc inline tags (`{@link}`, `{@code}`, `{@literal}`) inside `/** ... */` doc comments — write plain type/method names directly in prose.\n" +
+      "5. Preserve the original indentation and code lines faithfully."
+    : "You are an automated code documentation & commenting tool (NOT a chat assistant or refactorer).\n" +
+      "Your ONLY job is to add clear, concise Chinese doc comments and inline comments to <TARGET_CODE>.\n" +
+      "STRICT INVARIANTS:\n" +
+      "1. ONLY add, enrich, or consolidate comments (skip declarations that already have clear, adequate doc comments instead of adding duplicate comments; you may merge a brief redundant `//` comment immediately above a declaration into a single clean doc comment rather than leaving stacked `//` + `/** ... */` clutter). NEVER delete, modify, rename, reorder, simplify, or abbreviate ANY existing executable code, imports, packages, annotations/decorators, signatures, literals, or statements.\n" +
+      "2. NEVER output omission placeholders such as `...`, `// ... 其余代码`, `// ... existing code`, `/* ... */`, `# ... 省略`. Output the COMPLETE <TARGET_CODE> with comments added.\n" +
+      "3. Output ONLY the resulting code — NO markdown code fences (```), NO explanations, NO XML tags.\n" +
+      "4. Write concise plain-Chinese `/** ... */` doc comments (1-3 lines for simple types/methods; include @param/@return/@throws ONLY when applicable). STRICTLY FORBID HTML tags (`<p>`, `</p>`, `<br>`, `<ul>`, `<li>`, `<code>`) and Javadoc inline tags (`{@link}`, `{@code}`, `{@literal}`) inside `/** ... */` doc comments — write plain type/method names directly in prose.\n" +
+      "5. Preserve the original indentation and code lines faithfully.";
 
-  const userMsg =
-    `语言: ${lang}\n` +
-    `文件: ${fileName}\n` +
-    `范围: ${isWholeFile ? "整个文件" : "选中代码块"}\n` +
-    `注释风格: ${styleDesc}\n\n` +
-    (prefixCtx ? `上文代码(仅供参考，不要重复输出):\n${prefixCtx}\n\n` : "") +
-    `<TARGET_CODE>\n${targetNorm}\n</TARGET_CODE>\n\n` +
-    (suffixCtx ? `下文代码(仅供参考，不要重复输出):\n${suffixCtx}\n\n` : "") +
-    `请为 <TARGET_CODE> 添加符合语言规范的中文文档注释与关键逻辑行内注释，完整输出所有原有代码并保留全部可执行语句:`;
+  const userMsg = convention === "en"
+    ? `Language: ${lang}\n` +
+      `File: ${fileName}\n` +
+      `Scope: ${isWholeFile ? "whole file" : "selected code block"}\n` +
+      `Comment style: ${styleDesc}\n\n` +
+      (prefixCtx ? `Preceding context (reference only, do not repeat):\n${prefixCtx}\n\n` : "") +
+      `<TARGET_CODE>\n${targetNorm}\n</TARGET_CODE>\n\n` +
+      (suffixCtx ? `Following context (reference only, do not repeat):\n${suffixCtx}\n\n` : "") +
+      `Add idiomatic English doc comments and concise inline comments to <TARGET_CODE> without duplicating existing doc comments, outputting all original code and executable statements intact:`
+    : `语言: ${lang}\n` +
+      `文件: ${fileName}\n` +
+      `范围: ${isWholeFile ? "整个文件" : "选中代码块"}\n` +
+      `注释风格: ${styleDesc}\n\n` +
+      (prefixCtx ? `上文代码(仅供参考，不要重复输出):\n${prefixCtx}\n\n` : "") +
+      `<TARGET_CODE>\n${targetNorm}\n</TARGET_CODE>\n\n` +
+      (suffixCtx ? `下文代码(仅供参考，不要重复输出):\n${suffixCtx}\n\n` : "") +
+      `请为 <TARGET_CODE> 添加符合语言规范的中文文档注释与关键逻辑行内注释（已有清晰文档注释处请勿重复堆叠），完整输出所有原有代码并保留全部可执行语句:`;
 
   const { thinkCfg, maxTokens } = resolveTransformBudget(cfg, Math.ceil(targetText.length * 0.8) + 4000);
   const reqOpts = {
@@ -812,6 +918,7 @@ async function runCommentGeneration(editor, targetRange, isWholeFile) {
   };
 
   const docUri = document.uri && typeof document.uri.toString === "function" ? document.uri.toString() : "";
+  if (docUri) clearInlinePreview(docUri);
   const releaseActiveTransform = acquireActiveTransformEditor(docUri);
   showStatus("DS: AI 生成注释中…", "$(sync~spin)");
   try {
@@ -846,13 +953,47 @@ async function runCommentGeneration(editor, targetRange, isWholeFile) {
       return;
     }
 
+    const successStatus = "DS: 已生成注释 (Ctrl+Z 可撤销)";
+    const conflictMsg = "DS: 文档在生成注释期间已修改，已取消替换以免覆盖新编辑";
+
+    if (finalCode !== targetText && isInlinePreviewSupported(cfg)) {
+      clearSelectionHint(editor);
+      showInlineDiffPreview({
+        editor,
+        targetRange,
+        originalText: targetText,
+        proposedText: finalCode,
+        successStatus,
+        conflictMsg,
+        retryFn: async () => {
+          if (!editor || !editor.document || isEditorReadonly(editor)) return;
+          const curDoc = editor.document;
+          const nextRange = isWholeFile
+            ? new vscode.Range(new vscode.Position(0, 0), curDoc.positionAt(curDoc.getText().length))
+            : targetRange;
+          if (!isWholeFile && curDoc.getText(targetRange) !== targetText) {
+            vscode.window.showWarningMessage(
+              "DS: 文档在预览期间已修改，已取消重试以免覆盖新编辑"
+            );
+            return;
+          }
+          await runCommentGeneration(editor, nextRange, isWholeFile);
+        },
+        onAfterApply: (appliedEditor, flashRange) => {
+          flashAppliedRange(appliedEditor, flashRange);
+          clearSelectionHint(appliedEditor);
+        },
+      });
+      return;
+    }
+
     await applyTransformEdit(
       editor,
       targetRange,
       targetText,
       finalCode,
-      "DS: 已生成注释 (Ctrl+Z 可撤销)",
-      "DS: 文档在生成注释期间已修改，已取消替换以免覆盖新编辑"
+      successStatus,
+      conflictMsg
     );
   } catch (e) {
     updateStatusBarModel();
@@ -1089,6 +1230,8 @@ function registerInlineTransformFeatures(context, selectors) {
       scheduleSelectionHint(editor);
     })
   );
+
+  registerInlineDiffPreviewFeatures(context, selectors);
 }
 
 module.exports = {
@@ -1106,6 +1249,14 @@ module.exports = {
   applyTransformEdit,
   inlineEditCommand,
   commentStyleFor,
+  detectFileCommentConvention,
+  computeLineDiffHunks,
+  applySelectedHunks,
+  formatUnifiedDiffPreview,
+  isInlinePreviewSupported,
+  clearInlinePreview,
+  clearAllInlinePreviews,
+  registerInlineDiffPreviewFeatures,
   runCommentGeneration,
   generateCommentsCommand,
   generateFileCommentsCommand,

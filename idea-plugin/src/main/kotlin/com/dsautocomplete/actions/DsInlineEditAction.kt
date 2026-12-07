@@ -90,6 +90,7 @@ class DsInlineEditAction : AnAction() {
                 DsEditorSupport.notify(project, "当前文档为只读，无法修改代码", NotificationType.INFORMATION)
                 return
             }
+            DsInlineDiffPreview.dismissPreviewForEditor(editor)
             val selection = DsSelectionHelper.extractTrimmedSelection(editor, psiFile)
             if (selection == null) {
                 DsEditorSupport.notify(project, "请先选中需要修改的代码片段", NotificationType.INFORMATION)

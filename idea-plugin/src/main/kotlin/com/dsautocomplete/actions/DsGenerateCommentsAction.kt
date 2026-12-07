@@ -12,8 +12,9 @@ import com.intellij.openapi.ui.Messages
 import com.intellij.psi.PsiFile
 
 /**
- * Generates Chinese doc and inline comments for the current trimmed selection or whole file
- * (with large-file confirmation and strict lexer verification via [CodeLexer.verifyCodePreserved]).
+ * Generates English or Chinese doc and inline comments matching the file's existing comment
+ * convention for the current trimmed selection or whole file (with large-file confirmation
+ * and strict lexer verification via [CodeLexer.verifyCodePreserved]).
  */
 class DsGenerateCommentsAction : AnAction() {
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
@@ -38,6 +39,7 @@ class DsGenerateCommentsAction : AnAction() {
                 DsEditorSupport.notify(project, "当前文档为只读，无法生成注释", NotificationType.INFORMATION)
                 return
             }
+            DsInlineDiffPreview.dismissPreviewForEditor(editor)
 
             if (editor.selectionModel.hasSelection()) {
                 val selection = DsSelectionHelper.extractTrimmedSelection(
