@@ -1,6 +1,9 @@
 package com.dsautocomplete.ui
 
 import com.dsautocomplete.core.model.CompletionLengthMode
+import com.dsautocomplete.core.telemetry.TelemetrySnapshot
+import com.dsautocomplete.core.transport.CircuitState
+import com.dsautocomplete.core.transport.CircuitStatus
 import com.dsautocomplete.settings.DsEditorSupport
 import com.dsautocomplete.settings.DsRuntimeService
 import com.dsautocomplete.settings.DsSettingsService
@@ -82,41 +85,34 @@ class DsStatusBarWidgetFactory : StatusBarWidgetFactory {
             }
 
             val settings = DsSettingsService.getInstance().state
-            val thinkShort = settings.effectiveThinkingLevel().shortLabel
-            if (!settings.enabled) {
-                return "DS: 已暂停 · $thinkShort"
-            }
-
-            val modelLabel = DsControlCenter.formatShortModelLabel(settings.effectiveModel())
             val activeLang = activeEditorLanguageId()
-            if (activeLang.isNotEmpty() && settings.isLanguageDisabled(activeLang)) {
-                return "DS: $modelLabel (已禁用) · $thinkShort"
-            }
-            val lengthMode = settings.effectiveCompletionLengthMode()
-            val modePart = if (lengthMode != CompletionLengthMode.SMART) " · ${lengthMode.shortLabel}" else ""
-            return "DS: $modelLabel$modePart · $thinkShort"
+            val circuit = runtime.transport.getCircuitStatus(settings.effectiveApiBase())
+            return formatStatusBarText(
+                enabled = settings.enabled,
+                modelLabel = DsControlCenter.formatShortModelLabel(settings.effectiveModel()),
+                thinkShort = settings.effectiveThinkingLevel().shortLabel,
+                lengthMode = settings.effectiveCompletionLengthMode(),
+                languageDisabled = activeLang.isNotEmpty() && settings.isLanguageDisabled(activeLang),
+                circuit = circuit,
+            )
         }
 
         override fun getTooltipText(): String {
             val runtime = DsRuntimeService.getInstance()
             val settings = DsSettingsService.getInstance().state
-            val model = settings.effectiveModel()
-            val lengthMode = settings.effectiveCompletionLengthMode()
-            val thinking = settings.effectiveThinkingLevel()
             val activeLang = activeEditorLanguageId()
             val stats = runtime.telemetry.snapshot()
-            val ttftPart = if (stats.hasTtftSample) {
-                " · 首字 ${stats.lastTtftMs}ms (均值 ${stats.avgTtftMs}ms)"
-            } else {
-                ""
-            }
-            val langPart = if (activeLang.isNotEmpty()) " ($activeLang)" else ""
-            val statusPart = when {
-                !settings.enabled -> " · 已暂停自动补全"
-                activeLang.isNotEmpty() && settings.isLanguageDisabled(activeLang) -> " · 当前语言已禁用"
-                else -> ""
-            }
-            return "DeepSeek: $model$statusPart · 粒度: ${lengthMode.shortLabel} · 思考: ${thinking.label}$langPart$ttftPart (点击打开控制中心)"
+            val circuit = runtime.transport.getCircuitStatus(settings.effectiveApiBase())
+            return formatStatusBarTooltip(
+                model = settings.effectiveModel(),
+                enabled = settings.enabled,
+                lengthMode = settings.effectiveCompletionLengthMode(),
+                thinkingLabel = settings.effectiveThinkingLevel().label,
+                activeLang = activeLang,
+                languageDisabled = activeLang.isNotEmpty() && settings.isLanguageDisabled(activeLang),
+                stats = stats,
+                circuit = circuit,
+            )
         }
 
         override fun getAlignment(): Float = Component.CENTER_ALIGNMENT
@@ -154,6 +150,71 @@ class DsStatusBarWidgetFactory : StatusBarWidgetFactory {
             }
             if (vf == null && psiFile == null) return ""
             return DsEditorSupport.resolveLanguageId(psiFile, vf)
+        }
+    }
+
+    companion object {
+        internal fun formatStatusBarText(
+            enabled: Boolean,
+            modelLabel: String,
+            thinkShort: String,
+            lengthMode: CompletionLengthMode,
+            languageDisabled: Boolean,
+            circuit: CircuitStatus?,
+        ): String {
+            if (!enabled) {
+                return "DS: 已暂停 · $thinkShort"
+            }
+            if (languageDisabled) {
+                return "DS: $modelLabel (已禁用) · $thinkShort"
+            }
+            val modePart = if (lengthMode != CompletionLengthMode.SMART) " · ${lengthMode.shortLabel}" else ""
+            val circuitPart = when (circuit?.state) {
+                CircuitState.OPEN -> {
+                    val sec = ((circuit.remainingCooldownMs + 999L) / 1000L).coerceAtLeast(1L)
+                    " [熔断 ${sec}s]"
+                }
+                CircuitState.HALF_OPEN -> " [探测中]"
+                else -> ""
+            }
+            return "DS: $modelLabel$modePart$circuitPart · $thinkShort"
+        }
+
+        internal fun formatStatusBarTooltip(
+            model: String,
+            enabled: Boolean,
+            lengthMode: CompletionLengthMode,
+            thinkingLabel: String,
+            activeLang: String,
+            languageDisabled: Boolean,
+            stats: TelemetrySnapshot,
+            circuit: CircuitStatus?,
+        ): String {
+            val ttftPart = if (stats.hasTtftSample) {
+                val pctPart = if (stats.p50TtftMs > 0L || stats.p95TtftMs > 0L) {
+                    " · P50 ${stats.p50TtftMs}ms / P95 ${stats.p95TtftMs}ms"
+                } else {
+                    ""
+                }
+                " · 首字 ${stats.lastTtftMs}ms (均值 ${stats.avgTtftMs}ms)$pctPart"
+            } else {
+                ""
+            }
+            val circuitPart = when (circuit?.state) {
+                CircuitState.OPEN -> {
+                    val sec = ((circuit.remainingCooldownMs + 999L) / 1000L).coerceAtLeast(1L)
+                    " · 熔断冷却 ${sec}s"
+                }
+                CircuitState.HALF_OPEN -> " · 熔断探测中"
+                else -> " · 链路: CLOSED"
+            }
+            val langPart = if (activeLang.isNotEmpty()) " ($activeLang)" else ""
+            val statusPart = when {
+                !enabled -> " · 已暂停自动补全"
+                languageDisabled -> " · 当前语言已禁用"
+                else -> ""
+            }
+            return "DeepSeek: $model$statusPart · 粒度: ${lengthMode.shortLabel} · 思考: $thinkingLabel$langPart$ttftPart$circuitPart (点击打开控制中心)"
         }
     }
 }

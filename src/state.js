@@ -11,11 +11,21 @@ function createDefaultStats() {
     accepted: 0,
     rejected: 0,
     cacheHits: 0,
+    coalesceHits: 0,
+    negativeCacheHits: 0,
+    circuitOpenSkips: 0,
     requests: 0,
     retries: 0,
+    errors: 0,
     tokensUsed: 0,
     lastTtftMs: 0,
     avgTtftMs: 0,
+    p50TtftMs: 0,
+    p95TtftMs: 0,
+    lastLatencyMs: 0,
+    avgLatencyMs: 0,
+    p50LatencyMs: 0,
+    p95LatencyMs: 0,
   };
 }
 
@@ -35,9 +45,14 @@ const state = {
   stats: createDefaultStats(),
   statsSaveTimer: null,
 
-  // Completion LRU cache, fast line-indexed cache, SecretStorage API key cache, and discovered models
+  // Completion LRU cache, fast line-indexed cache, negative cache, circuit breakers, SecretStorage API key cache, and discovered models
   cache: new Map(), // key -> { text, time, ... }
   cacheFastIndex: new Map(), // lineBucketKey -> Map(entryKey -> entry)
+  negativeCache: new Map(), // key -> { uri, reason, createdAt, ttlMs }
+  circuitBreakers: new Map(), // normalizedApiBase -> breaker state
+  ttftSamples: [], // ring buffer of up to 64 TTFT samples (ms)
+  latencySamples: [], // ring buffer of up to 64 total-latency samples (ms)
+  diagnosticEvents: [], // ring buffer of up to 20 DiagnosticEvent records
   coalescerSlot: null, // active in-flight coalescer slot
   speculativePrefetchTimer: null,
   secretApiKey: "",
@@ -107,6 +122,7 @@ function clearCoalescerState() {
 function clearCaches() {
   state.cache.clear();
   state.cacheFastIndex.clear();
+  if (state.negativeCache) state.negativeCache.clear();
   clearCoalescerState();
   state.importCache = { uri: "", version: -1, imports: "" };
   state.outlineCache = { uri: "", version: -1, text: "" };
@@ -135,6 +151,10 @@ function resetTransientState() {
   state.currentRequest = null;
   state.activeRequests.autocomplete = null;
   state.activeRequests.command = null;
+  if (state.circuitBreakers) state.circuitBreakers.clear();
+  state.ttftSamples = [];
+  state.latencySamples = [];
+  state.diagnosticEvents = [];
   state.activeTransformEditors.clear();
   if (state.agents) {
     if (state.agents.http && typeof state.agents.http.destroy === "function") {

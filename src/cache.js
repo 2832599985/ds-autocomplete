@@ -14,6 +14,9 @@ const CACHE_TTL = 5 * 60 * 1000;
 const FAST_CACHE_TTL = 30 * 1000;
 const MAX_COALESCE_TYPED_CHARS = 24;
 const DEFAULT_COALESCE_GRACE_MS = 350;
+const NEGATIVE_CACHE_MAX = 64;
+const NEGATIVE_EMPTY_TTL_MS = 8000;
+const NEGATIVE_REJECT_TTL_MS = 12000;
 
 function hashStr(s) {
   return crypto
@@ -464,18 +467,133 @@ InFlightCompletionCoalescer.tryAdopt = (...a) => coalescerInstance.tryAdopt(...a
 InFlightCompletionCoalescer.detachWithGrace = (...a) => coalescerInstance.detachWithGrace(...a);
 InFlightCompletionCoalescer.clear = () => coalescerInstance.clear();
 
+let negativeNowProvider = () => Date.now();
+
+function setNegativeCacheNowProvider(fn) {
+  negativeNowProvider = typeof fn === "function" ? fn : () => Date.now();
+}
+
+function normalizeNegativeQuery(query) {
+  if (!query || typeof query !== "object") return null;
+  const lineNum = Number(query.line);
+  if (!Number.isFinite(lineNum)) return null;
+  return {
+    model: String(query.model || ""),
+    uri: String(query.uri || ""),
+    line: lineNum,
+    linePrefix: typeof query.linePrefix === "string" ? query.linePrefix : "",
+    suffixHead: String(query.suffixHead || ""),
+  };
+}
+
+function makeNegativeKey(q) {
+  return JSON.stringify([q.model, q.uri, q.line, q.linePrefix, q.suffixHead]);
+}
+
+function pruneExpiredNegativeEntries(now) {
+  if (!state.negativeCache || state.negativeCache.size === 0) return;
+  for (const [k, entry] of state.negativeCache.entries()) {
+    if (!entry || now - entry.createdAt > entry.ttlMs) {
+      state.negativeCache.delete(k);
+    }
+  }
+}
+
+function negativeCacheSet(query, reason = "empty", ttlMs) {
+  const q = normalizeNegativeQuery(query);
+  if (!q) return false;
+  if (!state.negativeCache) state.negativeCache = new Map();
+  const key = makeNegativeKey(q);
+  const normReason = String(reason || "empty");
+  let effectiveTtl;
+  if (ttlMs !== undefined && ttlMs !== null) {
+    if (typeof ttlMs !== "number" || !Number.isFinite(ttlMs) || ttlMs <= 0) {
+      state.negativeCache.delete(key);
+      return false;
+    }
+    effectiveTtl = ttlMs;
+  } else {
+    effectiveTtl = normReason === "rejected" ? NEGATIVE_REJECT_TTL_MS : NEGATIVE_EMPTY_TTL_MS;
+  }
+
+  const now = negativeNowProvider();
+  state.negativeCache.delete(key);
+  state.negativeCache.set(key, {
+    uri: q.uri,
+    reason: normReason,
+    createdAt: now,
+    ttlMs: effectiveTtl,
+  });
+
+  if (state.negativeCache.size > NEGATIVE_CACHE_MAX) {
+    pruneExpiredNegativeEntries(now);
+    while (state.negativeCache.size > NEGATIVE_CACHE_MAX) {
+      const oldestKey = state.negativeCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      state.negativeCache.delete(oldestKey);
+    }
+  }
+  return true;
+}
+
+function negativeCacheGet(query) {
+  if (!state.negativeCache || state.negativeCache.size === 0) return null;
+  const q = normalizeNegativeQuery(query);
+  if (!q) return null;
+  const key = makeNegativeKey(q);
+  const entry = state.negativeCache.get(key);
+  if (!entry) return null;
+  const now = negativeNowProvider();
+  if (now - entry.createdAt > entry.ttlMs) {
+    state.negativeCache.delete(key);
+    return null;
+  }
+  state.negativeCache.delete(key);
+  state.negativeCache.set(key, entry);
+  statBump("negativeCacheHits");
+  return entry.reason;
+}
+
+function negativeCacheClear(uri) {
+  if (!state.negativeCache) return;
+  if (uri === undefined || uri === null || uri === "") {
+    state.negativeCache.clear();
+    return;
+  }
+  const targetUri = String(uri);
+  for (const [k, entry] of state.negativeCache.entries()) {
+    if (entry && entry.uri === targetUri) {
+      state.negativeCache.delete(k);
+    }
+  }
+}
+
+function negativeCacheSize() {
+  if (!state.negativeCache || state.negativeCache.size === 0) return 0;
+  pruneExpiredNegativeEntries(negativeNowProvider());
+  return state.negativeCache.size;
+}
+
 module.exports = {
   CACHE_MAX,
   CACHE_TTL,
   FAST_CACHE_TTL,
   MAX_COALESCE_TYPED_CHARS,
   DEFAULT_COALESCE_GRACE_MS,
+  NEGATIVE_CACHE_MAX,
+  NEGATIVE_EMPTY_TTL_MS,
+  NEGATIVE_REJECT_TTL_MS,
   hashStr,
   cacheKey,
   cacheGet,
   cacheGetFastHit,
   cacheGetSliding,
   cacheSet,
+  setNegativeCacheNowProvider,
+  negativeCacheSet,
+  negativeCacheGet,
+  negativeCacheClear,
+  negativeCacheSize,
   InFlightCompletionCoalescer,
   inFlightCoalescer: coalescerInstance,
   RECENT_MAX,

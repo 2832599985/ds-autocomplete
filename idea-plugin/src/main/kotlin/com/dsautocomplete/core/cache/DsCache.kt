@@ -5,9 +5,9 @@ import com.dsautocomplete.core.model.RecentEdit
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -188,8 +188,8 @@ class PrefixSlidingCache(
 
 class InFlightCompletionCoalescer(
     private val orphanGraceMs: Long = 350L,
-    private val scheduler: ScheduledExecutorService = defaultScheduler,
-) {
+    private val scheduler: ScheduledExecutorService? = null,
+) : AutoCloseable {
     data class AdoptedInFlight(
         val typedExtra: String,
         val future: CompletableFuture<String?>,
@@ -245,8 +245,31 @@ class InFlightCompletionCoalescer(
     )
 
     private val lock = Any()
+    private val schedulerLock = Any()
+    private val closed = AtomicBoolean(false)
+    @Volatile
+    private var ownedScheduler: ScheduledExecutorService? = null
     private val nextId = AtomicLong(0L)
     private var activeSlot: ActiveSlot? = null
+
+    private fun getOrCreateScheduler(): ScheduledExecutorService? {
+        if (closed.get()) return null
+        if (scheduler != null) return scheduler
+        synchronized(schedulerLock) {
+            if (closed.get()) return null
+            val existing = ownedScheduler
+            if (existing != null) return existing
+            val created = ScheduledThreadPoolExecutor(1) { r ->
+                Thread(r, "ds-inflight-coalescer").apply {
+                    isDaemon = true
+                }
+            }.apply {
+                removeOnCancelPolicy = true
+            }
+            ownedScheduler = created
+            return created
+        }
+    }
 
     fun hasCompatibleInFlight(
         model: String,
@@ -352,6 +375,17 @@ class InFlightCompletionCoalescer(
         postAction?.invoke()
     }
 
+    override fun close() {
+        closed.set(true)
+        cancelAll()
+        val toShutdown = synchronized(schedulerLock) {
+            val s = ownedScheduler
+            ownedScheduler = null
+            s
+        }
+        toShutdown?.shutdownNow()
+    }
+
     private fun isCompatibleLocked(
         slot: ActiveSlot?,
         model: String,
@@ -375,13 +409,18 @@ class InFlightCompletionCoalescer(
         slot.graceToken++
         val token = slot.graceToken
         slot.graceFuture?.cancel(false)
-        val scheduled = try {
-            scheduler.schedule(
-                { onGraceTimeout(slot, token) },
-                orphanGraceMs,
-                TimeUnit.MILLISECONDS,
-            )
-        } catch (_: Throwable) {
+        val targetScheduler = getOrCreateScheduler()
+        val scheduled = if (targetScheduler != null) {
+            try {
+                targetScheduler.schedule(
+                    { onGraceTimeout(slot, token) },
+                    orphanGraceMs,
+                    TimeUnit.MILLISECONDS,
+                )
+            } catch (_: Throwable) {
+                null
+            }
+        } else {
             null
         }
         if (scheduled == null) {
@@ -433,14 +472,125 @@ class InFlightCompletionCoalescer(
 
     companion object {
         private const val MAX_COALESCE_TYPED_CHARS = 24
+    }
+}
 
-        private val defaultScheduler: ScheduledExecutorService by lazy {
-            Executors.newSingleThreadScheduledExecutor { r ->
-                Thread(r, "ds-inflight-coalescer").apply {
-                    isDaemon = true
+class NegativeCompletionCache(
+    private val maxEntries: Int = MAX_ENTRIES,
+    private val defaultEmptyTtlMs: Long = DEFAULT_EMPTY_TTL_MS,
+    private val defaultRejectTtlMs: Long = DEFAULT_REJECT_TTL_MS,
+    internal var nowProvider: () -> Long = { System.currentTimeMillis() },
+) {
+    private data class NegativeCacheKey(
+        val model: String,
+        val uri: String,
+        val line: Int,
+        val linePrefix: String,
+        val suffixHead: String,
+    )
+
+    private data class NegativeEntry(
+        val reason: String,
+        val createdAtMs: Long,
+        val ttlMs: Long,
+    )
+
+    private val lock = Any()
+    private val entries = LinkedHashMap<NegativeCacheKey, NegativeEntry>(maxEntries + 1, 0.75f, false)
+
+    fun record(
+        model: String,
+        uri: String,
+        line: Int,
+        linePrefix: String,
+        suffixHead: String,
+        reason: String,
+        ttlMs: Long? = null,
+    ) {
+        if (maxEntries <= 0) return
+        val key = NegativeCacheKey(model, uri, line, linePrefix, suffixHead)
+        val normReason = reason.ifBlank { "empty" }
+        val effectiveTtl = ttlMs ?: if (normReason == "rejected") defaultRejectTtlMs else defaultEmptyTtlMs
+        if (effectiveTtl <= 0L) {
+            synchronized(lock) { entries.remove(key) }
+            return
+        }
+        val now = nowProvider()
+        synchronized(lock) {
+            entries.remove(key)
+            entries[key] = NegativeEntry(
+                reason = normReason,
+                createdAtMs = now,
+                ttlMs = effectiveTtl,
+            )
+            if (entries.size > maxEntries) {
+                pruneExpiredLocked(now)
+                while (entries.size > maxEntries) {
+                    val oldest = entries.keys.firstOrNull() ?: break
+                    entries.remove(oldest)
                 }
             }
         }
+    }
+
+    fun getReason(
+        model: String,
+        uri: String,
+        line: Int,
+        linePrefix: String,
+        suffixHead: String,
+    ): String? {
+        val key = NegativeCacheKey(model, uri, line, linePrefix, suffixHead)
+        synchronized(lock) {
+            val entry = entries[key] ?: return null
+            val now = nowProvider()
+            if (now - entry.createdAtMs > entry.ttlMs) {
+                entries.remove(key)
+                return null
+            }
+            entries.remove(key)
+            entries[key] = entry
+            return entry.reason
+        }
+    }
+
+    fun clearForUri(uri: String) {
+        synchronized(lock) {
+            val iter = entries.entries.iterator()
+            while (iter.hasNext()) {
+                if (iter.next().key.uri == uri) {
+                    iter.remove()
+                }
+            }
+        }
+    }
+
+    fun clear() {
+        synchronized(lock) {
+            entries.clear()
+        }
+    }
+
+    fun size(): Int = synchronized(lock) {
+        pruneExpiredLocked(nowProvider())
+        entries.size
+    }
+
+    private fun pruneExpiredLocked(now: Long) {
+        if (entries.isEmpty()) return
+        val iter = entries.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next().value
+            if (now - entry.createdAtMs > entry.ttlMs) {
+                iter.remove()
+            }
+        }
+    }
+
+    companion object {
+        const val MAX_ENTRIES = 64
+        const val DEFAULT_EMPTY_TTL_MS = 8_000L
+        const val DEFAULT_REJECT_TTL_MS = 12_000L
     }
 }
 
