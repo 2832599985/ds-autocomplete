@@ -13,6 +13,7 @@ const {
   RECENT_EDITS_MAX,
   RECENT_EDITS_TTL_MS,
   RECENT_EDITS_BUDGET,
+  normalizeLanguageId,
   commentPrefix,
   isCommentLine,
   findBlockCommentStart,
@@ -54,6 +55,7 @@ const MULTI_OUTLINE_LANGS = new Set([
   "c",
   "cpp",
   "csharp",
+  "kotlin",
 ]);
 
 const RE_CONTROL_FLOW_HEAD = /^(?:if|else(?:\s+if)?|for(?:\s+await)?|foreach|while|do|switch|match|select|try|catch|finally|with|using\s*\(|lock\s*\(|fixed\s*\(|checked|unchecked|synchronized\s*\(|defer|loop|return|throw|yield|case|default|new|await|delete|sizeof|typeof|nameof|decltype)\b/;
@@ -498,6 +500,7 @@ function scanCodeLine(line, scanState, languageId) {
   const isJsTs = JS_TS_LANGS.has(lang);
   const isGo = lang === "go";
   const isRust = lang === "rust";
+  const isKotlin = lang === "kotlin";
   const isCpp = lang === "c" || lang === "cpp";
   const isCsharp = lang === "csharp";
 
@@ -523,7 +526,7 @@ function scanCodeLine(line, scanState, languageId) {
     const c = line[i];
 
     if (scanState.blockDepth > 0) {
-      if (isRust && c === "/" && line[i + 1] === "*") {
+      if ((isRust || isKotlin) && c === "/" && line[i + 1] === "*") {
         scanState.blockDepth++;
         i += 2;
         continue;
@@ -1270,10 +1273,50 @@ function parseCLikeOutlineDecl(text, languageId, topKind) {
   return { sig: ret ? `${ret} ${name}(${params})` : `${name}(${params})`, blockKind: "block" };
 }
 
+function parseKotlinOutlineDecl(text) {
+  const t = stripLeadingDecorators(text, "kotlin");
+  if (!t || RE_CONTROL_FLOW_HEAD.test(t)) return null;
+
+  const companion = t.match(/^(?:(?:public|private|internal|protected)\s+)?companion\s+object(?:\s+([A-Za-z_`]\w*))?\b/);
+  if (companion) {
+    return { sig: companion[1] ? `companion object ${companion[1]}` : "companion object", blockKind: "class" };
+  }
+
+  const tm = t.match(
+    /^(?:(?:public|private|protected|internal|open|final|abstract|sealed|data|inner|value|enum|annotation|expect|actual)\s+)*(class|interface|object)\s+([A-Za-z_`]\w*)/
+  );
+  if (tm) {
+    return { sig: `${tm[1]} ${tm[2]}`, blockKind: "class" };
+  }
+
+  const tam = t.match(/^(?:(?:public|private|protected|internal)\s+)?typealias\s+([A-Za-z_`]\w*)/);
+  if (tam) {
+    return { sig: `typealias ${tam[1]}`, blockKind: "block" };
+  }
+
+  const fm = t.match(
+    /^(?:(?:public|private|protected|internal|open|final|abstract|override|suspend|inline|noinline|crossinline|tailrec|operator|infix|external|expect|actual)\s+)*fun\s+(?:<[^>]*>\s*)?([A-Za-z_`][\w.`*<>?, ]*?)\s*\(/
+  );
+  if (fm) {
+    const openIdx = t.indexOf("(", fm[0].length - 1);
+    const closeIdx = findMatchingParen(t, openIdx);
+    if (closeIdx < 0) return null;
+    const sus = /(?:^|\s)suspend\s+fun\b/.test(t) ? "suspend " : "";
+    const fnName = fm[1].replace(/\s+/g, "");
+    const params = compactParams(t.slice(openIdx + 1, closeIdx));
+    const after = t.slice(closeIdx + 1).trim();
+    const retMatch = after.match(/^:\s*([A-Za-z_`][\w.<>?, *]*?)\s*(?:=|\{|where\b|$)/);
+    const retPart = retMatch ? `: ${retMatch[1].trim()}` : "";
+    return { sig: `${sus}fun ${fnName}(${params})${retPart}`, blockKind: "block" };
+  }
+  return null;
+}
+
 function parseOutlineDeclByLang(text, languageId, topKind) {
   if (JS_TS_LANGS.has(languageId)) return parseJsTsOutlineDecl(text, topKind);
   if (languageId === "go") return parseGoOutlineDecl(text, topKind);
   if (languageId === "rust") return parseRustOutlineDecl(text);
+  if (languageId === "kotlin") return parseKotlinOutlineDecl(text);
   if (C_LIKE_LANGS.has(languageId)) return parseCLikeOutlineDecl(text, languageId, topKind);
   return null;
 }
@@ -1575,10 +1618,13 @@ function getCachedOutline(document) {
 // ── 跨标签页邻接文件签名上下文 ──────────────────────────────────────────
 
 function isCompatibleNeighborLang(langA, langB) {
-  if (!langA || !langB) return false;
-  if (langA === langB) return true;
-  if (JS_TS_LANGS.has(langA) && JS_TS_LANGS.has(langB)) return true;
-  if ((langA === "c" && langB === "cpp") || (langA === "cpp" && langB === "c")) return true;
+  const a = normalizeLanguageId(langA);
+  const b = normalizeLanguageId(langB);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (JS_TS_LANGS.has(a) && JS_TS_LANGS.has(b)) return true;
+  if ((a === "c" && b === "cpp") || (a === "cpp" && b === "c")) return true;
+  if ((a === "java" && b === "kotlin") || (a === "kotlin" && b === "java")) return true;
   return false;
 }
 
@@ -1628,48 +1674,111 @@ function trimOutlineToBudget(outline, maxLen) {
  * 收集可见编辑器与已打开文档中的同语言邻接文件签名（最多 3 份，总预算 ≤ 500 字符）。
  * 使用独立缓存 neighborOutlineCache，不覆盖当前活动文件的 state.outlineCache。
  */
-function extractNeighborOutline(document) {
+function normalizeNeighborUriKey(uriStr) {
+  const raw = String(uriStr || "");
+  if (!raw) return "";
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {}
+  const slashNorm = decoded.replace(/\\/g, "/");
+  return process.platform === "win32" ? slashNorm.toLowerCase() : slashNorm;
+}
+
+function extractNeighborOutline(document, opts = null) {
   if (!document || !document.uri || typeof document.uri.toString !== "function") return "";
   const curUri = document.uri.toString();
+  const curKey = normalizeNeighborUriKey(curUri);
   const curLang = document.languageId;
   if (!curLang) return "";
 
-  const seen = new Set([curUri]);
+  const extraNeighbors = opts && Array.isArray(opts.extraNeighbors) ? opts.extraNeighbors : null;
+  const hasExtras = Boolean(extraNeighbors && extraNeighbors.length > 0);
+
+  const seen = new Set([curKey]);
+  const candidateMap = new Map();
   const candidates = [];
-  const pushCandidate = (doc) => {
+  let openCount = 0;
+
+  const pushCandidate = (doc, score) => {
     if (!doc || !doc.uri || typeof doc.uri.toString !== "function") return;
     if (typeof doc.getText !== "function") return;
     const uri = doc.uri.toString();
-    if (seen.has(uri)) return;
-    seen.add(uri);
+    const key = normalizeNeighborUriKey(uri);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
     const scheme = getDocUriScheme(doc, uri);
     if (scheme && !isEditableCodeDocument(doc)) return;
     if (isSensitiveOrIgnoredDocument(doc)) return;
     if (!isCompatibleNeighborLang(curLang, doc.languageId)) return;
-    candidates.push({ doc, uri });
+    const entry = { doc, uri, key, name: getDocFilename(doc), languageId: doc.languageId, score, isOpen: true };
+    candidateMap.set(key, entry);
+    candidates.push(entry);
+    openCount++;
   };
 
   const visible = vscode.window && Array.isArray(vscode.window.visibleTextEditors)
     ? vscode.window.visibleTextEditors
     : [];
   for (const ed of visible) {
-    if (candidates.length >= NEIGHBOR_SCAN_CAP) break;
-    pushCandidate(ed && ed.document);
+    if (openCount >= NEIGHBOR_SCAN_CAP) break;
+    pushCandidate(ed && ed.document, 45);
   }
 
   const openDocs = vscode.workspace && Array.isArray(vscode.workspace.textDocuments)
     ? vscode.workspace.textDocuments
     : [];
   for (const doc of openDocs) {
-    if (candidates.length >= NEIGHBOR_SCAN_CAP) break;
-    pushCandidate(doc);
+    if (openCount >= NEIGHBOR_SCAN_CAP) break;
+    pushCandidate(doc, 40);
+  }
+
+  if (hasExtras) {
+    for (const extra of extraNeighbors) {
+      if (!extra || !extra.uri) continue;
+      const uri = typeof extra.uri === "string"
+        ? extra.uri
+        : (typeof extra.uri.toString === "function" ? extra.uri.toString() : "");
+      const key = normalizeNeighborUriKey(uri);
+      if (!uri || !key || key === curKey) continue;
+      const scheme = getDocUriScheme(null, uri);
+      if (scheme && scheme !== "file" && scheme !== "untitled") continue;
+      if (isSensitiveOrIgnoredDocument(extra.fsPath || uri)) continue;
+      const extraLang = extra.languageId || "";
+      if (!isCompatibleNeighborLang(curLang, extraLang)) continue;
+      const extraScore = typeof extra.score === "number" && Number.isFinite(extra.score) ? extra.score : 0;
+
+      if (candidateMap.has(key)) {
+        const existing = candidateMap.get(key);
+        existing.score = Math.max(existing.score, extraScore);
+      } else {
+        if (typeof extra.text !== "string" || !extra.text) continue;
+        const fileName = extra.fileName || getDocFilename({ uri: { toString: () => uri, fsPath: "" } });
+        const normLang = normalizeLanguageId(extraLang) || extraLang;
+        const entry = {
+          doc: null,
+          uri,
+          key,
+          name: fileName,
+          languageId: normLang,
+          rawText: extra.text,
+          score: extraScore,
+          isOpen: false,
+        };
+        candidateMap.set(key, entry);
+        candidates.push(entry);
+      }
+    }
+    candidates.sort((a, b) => b.score - a.score);
   }
 
   const entries = [];
-  for (const { doc, uri } of candidates) {
-    const sigs = getCachedNeighborOutlineText(doc, uri);
+  for (const cand of candidates) {
+    const sigs = cand.isOpen
+      ? getCachedNeighborOutlineText(cand.doc, cand.uri)
+      : extractOutlineFast(cand.rawText, cand.languageId);
     if (!sigs) continue;
-    entries.push({ name: getDocFilename(doc), sigs });
+    entries.push({ name: cand.name, sigs });
     if (entries.length >= NEIGHBOR_OUTLINE_MAX_DOCS) break;
   }
   if (entries.length === 0) return "";
@@ -2465,7 +2574,7 @@ async function refreshGitDiffIfEnabled(cfg = config()) {
 
 // ── KV-Cache 最优头部构造 & 前缀边界对齐 ──────────────────────────────────
 
-function buildHeaderParts(document, position) {
+function buildHeaderParts(document, position, opts = null) {
   const filename = getDocFilename(document);
   const cmt = commentPrefix(document.languageId);
   const fileLine = `${cmt} ${filename}\n`;
@@ -2473,7 +2582,7 @@ function buildHeaderParts(document, position) {
   // 静态元信息优先于动态信息，最大化 DeepSeek KV-Cache 前缀命中率
   const notebookCtx = extractNotebookCellsContext(document);
   const outline = getCachedOutline(document);
-  const neighborOutline = extractNeighborOutline(document);
+  const neighborOutline = extractNeighborOutline(document, opts);
   const staticMeta =
     notebookCtx +
     (outline ? `${cmt} 符号: ${outline}\n` : "") +
@@ -2493,8 +2602,8 @@ function buildHeaderParts(document, position) {
   return { fileLine, staticMeta, dynamicPart };
 }
 
-function buildContextHeader(document, position, effectiveImports = "") {
-  const { fileLine, staticMeta, dynamicPart } = buildHeaderParts(document, position);
+function buildContextHeader(document, position, effectiveImports = "", opts = null) {
+  const { fileLine, staticMeta, dynamicPart } = buildHeaderParts(document, position, opts);
   return fileLine + effectiveImports + staticMeta + dynamicPart;
 }
 
@@ -2654,7 +2763,7 @@ function buildFIM(document, position, opts = null) {
   const full = document.getText();
   const offset = document.offsetAt(position);
 
-  const { fileLine, staticMeta, dynamicPart } = buildHeaderParts(document, position);
+  const { fileLine, staticMeta, dynamicPart } = buildHeaderParts(document, position, opts);
   const imports = getCachedImports(document);
 
   const cfgMaxPrefix = resolveContextLimit(cfg, "maxPrefixChars", 8000, opts && opts.maxPrefixChars);
@@ -2690,6 +2799,7 @@ module.exports = {
   getCachedImports,
   findScopeChain,
   getCachedOutline,
+  isCompatibleNeighborLang,
   extractNeighborOutline,
   trackEdit,
   seedDocumentSnapshot,

@@ -583,7 +583,8 @@ function requestFIM(prompt, suffix, cancelToken, languageId = "", braceCtx = nul
   const targetUrl = isChatFim ? resolveChatUrl(apiBase) : (String(apiBase || "").trim() || DEFAULT_FIM_URL);
 
   let chatFimSystemPrompt =
-    "You are a code completion engine. Given code with a <CURSOR> marker, output ONLY the exact new code to insert at <CURSOR>. Preserve leading newlines and indentation if the completion starts on a new line. Never repeat lines or code that already appear before or immediately after <CURSOR>, do not wrap in markdown fences, and do not add explanations.";
+    "You are a code completion engine. Given code with a <CURSOR> marker, output ONLY the exact new code to insert at <CURSOR>. Preserve leading newlines and indentation if the completion starts on a new line. Never repeat lines or code that already appear before or immediately after <CURSOR>, do not wrap in markdown fences, and do not add explanations." +
+    " Respect the full file context (existing classes, methods, fields, and imports); avoid duplicating existing entry-point methods or boilerplate that conflicts with surrounding code.";
   if (isChatFim && scopePlan && scopePlan.promptScopeHint) {
     chatFimSystemPrompt += " " + scopePlan.promptScopeHint;
   }

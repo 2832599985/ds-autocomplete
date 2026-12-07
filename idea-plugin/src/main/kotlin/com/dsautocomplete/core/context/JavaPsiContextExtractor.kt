@@ -1,7 +1,14 @@
 package com.dsautocomplete.core.context
 
+import com.intellij.openapi.module.Module
+import com.intellij.openapi.module.ModuleUtilCore
 import com.intellij.openapi.progress.ProcessCanceledException
+import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.project.IndexNotReadyException
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.roots.ProjectFileIndex
+import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.psi.JavaPsiFacade
 import com.intellij.psi.JavaTokenType
 import com.intellij.psi.PsiAnnotation
 import com.intellij.psi.PsiAnonymousClass
@@ -18,7 +25,12 @@ import com.intellij.psi.PsiExpression
 import com.intellij.psi.PsiExpressionList
 import com.intellij.psi.PsiField
 import com.intellij.psi.PsiFile
+import com.intellij.psi.PsiIdentifier
+import com.intellij.psi.PsiImportList
+import com.intellij.psi.PsiImportStatement
+import com.intellij.psi.PsiImportStaticStatement
 import com.intellij.psi.PsiInvalidElementAccessException
+import com.intellij.psi.PsiJavaCodeReferenceElement
 import com.intellij.psi.PsiJavaFile
 import com.intellij.psi.PsiJavaToken
 import com.intellij.psi.PsiLocalVariable
@@ -31,9 +43,12 @@ import com.intellij.psi.PsiRecordComponent
 import com.intellij.psi.PsiReferenceExpression
 import com.intellij.psi.PsiStatement
 import com.intellij.psi.PsiType
+import com.intellij.psi.PsiTypeElement
 import com.intellij.psi.PsiTypeParameter
 import com.intellij.psi.PsiWhiteSpace
 import com.intellij.psi.PsiWildcardType
+import com.intellij.psi.search.GlobalSearchScope
+import com.intellij.psi.search.PsiShortNamesCache
 import com.intellij.psi.util.PsiTreeUtil
 import com.intellij.psi.util.PsiTypesUtil
 import java.util.Collections
@@ -46,6 +61,80 @@ object JavaPsiContextExtractor {
         val scopeChain: String = "",
         val classOutline: String = "",
         val relatedTypesLine: String = "",
+    )
+
+    internal interface CrossModuleProjectLookup {
+        fun isDumb(): Boolean
+        fun findClassByFqn(fqn: String): PsiClass?
+        fun findClassesByShortName(shortName: String): Array<PsiClass>
+        fun isInSourceContent(vf: VirtualFile): Boolean
+        fun isInTestSourceContent(vf: VirtualFile): Boolean
+        fun getModuleForFile(vf: VirtualFile): Module?
+        fun isInModuleDependencies(module: Module, vf: VirtualFile): Boolean
+    }
+
+    @Volatile
+    internal var crossModuleLookupOverride: ((Project) -> CrossModuleProjectLookup?)? = null
+
+    private fun resolveProjectLookup(project: Project): CrossModuleProjectLookup {
+        val override = crossModuleLookupOverride?.invoke(project)
+        if (override != null) return override
+        return IdeaCrossModuleProjectLookup(project)
+    }
+
+    private class IdeaCrossModuleProjectLookup(private val project: Project) : CrossModuleProjectLookup {
+        private val scope: GlobalSearchScope by lazy {
+            safePlatform(GlobalSearchScope.EMPTY_SCOPE) { GlobalSearchScope.projectScope(project) }
+        }
+        private val fileIndex: ProjectFileIndex? by lazy {
+            safePlatform(null) { ProjectFileIndex.getInstance(project) }
+        }
+
+        override fun isDumb(): Boolean = safePlatform(false) { DumbService.isDumb(project) }
+
+        override fun findClassByFqn(fqn: String): PsiClass? {
+            val facade = safePlatform(null) { JavaPsiFacade.getInstance(project) } ?: return null
+            return safePlatform(null) { facade.findClass(fqn, scope) }
+        }
+
+        override fun findClassesByShortName(shortName: String): Array<PsiClass> {
+            val cache = safePlatform(null) { PsiShortNamesCache.getInstance(project) } ?: return emptyArray()
+            return safePlatform(emptyArray()) { cache.getClassesByName(shortName, scope) }
+        }
+
+        override fun isInSourceContent(vf: VirtualFile): Boolean {
+            val idx = fileIndex ?: return false
+            return safePlatform(false) { idx.isInSourceContent(vf) }
+        }
+
+        override fun isInTestSourceContent(vf: VirtualFile): Boolean {
+            val idx = fileIndex ?: return false
+            return safePlatform(false) { idx.isInTestSourceContent(vf) }
+        }
+
+        override fun getModuleForFile(vf: VirtualFile): Module? {
+            val idx = fileIndex
+            return safePlatform(null) {
+                idx?.getModuleForFile(vf) ?: ModuleUtilCore.findModuleForFile(vf, project)
+            }
+        }
+
+        override fun isInModuleDependencies(module: Module, vf: VirtualFile): Boolean {
+            val depScope = safePlatform(null) { GlobalSearchScope.moduleWithDependenciesScope(module) } ?: return false
+            return safePlatform(false) { depScope.contains(vf) }
+        }
+    }
+
+    internal data class ReceiverTarget(
+        val type: PsiType? = null,
+        val staticClass: PsiClass? = null,
+    )
+
+    private data class ImportCandidate(
+        val cls: PsiClass,
+        val prioritizeStatic: Boolean,
+        val score: Int,
+        val orderIndex: Int,
     )
 
     private data class LombokSynthesis(
@@ -81,6 +170,15 @@ object JavaPsiContextExtractor {
 
     private val RE_LEADING_AT_PATH = Regex("^@([A-Za-z_][\\w$]*(?:\\.[A-Za-z_][\\w$]*)*)")
     private val RE_ACCESS_LEVEL_NONE = Regex("\\bNONE\\b")
+    private val RE_IDENT_SEGMENT = Regex("^[A-Za-z_$][\\w$]*$")
+    private val RE_PASCAL_TOKEN = Regex("\\b([A-Z][A-Za-z0-9_$]*)\\b")
+    private val RE_IDENT_TOKEN = Regex("\\b([A-Za-z_][A-Za-z0-9_$]*)\\b")
+    private val COMMON_JDK_SHORT_NAMES = setOf(
+        "String", "Object", "Integer", "Long", "Double", "Float", "Boolean", "Byte", "Short", "Character",
+        "Number", "Math", "System", "Thread", "Runnable", "Throwable", "Exception", "RuntimeException",
+        "List", "ArrayList", "Map", "HashMap", "Set", "HashSet", "Collection", "Collections",
+        "Optional", "Stream", "Arrays", "Objects", "Class", "Enum", "Override", "Deprecated", "SuppressWarnings",
+    )
 
     private inline fun <T> safePsi(defaultValue: T, block: () -> T): T {
         return try {
@@ -92,6 +190,28 @@ object JavaPsiContextExtractor {
         } catch (_: IndexNotReadyException) {
             defaultValue
         } catch (_: PsiInvalidElementAccessException) {
+            defaultValue
+        }
+    }
+
+    private inline fun <T> safePlatform(defaultValue: T, block: () -> T): T {
+        return try {
+            block()
+        } catch (e: ProcessCanceledException) {
+            throw e
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: IndexNotReadyException) {
+            defaultValue
+        } catch (_: PsiInvalidElementAccessException) {
+            defaultValue
+        } catch (_: NullPointerException) {
+            defaultValue
+        } catch (_: IllegalStateException) {
+            defaultValue
+        } catch (_: UnsupportedOperationException) {
+            defaultValue
+        } catch (_: ClassCastException) {
             defaultValue
         }
     }
@@ -121,7 +241,7 @@ object JavaPsiContextExtractor {
             val scopeChain = safePsi("") { buildScopeChain(element) }
             val classOutline = safePsi("") { buildClassOutline(enclosingClass, psiFile) }
             val relatedTypesLine = safePsi("") {
-                extractRelatedTypes(element, caretOffset, enclosingClass, enclosingMethod, maxRelatedChars)
+                extractRelatedTypes(element, caretOffset, enclosingClass, enclosingMethod, maxRelatedChars, psiFile)
             }
 
             JavaPsiContext(
@@ -165,13 +285,25 @@ object JavaPsiContextExtractor {
         return parts.joinToString(" > ")
     }
 
+    private fun formatPsiVisibility(owner: PsiModifierListOwner): String = when {
+        owner.hasModifierProperty(PsiModifier.PUBLIC) -> "public"
+        owner.hasModifierProperty(PsiModifier.PROTECTED) -> "protected"
+        owner.hasModifierProperty(PsiModifier.PRIVATE) -> "private"
+        else -> ""
+    }
+
+    private fun formatPsiClassKind(psiClass: PsiClass): String = when {
+        psiClass.isAnnotationType -> "@interface"
+        psiClass.isInterface -> "interface"
+        psiClass.isEnum -> "enum"
+        psiClass.isRecord -> "record"
+        else -> "class"
+    }
+
     private fun formatVisibilityAndClassMods(owner: PsiModifierListOwner): String {
         val mods = mutableListOf<String>()
-        when {
-            owner.hasModifierProperty(PsiModifier.PUBLIC) -> mods.add("public")
-            owner.hasModifierProperty(PsiModifier.PROTECTED) -> mods.add("protected")
-            owner.hasModifierProperty(PsiModifier.PRIVATE) -> mods.add("private")
-        }
+        val vis = formatPsiVisibility(owner)
+        if (vis.isNotEmpty()) mods.add(vis)
         if (owner.hasModifierProperty(PsiModifier.STATIC)) mods.add("static")
         if (owner.hasModifierProperty(PsiModifier.ABSTRACT) && !(owner is PsiClass && owner.isInterface)) {
             mods.add("abstract")
@@ -184,13 +316,7 @@ object JavaPsiContextExtractor {
     }
 
     private fun formatClassScopeHeader(psiClass: PsiClass, name: String): String {
-        val kind = when {
-            psiClass.isAnnotationType -> "@interface"
-            psiClass.isInterface -> "interface"
-            psiClass.isEnum -> "enum"
-            psiClass.isRecord -> "record"
-            else -> "class"
-        }
+        val kind = formatPsiClassKind(psiClass)
         val mods = formatVisibilityAndClassMods(psiClass)
         val base = listOf(mods, kind, name).filter { it.isNotEmpty() }.joinToString(" ")
         val logDecl = detectLombokLogField(psiClass)
@@ -199,11 +325,8 @@ object JavaPsiContextExtractor {
 
     private fun formatMethodScopeHeader(method: PsiMethod): String {
         val mods = mutableListOf<String>()
-        when {
-            method.hasModifierProperty(PsiModifier.PUBLIC) -> mods.add("public")
-            method.hasModifierProperty(PsiModifier.PROTECTED) -> mods.add("protected")
-            method.hasModifierProperty(PsiModifier.PRIVATE) -> mods.add("private")
-        }
+        val vis = formatPsiVisibility(method)
+        if (vis.isNotEmpty()) mods.add(vis)
         if (method.hasModifierProperty(PsiModifier.STATIC)) mods.add("static")
         if (method.hasModifierProperty(PsiModifier.DEFAULT)) mods.add("default")
         val ret = if (method.isConstructor) "" else safeTypeText(method.returnType)
@@ -211,6 +334,34 @@ object JavaPsiContextExtractor {
         val modStr = mods.joinToString(" ")
         val head = if (ret.isNotEmpty()) "$ret ${method.name}($params)" else "${method.name}($params)"
         return if (modStr.isNotEmpty()) "$modStr $head" else head
+    }
+
+    private fun buildSiblingClassSummaries(target: PsiClass, psiFile: PsiJavaFile): List<String> {
+        val fileClasses = safePsi(emptyArray<PsiClass>()) { psiFile.classes }
+        if (fileClasses.isEmpty()) return emptyList()
+        val summaries = ArrayList<String>(3)
+        for (other in fileClasses) {
+            if (other === target || other == target || other is PsiAnonymousClass) continue
+            if (!safePsi(false) { other.isValid }) continue
+            val sibName = safePsi("") { other.name.orEmpty() }
+            if (sibName.isBlank()) continue
+            val vis = safePsi("") { formatPsiVisibility(other) }
+            val kind = safePsi("class") { formatPsiClassKind(other) }
+            val header = listOf("sibling", vis, kind, sibName)
+                .filter { it.isNotEmpty() }
+                .joinToString(" ")
+            val sibMethods = safePsi(emptyArray<PsiMethod>()) { other.methods }
+                .asSequence()
+                .filter { !safePsi(false) { it.isConstructor } }
+                .mapNotNull { m -> safePsi("") { formatMethodCompact(m) }.takeIf { it.isNotEmpty() } }
+                .take(4)
+                .toList()
+            val methodsStr = joinWithinBudget(sibMethods, ", ", 220)
+            val summary = if (methodsStr.isNotEmpty()) "$header ($methodsStr)" else header
+            summaries.add(summary)
+            if (summaries.size >= 3) break
+        }
+        return summaries
     }
 
     private fun buildClassOutline(enclosingClass: PsiClass?, psiFile: PsiJavaFile): String {
@@ -221,13 +372,7 @@ object JavaPsiContextExtractor {
                 ?: return ""
         }
         val clsName = target.name ?: return ""
-        val kind = when {
-            target.isAnnotationType -> "@interface"
-            target.isInterface -> "interface"
-            target.isEnum -> "enum"
-            target.isRecord -> "record"
-            else -> "class"
-        }
+        val kind = formatPsiClassKind(target)
         val parts = mutableListOf<String>()
         parts.add("$kind $clsName")
 
@@ -330,7 +475,17 @@ object JavaPsiContextExtractor {
             if (sig.isNotEmpty()) parts.add(sig)
         }
 
-        return joinWithinBudget(parts, " | ", MAX_OUTLINE_CHARS)
+        val siblingSummaries = buildSiblingClassSummaries(target, psiFile)
+        if (siblingSummaries.isEmpty()) {
+            return joinWithinBudget(parts, " | ", MAX_OUTLINE_CHARS)
+        }
+        val siblingReserve = minOf(siblingSummaries.sumOf { it.length + 3 }, 320)
+        val targetBudget = (MAX_OUTLINE_CHARS - siblingReserve).coerceAtLeast(300)
+        val targetOutline = joinWithinBudget(parts, " | ", targetBudget)
+        val combined = ArrayList<String>(1 + siblingSummaries.size)
+        if (targetOutline.isNotEmpty()) combined.add(targetOutline)
+        combined.addAll(siblingSummaries)
+        return joinWithinBudget(combined, " | ", MAX_OUTLINE_CHARS)
     }
 
     private fun prevNonWsSibling(el: PsiElement?): PsiElement? {
@@ -347,6 +502,12 @@ object JavaPsiContextExtractor {
         return el.firstChild == null && el.text == "."
     }
 
+    private fun isDoubleColonElement(el: PsiElement?): Boolean {
+        if (el == null) return false
+        if (el is PsiJavaToken && el.tokenType == JavaTokenType.DOUBLE_COLON) return true
+        return el.firstChild == null && el.text == "::"
+    }
+
     private fun isIncompleteDotReference(ref: PsiReferenceExpression): Boolean {
         if (ref.referenceNameElement != null || ref.qualifierExpression == null) return false
         if (ref.text.trimEnd().endsWith(".")) return true
@@ -355,6 +516,237 @@ object JavaPsiContextExtractor {
             last = last.prevSibling
         }
         return isDotElement(last) || (last is PsiErrorElement && isDotElement(prevNonWsSibling(last)))
+    }
+
+    private fun isClassLikeReferenceText(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() || trimmed.length > 160) return false
+        val segs = trimmed.split('.')
+        if (segs.isEmpty()) return false
+        for (seg in segs) {
+            if (!RE_IDENT_SEGMENT.matches(seg)) return false
+        }
+        val last = segs.last()
+        return last[0] in 'A'..'Z'
+    }
+
+    private fun extractReferenceQualifiedText(el: PsiElement?): String {
+        if (el == null) return ""
+        if (el is PsiJavaCodeReferenceElement) {
+            val rawText = safePsi("") { el.text }.trim()
+            if (rawText.isNotBlank() && !rawText.endsWith(".")) {
+                return rawText.replace(Regex("\\s*\\.\\s*"), ".")
+            }
+            val qn = safePsi("") { el.qualifiedName }.trim()
+            if (qn.isNotBlank() && !qn.endsWith(".")) return qn.replace(Regex("\\s*\\.\\s*"), ".")
+            val name = safePsi("") { el.referenceName }.orEmpty().trim()
+            val qual = when (el) {
+                is PsiReferenceExpression -> safePsi(null) { el.qualifierExpression }
+                else -> safePsi(null) { el.qualifier }
+            }
+            val qualText = extractReferenceQualifiedText(qual)
+            return when {
+                qualText.isNotEmpty() && name.isNotEmpty() -> "$qualText.$name"
+                name.isNotEmpty() -> name
+                qualText.isNotEmpty() -> qualText
+                else -> rawText.removeSuffix(".").trim().replace(Regex("\\s*\\.\\s*"), ".")
+            }
+        }
+        return safePsi("") { el.text }.trim().replace(Regex("\\s*\\.\\s*"), ".")
+    }
+
+    private fun safeVirtualFile(file: PsiFile?): VirtualFile? {
+        if (file == null) return null
+        val orig: PsiFile? = safePsi(null) { file.originalFile }
+        return safePsi(null) { orig?.virtualFile } ?: safePsi(null) { file.virtualFile }
+    }
+
+    private fun isInProjectSourceContent(cls: PsiClass, project: Project?): Boolean {
+        if (project == null) return false
+        val vf = safeVirtualFile(safePsi(null) { cls.containingFile }) ?: return false
+        return resolveProjectLookup(project).isInSourceContent(vf)
+    }
+
+    private fun rankCrossModuleCandidate(
+        cls: PsiClass,
+        psiFile: PsiJavaFile,
+        project: Project,
+    ): Int {
+        var score = 0
+        val clsQn = safePsi("") { cls.qualifiedName.orEmpty() }
+        val filePkg = safePsi("") { psiFile.packageName.orEmpty() }
+        if (filePkg.isNotBlank() && clsQn.substringBeforeLast('.', "") == filePkg) {
+            score += 100
+        }
+
+        val lookup = resolveProjectLookup(project)
+        val currentVf = safeVirtualFile(psiFile)
+        val clsVf = safeVirtualFile(safePsi(null) { cls.containingFile })
+        val currentModule = if (currentVf != null) lookup.getModuleForFile(currentVf) else null
+        val clsModule = if (clsVf != null) lookup.getModuleForFile(clsVf) else null
+        if (currentModule != null && clsModule != null && (currentModule === clsModule || currentModule == clsModule)) {
+            score += 80
+        } else if (currentModule != null && clsVf != null && lookup.isInModuleDependencies(currentModule, clsVf)) {
+            score += 60
+        }
+
+        if (clsVf != null) {
+            val inSource = lookup.isInSourceContent(clsVf)
+            val inTest = lookup.isInTestSourceContent(clsVf)
+            val currentInTest = if (currentVf != null) lookup.isInTestSourceContent(currentVf) else false
+            if (inSource && !inTest) {
+                score += 40
+            } else if (inTest && !currentInTest) {
+                score -= 20
+            }
+        }
+        return score
+    }
+
+    private fun findClassByFqn(fqn: String, psiFile: PsiJavaFile): PsiClass? {
+        if (fqn.isBlank() || isExcludedImportFqn(fqn)) return null
+        val project = safePlatform(null) { psiFile.project } ?: return null
+        val lookup = resolveProjectLookup(project)
+        if (lookup.isDumb()) return null
+        val direct = lookup.findClassByFqn(fqn)
+            ?.takeIf { safePsi(false) { it.isValid } && it !is PsiTypeParameter }
+        if (direct != null) return direct
+
+        // Fallback for nested classes in FQN form like com.acme.Outer.Inner
+        var splitIdx = fqn.lastIndexOf('.')
+        while (splitIdx > 0) {
+            val outerFqn = fqn.substring(0, splitIdx)
+            val innerPath = fqn.substring(splitIdx + 1)
+            val outerCls = lookup.findClassByFqn(outerFqn)
+                ?.takeIf { safePsi(false) { it.isValid } && it !is PsiTypeParameter }
+            if (outerCls != null) {
+                val walked = walkInnerClasses(outerCls, innerPath.split('.'))
+                if (walked != null) return walked
+            }
+            splitIdx = fqn.lastIndexOf('.', splitIdx - 1)
+        }
+        return null
+    }
+
+    private fun walkInnerClasses(root: PsiClass, innerSegments: List<String>): PsiClass? {
+        var cur: PsiClass = root
+        for (seg in innerSegments) {
+            if (seg.isBlank()) return null
+            val next = safePsi(null) { cur.findInnerClassByName(seg, true) }
+                ?.takeIf { safePsi(false) { it.isValid } }
+                ?: return null
+            cur = next
+        }
+        return cur
+    }
+
+    private fun findClassByShortName(shortName: String, psiFile: PsiJavaFile): PsiClass? {
+        if (shortName.isBlank() || shortName[0] !in 'A'..'Z') return null
+        val project = safePlatform(null) { psiFile.project } ?: return null
+        val lookup = resolveProjectLookup(project)
+        if (lookup.isDumb()) return null
+        val candidates = lookup.findClassesByShortName(shortName)
+            .filter { cls ->
+                if (!safePsi(false) { cls.isValid } || cls is PsiTypeParameter) return@filter false
+                val qn = safePsi(null) { cls.qualifiedName }
+                qn.isNullOrBlank() || !isExcludedImportFqn(qn)
+            }
+        if (candidates.isEmpty()) return null
+        if (candidates.size == 1) return candidates[0]
+        return candidates
+            .sortedWith(
+                compareByDescending<PsiClass> { rankCrossModuleCandidate(it, psiFile, project) }
+                    .thenBy { safePsi("") { it.qualifiedName ?: it.name.orEmpty() } },
+            )
+            .firstOrNull()
+    }
+
+    private fun resolveClassReference(refText: String, psiFile: PsiJavaFile?): PsiClass? {
+        val cleaned = refText.trim().replace(Regex("\\s*\\.\\s*"), ".")
+        if (!isClassLikeReferenceText(cleaned)) return null
+        val segments = cleaned.split('.')
+
+        // 1. Same-file classes (including nested Outer.Inner)
+        if (psiFile != null) {
+            val fileClasses = safePsi(emptyArray<PsiClass>()) { psiFile.classes }
+            val top = fileClasses.firstOrNull { safePsi("") { it.name.orEmpty() } == segments[0] }
+            if (top != null) {
+                val resolved = if (segments.size == 1) top else walkInnerClasses(top, segments.drop(1))
+                if (resolved != null && safePsi(false) { resolved.isValid }) return resolved
+            }
+        }
+        if (psiFile == null) return null
+
+        // 2. Explicit and on-demand imports in psiFile.importList
+        val importList = safePsi(null) { psiFile.importList }
+        if (importList != null) {
+            for (stmt in safePsi(emptyArray<PsiImportStatement>()) { importList.importStatements }) {
+                val isOnDemand = safePsi(false) { stmt.isOnDemand }
+                val qn = safePsi(null) { stmt.qualifiedName }?.trim().orEmpty()
+                if (!isOnDemand) {
+                    if (qn.isBlank() || isExcludedImportFqn(qn)) continue
+                    val importedSimple = qn.substringAfterLast('.')
+                    if (importedSimple == segments[0]) {
+                        val base = (safePsi(null) { stmt.resolve() } as? PsiClass) ?: findClassByFqn(qn, psiFile)
+                        if (base != null) {
+                            val resolved = if (segments.size == 1) base else walkInnerClasses(base, segments.drop(1))
+                            if (resolved != null) return resolved
+                        }
+                    } else if (qn.endsWith(".$cleaned")) {
+                        val direct = (safePsi(null) { stmt.resolve() } as? PsiClass) ?: findClassByFqn(qn, psiFile)
+                        if (direct != null) return direct
+                    }
+                } else if (qn.isNotBlank() && !isExcludedImportFqn("$qn.Dummy")) {
+                    val base = findClassByFqn("$qn.${segments[0]}", psiFile)
+                    if (base != null) {
+                        val resolved = if (segments.size == 1) base else walkInnerClasses(base, segments.drop(1))
+                        if (resolved != null) return resolved
+                    }
+                }
+            }
+            for (stmt in safePsi(emptyArray<PsiImportStaticStatement>()) { importList.importStaticStatements }) {
+                val isOnDemand = safePsi(false) { stmt.isOnDemand }
+                val memberName = safePsi(null) { stmt.referenceName }?.trim().orEmpty()
+                val rawRefQn = safePsi(null) { stmt.importReference?.qualifiedName }?.trim().orEmpty()
+                if (!isOnDemand && memberName == segments[0]) {
+                    val targetCls = safePsi(null) { stmt.resolveTargetClass() }
+                        ?: rawRefQn.substringBeforeLast('.', "").takeIf { it.isNotBlank() }?.let { findClassByFqn(it, psiFile) }
+                    val nested = targetCls?.let { walkInnerClasses(it, segments) }
+                        ?: rawRefQn.takeIf { it.isNotBlank() }?.let { findClassByFqn(it, psiFile) }
+                    if (nested != null) return nested
+                } else if (isOnDemand && rawRefQn.isNotBlank()) {
+                    val classFqn = rawRefQn.removeSuffix(".*").trim()
+                    val targetCls = safePsi(null) { stmt.resolveTargetClass() }
+                        ?: classFqn.takeIf { it.isNotBlank() }?.let { findClassByFqn(it, psiFile) }
+                    val nested = targetCls?.let { walkInnerClasses(it, segments) }
+                    if (nested != null) return nested
+                }
+            }
+        }
+
+        // 3. Same-package class
+        val pkgName = safePsi("") { psiFile.packageName.orEmpty() }
+        if (pkgName.isNotBlank()) {
+            val samePkgCls = findClassByFqn("$pkgName.$cleaned", psiFile)
+            if (samePkgCls != null) return samePkgCls
+        }
+
+        // 4. Dotted FQN (com.acme.OrderUtils or com.acme.Outer.Inner) or Outer.Inner via PsiShortNamesCache
+        if (segments.size > 1) {
+            val fqnCls = findClassByFqn(cleaned, psiFile)
+            if (fqnCls != null) return fqnCls
+            if (segments[0][0] in 'A'..'Z') {
+                val outer = findClassByShortName(segments[0], psiFile)
+                if (outer != null) {
+                    val inner = walkInnerClasses(outer, segments.drop(1))
+                    if (inner != null) return inner
+                }
+            }
+            return null
+        }
+
+        // 5. Unimported short name fallback in loaded project modules
+        return findClassByShortName(segments[0], psiFile)
     }
 
     private fun resolveExprType(expr: PsiExpression?): PsiType? {
@@ -375,20 +767,108 @@ object JavaPsiContextExtractor {
         return null
     }
 
-    private fun resolveReceiverFromDot(dot: PsiElement): PsiType? {
+    private fun resolveQualifierTarget(qual: PsiElement?, psiFile: PsiJavaFile?): ReceiverTarget {
+        if (qual == null) return ReceiverTarget()
+        if (qual is PsiExpression) {
+            val exprType = resolveExprType(qual)
+            if (exprType != null) return ReceiverTarget(type = exprType)
+        }
+        if (qual is PsiTypeElement) {
+            val t = safePsi(null) { qual.type }
+            if (t is PsiClassType) {
+                val cls = safePsi(null) { PsiTypesUtil.getPsiClass(t) }
+                if (cls != null && safePsi(false) { cls.isValid }) {
+                    return ReceiverTarget(staticClass = cls)
+                }
+            }
+            val innerRef = safePsi(null) { qual.innermostComponentReferenceElement }
+            if (innerRef != null) {
+                return resolveQualifierTarget(innerRef, psiFile)
+            }
+        }
+        if (qual is PsiJavaCodeReferenceElement) {
+            if (qual is PsiReferenceExpression &&
+                qual !is PsiMethodReferenceExpression &&
+                isIncompleteDotReference(qual)
+            ) {
+                return resolveQualifierTarget(qual.qualifierExpression, psiFile)
+            }
+            val resolved = safePsi(null) { qual.resolve() }
+            if (resolved is PsiClass && safePsi(false) { resolved.isValid }) {
+                return ReceiverTarget(staticClass = resolved)
+            }
+            val refText = extractReferenceQualifiedText(qual)
+            if (isClassLikeReferenceText(refText)) {
+                val cls = resolveClassReference(refText, psiFile)
+                if (cls != null) return ReceiverTarget(staticClass = cls)
+            }
+            return ReceiverTarget()
+        }
+        if (qual is PsiIdentifier || qual.firstChild == null) {
+            val text = safePsi("") { qual.text }.trim()
+            if (isClassLikeReferenceText(text)) {
+                val cls = resolveClassReference(text, psiFile)
+                if (cls != null) return ReceiverTarget(staticClass = cls)
+            }
+        }
+        return ReceiverTarget()
+    }
+
+    private fun resolveMethodRefTarget(
+        methodRef: PsiMethodReferenceExpression,
+        psiFile: PsiJavaFile?,
+    ): ReceiverTarget {
+        val qualExpr = safePsi(null) { methodRef.qualifierExpression }
+        if (qualExpr != null) {
+            val exprTarget = resolveQualifierTarget(qualExpr, psiFile)
+            if (exprTarget.type != null || exprTarget.staticClass != null) {
+                return exprTarget
+            }
+        }
+        val qual = safePsi(null) { methodRef.qualifier }
+        if (qual != null && qual !== qualExpr) {
+            return resolveQualifierTarget(qual, psiFile)
+        }
+        return ReceiverTarget()
+    }
+
+    private fun resolveReceiverTargetFromDot(dot: PsiElement, psiFile: PsiJavaFile?): ReceiverTarget {
         val parentRef = dot.parent as? PsiReferenceExpression
         if (parentRef != null && parentRef !is PsiMethodReferenceExpression) {
             val qual = parentRef.qualifierExpression
-            if (qual != null) return resolveExprType(qual)
+            if (qual != null) return resolveQualifierTarget(qual, psiFile)
         }
         val prev = prevNonWsSibling(dot)
-        if (prev is PsiExpression) return resolveExprType(prev)
+        if (prev != null) {
+            val target = resolveQualifierTarget(prev, psiFile)
+            if (target.type != null || target.staticClass != null) return target
+        }
         if (dot.parent is PsiErrorElement) {
             val beforeErr = prevNonWsSibling(dot.parent)
-            if (beforeErr is PsiExpression) return resolveExprType(beforeErr)
+            if (beforeErr != null) return resolveQualifierTarget(beforeErr, psiFile)
         }
-        return null
+        return ReceiverTarget()
     }
+
+    private fun resolveReceiverTargetFromDoubleColon(dc: PsiElement, psiFile: PsiJavaFile?): ReceiverTarget {
+        val parentMethodRef = dc.parent as? PsiMethodReferenceExpression
+        if (parentMethodRef != null) {
+            return resolveMethodRefTarget(parentMethodRef, psiFile)
+        }
+        val prev = prevNonWsSibling(dc)
+        if (prev != null) {
+            val target = resolveQualifierTarget(prev, psiFile)
+            if (target.type != null || target.staticClass != null) return target
+        }
+        if (dc.parent is PsiErrorElement) {
+            val beforeErr = prevNonWsSibling(dc.parent)
+            if (beforeErr != null) return resolveQualifierTarget(beforeErr, psiFile)
+        }
+        return ReceiverTarget()
+    }
+
+    private fun resolveReceiverFromDot(dot: PsiElement): PsiType? =
+        resolveReceiverTargetFromDot(dot, null).type
 
     private fun lastNonWsChildBeforeCaret(container: PsiElement, caretOffset: Int): PsiElement? {
         var cur = container.lastChild
@@ -402,50 +882,106 @@ object JavaPsiContextExtractor {
         return null
     }
 
-    internal fun extractReceiverType(element: PsiElement, caretOffset: Int): PsiType? {
-        return safePsi(null) {
+    internal fun extractReceiverTarget(
+        element: PsiElement,
+        caretOffset: Int,
+        psiFile: PsiJavaFile? = null,
+    ): ReceiverTarget {
+        return safePsi(ReceiverTarget()) {
+            val effectiveFile = psiFile ?: (safePsi(null) { element.containingFile } as? PsiJavaFile)
+
             if (isDotElement(element)) {
-                return@safePsi resolveReceiverFromDot(element)
+                return@safePsi resolveReceiverTargetFromDot(element, effectiveFile)
+            }
+            if (isDoubleColonElement(element)) {
+                return@safePsi resolveReceiverTargetFromDoubleColon(element, effectiveFile)
             }
 
             if (element is PsiErrorElement) {
+                val parentMethodRef = element.parent as? PsiMethodReferenceExpression
+                if (parentMethodRef != null) {
+                    return@safePsi resolveMethodRefTarget(parentMethodRef, effectiveFile)
+                }
                 val parentRef = element.parent as? PsiReferenceExpression
                 if (parentRef != null && parentRef !is PsiMethodReferenceExpression && parentRef.qualifierExpression != null) {
-                    return@safePsi resolveExprType(parentRef.qualifierExpression)
+                    return@safePsi resolveQualifierTarget(parentRef.qualifierExpression, effectiveFile)
                 }
                 val lastInErr = lastNonWsChildBeforeCaret(element, caretOffset)
                 if (lastInErr != null && isDotElement(lastInErr)) {
-                    return@safePsi resolveReceiverFromDot(lastInErr)
+                    return@safePsi resolveReceiverTargetFromDot(lastInErr, effectiveFile)
+                }
+                if (lastInErr != null && isDoubleColonElement(lastInErr)) {
+                    return@safePsi resolveReceiverTargetFromDoubleColon(lastInErr, effectiveFile)
+                }
+                if (lastInErr is PsiMethodReferenceExpression) {
+                    return@safePsi resolveMethodRefTarget(lastInErr, effectiveFile)
+                }
+                if (lastInErr is PsiReferenceExpression && isIncompleteDotReference(lastInErr)) {
+                    return@safePsi resolveQualifierTarget(lastInErr, effectiveFile)
                 }
                 val prev = prevNonWsSibling(element)
                 if (prev != null && isDotElement(prev)) {
-                    return@safePsi resolveReceiverFromDot(prev)
+                    return@safePsi resolveReceiverTargetFromDot(prev, effectiveFile)
                 }
-                if (prev is PsiReferenceExpression && prev !is PsiMethodReferenceExpression && isIncompleteDotReference(prev)) {
-                    return@safePsi resolveExprType(prev)
+                if (prev != null && isDoubleColonElement(prev)) {
+                    return@safePsi resolveReceiverTargetFromDoubleColon(prev, effectiveFile)
                 }
-                return@safePsi null
+                if (prev is PsiMethodReferenceExpression) {
+                    return@safePsi resolveMethodRefTarget(prev, effectiveFile)
+                }
+                if (prev is PsiReferenceExpression && isIncompleteDotReference(prev)) {
+                    return@safePsi resolveQualifierTarget(prev, effectiveFile)
+                }
+                return@safePsi ReceiverTarget()
             }
 
             if (element is PsiWhiteSpace) {
+                val parentMethodRef = element.parent as? PsiMethodReferenceExpression
+                if (parentMethodRef != null) {
+                    return@safePsi resolveMethodRefTarget(parentMethodRef, effectiveFile)
+                }
                 val prev = prevNonWsSibling(element)
                 if (prev != null && isDotElement(prev)) {
-                    return@safePsi resolveReceiverFromDot(prev)
+                    return@safePsi resolveReceiverTargetFromDot(prev, effectiveFile)
+                }
+                if (prev != null && isDoubleColonElement(prev)) {
+                    return@safePsi resolveReceiverTargetFromDoubleColon(prev, effectiveFile)
                 }
                 if (prev is PsiErrorElement) {
                     val lastInErr = lastNonWsChildBeforeCaret(prev, caretOffset)
                     if (lastInErr != null && isDotElement(lastInErr)) {
-                        return@safePsi resolveReceiverFromDot(lastInErr)
+                        return@safePsi resolveReceiverTargetFromDot(lastInErr, effectiveFile)
+                    }
+                    if (lastInErr != null && isDoubleColonElement(lastInErr)) {
+                        return@safePsi resolveReceiverTargetFromDoubleColon(lastInErr, effectiveFile)
+                    }
+                    if (lastInErr is PsiMethodReferenceExpression) {
+                        return@safePsi resolveMethodRefTarget(lastInErr, effectiveFile)
+                    }
+                    if (lastInErr is PsiReferenceExpression && isIncompleteDotReference(lastInErr)) {
+                        return@safePsi resolveQualifierTarget(lastInErr, effectiveFile)
                     }
                     val beforeErr = prevNonWsSibling(prev)
                     if (beforeErr != null && isDotElement(beforeErr)) {
-                        return@safePsi resolveReceiverFromDot(beforeErr)
+                        return@safePsi resolveReceiverTargetFromDot(beforeErr, effectiveFile)
+                    }
+                    if (beforeErr != null && isDoubleColonElement(beforeErr)) {
+                        return@safePsi resolveReceiverTargetFromDoubleColon(beforeErr, effectiveFile)
+                    }
+                    if (beforeErr is PsiMethodReferenceExpression) {
+                        return@safePsi resolveMethodRefTarget(beforeErr, effectiveFile)
+                    }
+                    if (beforeErr is PsiReferenceExpression && isIncompleteDotReference(beforeErr)) {
+                        return@safePsi resolveQualifierTarget(beforeErr, effectiveFile)
                     }
                 }
-                if (prev is PsiReferenceExpression && prev !is PsiMethodReferenceExpression && isIncompleteDotReference(prev)) {
-                    return@safePsi resolveExprType(prev)
+                if (prev is PsiMethodReferenceExpression) {
+                    return@safePsi resolveMethodRefTarget(prev, effectiveFile)
                 }
-                return@safePsi null
+                if (prev is PsiReferenceExpression && isIncompleteDotReference(prev)) {
+                    return@safePsi resolveQualifierTarget(prev, effectiveFile)
+                }
+                return@safePsi ReceiverTarget()
             }
 
             var cur: PsiElement? = element
@@ -460,32 +996,223 @@ object JavaPsiContextExtractor {
                 }
                 cur = cur.parent
             }
-            if (refExpr != null && refExpr !is PsiMethodReferenceExpression) {
+            if (refExpr is PsiMethodReferenceExpression) {
+                return@safePsi resolveMethodRefTarget(refExpr, effectiveFile)
+            }
+            if (refExpr != null) {
                 val qual = refExpr.qualifierExpression
                 if (qual != null) {
-                    return@safePsi resolveExprType(qual)
+                    return@safePsi resolveQualifierTarget(qual, effectiveFile)
                 }
             }
 
             val prev = prevNonWsSibling(element)
             if (prev != null && isDotElement(prev)) {
-                return@safePsi resolveReceiverFromDot(prev)
+                return@safePsi resolveReceiverTargetFromDot(prev, effectiveFile)
+            }
+            if (prev != null && isDoubleColonElement(prev)) {
+                return@safePsi resolveReceiverTargetFromDoubleColon(prev, effectiveFile)
+            }
+            if (prev is PsiMethodReferenceExpression) {
+                return@safePsi resolveMethodRefTarget(prev, effectiveFile)
+            }
+            if (prev is PsiReferenceExpression && isIncompleteDotReference(prev)) {
+                return@safePsi resolveQualifierTarget(prev, effectiveFile)
             }
 
             val parentErr = element.parent as? PsiErrorElement
             if (parentErr != null) {
+                val parentMethodRef = parentErr.parent as? PsiMethodReferenceExpression
+                if (parentMethodRef != null) {
+                    return@safePsi resolveMethodRefTarget(parentMethodRef, effectiveFile)
+                }
                 val parentRef = parentErr.parent as? PsiReferenceExpression
                 if (parentRef != null && parentRef !is PsiMethodReferenceExpression && parentRef.qualifierExpression != null) {
-                    return@safePsi resolveExprType(parentRef.qualifierExpression)
+                    return@safePsi resolveQualifierTarget(parentRef.qualifierExpression, effectiveFile)
                 }
                 val beforeErr = prevNonWsSibling(parentErr)
                 if (beforeErr != null && isDotElement(beforeErr)) {
-                    return@safePsi resolveReceiverFromDot(beforeErr)
+                    return@safePsi resolveReceiverTargetFromDot(beforeErr, effectiveFile)
+                }
+                if (beforeErr != null && isDoubleColonElement(beforeErr)) {
+                    return@safePsi resolveReceiverTargetFromDoubleColon(beforeErr, effectiveFile)
+                }
+                if (beforeErr is PsiMethodReferenceExpression) {
+                    return@safePsi resolveMethodRefTarget(beforeErr, effectiveFile)
+                }
+                if (beforeErr is PsiReferenceExpression && isIncompleteDotReference(beforeErr)) {
+                    return@safePsi resolveQualifierTarget(beforeErr, effectiveFile)
                 }
             }
 
-            null
+            ReceiverTarget()
         }
+    }
+
+    internal fun extractReceiverType(element: PsiElement, caretOffset: Int): PsiType? {
+        return extractReceiverTarget(element, caretOffset, null).type
+    }
+
+    private fun collectCaretOrStatementClassTokens(
+        element: PsiElement,
+        enclosingClass: PsiClass?,
+        psiFile: PsiJavaFile?,
+    ): List<Pair<PsiClass, Boolean>> {
+        if (psiFile == null) return emptyList()
+        val encName = enclosingClass?.let { safePsi(null) { it.name } }
+        val results = ArrayList<Pair<PsiClass, Boolean>>(2)
+        val seenQns = HashSet<String>()
+
+        fun tryResolveToken(token: String, prioritizeStatic: Boolean) {
+            if (!isClassLikeReferenceText(token)) return
+            if (encName != null && token == encName) return
+            val cls = resolveClassReference(token, psiFile) ?: return
+            if (cls === enclosingClass || cls == enclosingClass) return
+            val qn = safePsi(null) { cls.qualifiedName }?.takeIf { it.isNotBlank() } ?: return
+            if (isExcludedImportFqn(qn) || !seenQns.add(qn)) return
+            results.add(cls to prioritizeStatic)
+        }
+
+        val probe = when {
+            element is PsiWhiteSpace || element is PsiErrorElement -> prevNonWsSibling(element)
+            else -> element
+        }
+        if (probe is PsiIdentifier || probe is PsiReferenceExpression) {
+            val txt = extractReferenceQualifiedText(probe)
+            if (txt.isNotBlank()) {
+                tryResolveToken(txt, prioritizeStatic = true)
+            }
+        }
+
+        val stmt = PsiTreeUtil.getParentOfType(element, PsiStatement::class.java, false)
+        if (stmt != null && results.size < 2) {
+            for (ref in PsiTreeUtil.findChildrenOfType(stmt, PsiJavaCodeReferenceElement::class.java)) {
+                if (results.size >= 2) break
+                val resolved = safePsi(null) { ref.resolve() }
+                if (resolved != null) continue
+                val txt = extractReferenceQualifiedText(ref)
+                if (txt.isNotBlank()) {
+                    tryResolveToken(txt, prioritizeStatic = true)
+                }
+            }
+        }
+        return results
+    }
+
+    private fun collectImportRelatedClasses(
+        psiFile: PsiJavaFile,
+        element: PsiElement,
+        caretOffset: Int,
+        enclosingClass: PsiClass?,
+        enclosingMethod: PsiMethod?,
+    ): List<ImportCandidate> {
+        val importList: PsiImportList = safePsi(null) { psiFile.importList } ?: return emptyList()
+        val project = safePlatform(null) { psiFile.project }
+        val encQn = enclosingClass?.let { safePsi(null) { it.qualifiedName } }
+
+        val proximityTextBuilder = StringBuilder()
+        val fileText = safePsi("") { psiFile.text }
+        if (fileText.isNotEmpty() && caretOffset >= 0) {
+            val start = (caretOffset - 400).coerceIn(0, fileText.length)
+            val end = (caretOffset + 120).coerceIn(start, fileText.length)
+            proximityTextBuilder.append(fileText, start, end).append('\n')
+        }
+        val methodText = safePsi("") { enclosingMethod?.text.orEmpty() }
+        if (methodText.isNotEmpty()) {
+            proximityTextBuilder.append(methodText.take(4000)).append('\n')
+        }
+        val stmtText = safePsi("") { PsiTreeUtil.getParentOfType(element, PsiStatement::class.java, false)?.text.orEmpty() }
+        if (stmtText.isNotEmpty()) {
+            proximityTextBuilder.append(stmtText).append('\n')
+        }
+        val elemText = safePsi("") { element.text.orEmpty() }
+        if (elemText.isNotEmpty()) {
+            proximityTextBuilder.append(elemText).append('\n')
+        }
+        val proximityText = proximityTextBuilder.toString()
+        val nearTokens = RE_IDENT_TOKEN.findAll(proximityText).map { it.groupValues[1] }.toSet()
+        val nearPascalTokens = RE_PASCAL_TOKEN.findAll(proximityText)
+            .map { it.groupValues[1] }
+            .filter { it !in COMMON_JDK_SHORT_NAMES }
+            .distinct()
+            .take(10)
+            .toList()
+
+        val candidatesByQn = LinkedHashMap<String, ImportCandidate>()
+        var orderIndex = 0
+
+        fun recordCandidate(cls: PsiClass?, prioritizeStatic: Boolean, isNear: Boolean, idx: Int) {
+            if (cls == null || !safePsi(false) { cls.isValid } || cls is PsiTypeParameter) return
+            if (cls === enclosingClass || cls == enclosingClass) return
+            val qn = safePsi(null) { cls.qualifiedName }?.takeIf { it.isNotBlank() } ?: return
+            if (!encQn.isNullOrBlank() && qn == encQn) return
+            if (isExcludedImportFqn(qn)) return
+
+            var score = 0
+            if (isNear) score += 50
+            if (isInProjectSourceContent(cls, project)) score += 20
+
+            val existing = candidatesByQn[qn]
+            if (existing == null || score > existing.score || (score == existing.score && idx > existing.orderIndex)) {
+                candidatesByQn[qn] = ImportCandidate(
+                    cls = cls,
+                    prioritizeStatic = prioritizeStatic || (existing?.prioritizeStatic == true),
+                    score = score,
+                    orderIndex = idx,
+                )
+            }
+        }
+
+        for (stmt in safePsi(emptyArray<PsiImportStatement>()) { importList.importStatements }) {
+            val idx = orderIndex++
+            val isOnDemand = safePsi(false) { stmt.isOnDemand }
+            val qn = safePsi(null) { stmt.qualifiedName }?.trim().orEmpty()
+            if (!isOnDemand) {
+                if (qn.isNotBlank() && isExcludedImportFqn(qn)) continue
+                val cls = (safePsi(null) { stmt.resolve() } as? PsiClass)
+                    ?: qn.takeIf { it.isNotBlank() }?.let { findClassByFqn(it, psiFile) }
+                if (cls != null) {
+                    val shortName = safePsi("") { cls.name.orEmpty() }.ifBlank { qn.substringAfterLast('.') }
+                    val isNear = shortName.isNotBlank() && shortName in nearTokens
+                    recordCandidate(cls, prioritizeStatic = false, isNear = isNear, idx = idx)
+                }
+            } else {
+                val pkg = qn.removeSuffix(".*").trim()
+                if (pkg.isBlank() || isExcludedImportFqn("$pkg.Dummy")) continue
+                for (token in nearPascalTokens) {
+                    val cls = findClassByFqn("$pkg.$token", psiFile)
+                    if (cls != null) {
+                        recordCandidate(cls, prioritizeStatic = false, isNear = true, idx = idx)
+                    }
+                }
+            }
+        }
+
+        for (stmt in safePsi(emptyArray<PsiImportStaticStatement>()) { importList.importStaticStatements }) {
+            val idx = orderIndex++
+            val isOnDemand = safePsi(false) { stmt.isOnDemand }
+            val memberName = safePsi(null) { stmt.referenceName }?.trim().orEmpty()
+            val rawRefQn = safePsi(null) { stmt.importReference?.qualifiedName }?.trim().orEmpty()
+            val cleanedRefQn = rawRefQn.removeSuffix(".*").trim()
+            if (cleanedRefQn.isNotBlank() && isExcludedImportFqn(cleanedRefQn)) continue
+
+            val cls = safePsi(null) { stmt.resolveTargetClass() }
+                ?: cleanedRefQn.takeIf { it.isNotBlank() }?.let { refQn ->
+                    val classFqn = if (isOnDemand) refQn else refQn.substringBeforeLast('.', "")
+                    if (classFqn.isNotBlank()) findClassByFqn(classFqn, psiFile) else null
+                }
+            if (cls != null) {
+                val clsName = safePsi("") { cls.name.orEmpty() }
+                val isNear = (memberName.isNotBlank() && memberName in nearTokens) ||
+                    (clsName.isNotBlank() && clsName in nearTokens)
+                recordCandidate(cls, prioritizeStatic = true, isNear = isNear, idx = idx)
+            }
+        }
+
+        return candidatesByQn.values.sortedWith(
+            compareByDescending<ImportCandidate> { it.score }
+                .thenByDescending { it.orderIndex },
+        )
     }
 
     private fun extractRelatedTypes(
@@ -494,10 +1221,31 @@ object JavaPsiContextExtractor {
         enclosingClass: PsiClass?,
         enclosingMethod: PsiMethod?,
         maxRelatedChars: Int,
+        psiFile: PsiJavaFile? = null,
     ): String {
         if (maxRelatedChars <= 0) return ""
+        val effectiveFile = psiFile ?: (safePsi(null) { element.containingFile } as? PsiJavaFile)
         val resolvedClasses = LinkedHashMap<String, PsiClass>()
+        val staticPriorityQns = HashSet<String>()
         val visitedTypes = HashSet<String>()
+
+        fun addResolvedClass(cls: PsiClass?, prioritizeStatic: Boolean = false) {
+            if (cls == null || resolvedClasses.size >= MAX_RELATED_TYPES) return
+            if (!safePsi(false) { cls.isValid } || cls is PsiTypeParameter) return
+            if (cls === enclosingClass || cls == enclosingClass) return
+            val qn = safePsi(null) { cls.qualifiedName }?.takeIf { it.isNotBlank() } ?: return
+            if (enclosingClass != null) {
+                val encQn = safePsi(null) { enclosingClass.qualifiedName }
+                if (!encQn.isNullOrBlank() && encQn == qn) return
+            }
+            if (isJdkOrPlatformType(qn)) return
+            if (prioritizeStatic) {
+                staticPriorityQns.add(qn)
+            }
+            if (!resolvedClasses.containsKey(qn)) {
+                resolvedClasses[qn] = cls
+            }
+        }
 
         fun collectFromType(type: PsiType?, depth: Int = 0) {
             if (type == null || depth > 3 || resolvedClasses.size >= MAX_RELATED_TYPES) return
@@ -560,13 +1308,27 @@ object JavaPsiContextExtractor {
             }
         }
 
+        // 1. Caret receiver (instance expression PsiType OR static class PsiClass)
         safePsi(Unit) {
-            val receiverType = extractReceiverType(element, caretOffset)
-            if (receiverType != null) {
-                collectFromType(receiverType)
+            val receiverTarget = extractReceiverTarget(element, caretOffset, effectiveFile)
+            if (receiverTarget.type != null) {
+                collectFromType(receiverTarget.type)
+            } else if (receiverTarget.staticClass != null) {
+                addResolvedClass(receiverTarget.staticClass, prioritizeStatic = true)
             }
         }
 
+        // 2. Unresolved/unimported PascalCase class token at caret or current statement
+        if (resolvedClasses.size < MAX_RELATED_TYPES) {
+            safePsi(Unit) {
+                for ((cls, prioritizeStatic) in collectCaretOrStatementClassTokens(element, enclosingClass, effectiveFile)) {
+                    addResolvedClass(cls, prioritizeStatic = prioritizeStatic)
+                    if (resolvedClasses.size >= MAX_RELATED_TYPES) break
+                }
+            }
+        }
+
+        // 3. Enclosing method params, return type, and closest-to-caret locals
         safePsi(Unit) {
             if (enclosingMethod != null && enclosingMethod.isValid) {
                 for (param in enclosingMethod.parameterList.parameters) {
@@ -589,6 +1351,7 @@ object JavaPsiContextExtractor {
             }
         }
 
+        // 4. Enclosing class fields and record components
         safePsi(Unit) {
             if (enclosingClass != null && enclosingClass.isValid && resolvedClasses.size < MAX_RELATED_TYPES) {
                 for (field in enclosingClass.fields) {
@@ -604,11 +1367,22 @@ object JavaPsiContextExtractor {
             }
         }
 
+        // 5. Explicit and static/on-demand imports from psiFile.importList
+        if (resolvedClasses.size < MAX_RELATED_TYPES && effectiveFile != null) {
+            safePsi(Unit) {
+                for (candidate in collectImportRelatedClasses(effectiveFile, element, caretOffset, enclosingClass, enclosingMethod)) {
+                    addResolvedClass(candidate.cls, prioritizeStatic = candidate.prioritizeStatic)
+                    if (resolvedClasses.size >= MAX_RELATED_TYPES) break
+                }
+            }
+        }
+
         if (resolvedClasses.isEmpty()) return ""
 
         val entries = mutableListOf<String>()
-        for (cls in resolvedClasses.values) {
-            val formatted = safePsi("") { formatRelatedClassSummary(cls) }
+        for ((qn, cls) in resolvedClasses) {
+            val prioritizeStatic = qn in staticPriorityQns
+            val formatted = safePsi("") { formatRelatedClassSummary(cls, prioritizeStatic = prioritizeStatic) }
             if (formatted.isNotEmpty()) entries.add(formatted)
         }
         if (entries.isEmpty()) return ""
@@ -621,6 +1395,16 @@ object JavaPsiContextExtractor {
             qn.startsWith("javax.") ||
             qn.startsWith("jdk.") ||
             qn.startsWith("sun.")
+
+    private fun isExcludedImportFqn(qn: String): Boolean {
+        if (isJdkOrPlatformType(qn)) return true
+        return qn.startsWith("lombok.") ||
+            qn.startsWith("org.slf4j.") ||
+            qn.startsWith("ch.qos.logback.") ||
+            qn.startsWith("org.apache.logging.") ||
+            qn.startsWith("org.junit.") ||
+            qn.startsWith("org.mockito.")
+    }
 
     private fun isExcludedSupertype(qn: String?): Boolean {
         if (qn.isNullOrBlank()) return true
@@ -947,7 +1731,7 @@ object JavaPsiContextExtractor {
         return labels
     }
 
-    private fun formatRelatedClassSummary(cls: PsiClass): String {
+    private fun formatRelatedClassSummary(cls: PsiClass, prioritizeStatic: Boolean = false): String {
         val name = cls.name ?: return ""
         val sigs = mutableListOf<String>()
 
@@ -988,6 +1772,89 @@ object JavaPsiContextExtractor {
         }
         val chosenMethods = mutableListOf<PsiMethod>()
         val seenMethodKeys = HashSet<String>()
+
+        if (prioritizeStatic) {
+            val staticMethods = declaredMethods.filter { safePsi(false) { it.hasModifierProperty(PsiModifier.STATIC) } }
+            val instanceMethods = declaredMethods.filter { !safePsi(false) { it.hasModifierProperty(PsiModifier.STATIC) } }
+            for (m in staticMethods) {
+                val key = safePsi("") { "${m.name}#${m.parameterList.parametersCount}" }
+                if (key.isNotEmpty()) seenMethodKeys.add(key)
+                if (chosenMethods.size < 6) {
+                    chosenMethods.add(m)
+                }
+            }
+            for (m in instanceMethods) {
+                val key = safePsi("") { "${m.name}#${m.parameterList.parametersCount}" }
+                if (key.isNotEmpty()) seenMethodKeys.add(key)
+                if (chosenMethods.size < 6) {
+                    chosenMethods.add(m)
+                }
+            }
+            if (declaredMethods.size < 4 && chosenMethods.size < 6) {
+                chosenMethods.addAll(
+                    collectInheritedNonJdkMethods(
+                        cls = cls,
+                        seenMethodKeys = seenMethodKeys,
+                        maxToCollect = 6 - chosenMethods.size,
+                    ),
+                )
+            }
+
+            val lombok = synthesizeLombokInfo(cls, seenMethodKeys, existingCtorParamCounts)
+            for (lCtor in lombok.constructors) {
+                if (ctorList.size >= 3) break
+                if (lCtor !in ctorList) ctorList.add(lCtor)
+            }
+
+            val staticSet = staticMethods.toSet()
+            for (m in chosenMethods) {
+                if (m in staticSet) {
+                    val sig = formatMethodCompact(m)
+                    if (sig.isNotEmpty()) sigs.add(sig)
+                }
+            }
+
+            val staticFields = safePsi(emptyArray<PsiField>()) { cls.fields }.filter { f ->
+                f !is PsiEnumConstant &&
+                    !safePsi(false) { f.hasModifierProperty(PsiModifier.PRIVATE) } &&
+                    safePsi(false) { f.hasModifierProperty(PsiModifier.STATIC) }
+            }
+            if (chosenMethods.size < 6 || chosenMethods.isEmpty()) {
+                val fieldCap = if (chosenMethods.isEmpty()) 6 else (6 - chosenMethods.size).coerceAtLeast(2)
+                for (f in staticFields.take(fieldCap)) {
+                    val sig = formatFieldSig(f)
+                    if (sig.isNotEmpty()) sigs.add(sig)
+                }
+            }
+
+            for (m in chosenMethods) {
+                if (m !in staticSet) {
+                    val sig = formatMethodCompact(m)
+                    if (sig.isNotEmpty()) sigs.add(sig)
+                }
+            }
+            sigs.addAll(ctorList)
+            if (!lombok.builderSummary.isNullOrEmpty()) {
+                sigs.add(lombok.builderSummary)
+            }
+            for (acc in lombok.accessors.take(8)) {
+                sigs.add(acc)
+            }
+            if (sigs.isEmpty()) {
+                for (f in cls.fields.filter { !it.hasModifierProperty(PsiModifier.PRIVATE) }.take(6)) {
+                    val sig = formatFieldSig(f)
+                    if (sig.isNotEmpty()) sigs.add(sig)
+                }
+            }
+            if (sigs.isEmpty()) return name
+            val hasLombokContent = lombok.constructors.isNotEmpty() ||
+                lombok.builderSummary != null ||
+                lombok.accessors.isNotEmpty()
+            val budget = if (hasLombokContent) 280 else 220
+            val body = joinWithinBudget(sigs, " | ", budget)
+            return "$name: $body"
+        }
+
         for (m in declaredMethods) {
             val key = safePsi("") { "${m.name}#${m.parameterList.parametersCount}" }
             if (key.isNotEmpty()) seenMethodKeys.add(key)
