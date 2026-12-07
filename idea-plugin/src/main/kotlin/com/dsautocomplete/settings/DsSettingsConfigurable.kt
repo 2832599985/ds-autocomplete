@@ -57,7 +57,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
 
     private val maxTokensSpinner = JSpinner(SpinnerNumberModel(96, 16, 4096, 16))
     private val temperatureSpinner = JSpinner(SpinnerNumberModel(0.0, 0.0, 2.0, 0.1))
-    private val debounceSpinner = JSpinner(SpinnerNumberModel(200, 0, 2000, 20))
+    private val debounceSpinner = JSpinner(SpinnerNumberModel(150, 0, 2000, 25))
     private val timeoutSpinner = JSpinner(SpinnerNumberModel(20000, 1000, 120000, 1000))
     private val chatMaxTokensSpinner = JSpinner(SpinnerNumberModel(0, 0, 32000, 500))
     private val maxPrefixCharsSpinner = JSpinner(SpinnerNumberModel(8000, 1000, 32000, 500))
@@ -327,8 +327,10 @@ class DsSettingsConfigurable : SearchableConfigurable {
             disabledLanguagesField.text = normalizedDisabledLangs
         }
 
+        var keyChanged = false
         if (apiKeyModifiedByUser.get()) {
             val enteredKey = String(apiKeyField.password).trim()
+            keyChanged = enteredKey != loadedSafeKey
             DsCredentialStore.saveApiKey(enteredKey)
             if (enteredKey.isEmpty()) {
                 state.apiKeyFallback = ""
@@ -354,6 +356,13 @@ class DsSettingsConfigurable : SearchableConfigurable {
             state.effectiveCompletionLengthMode() != oldLengthMode
         ) {
             runtime.cache.clear()
+        }
+
+        val resolvedKey = String(apiKeyField.password).trim().ifEmpty {
+            DsCredentialStore.resolveApiKeySafe(state.apiKeyFallback)
+        }
+        if ((normalizedApiBase != oldApiBase || keyChanged) && resolvedKey.isNotEmpty()) {
+            runtime.warmUpTransportAsync(normalizedApiBase, resolvedKey)
         }
 
         runtime.notifyStatusChanged()

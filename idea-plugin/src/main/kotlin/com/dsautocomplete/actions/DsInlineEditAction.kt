@@ -1,6 +1,8 @@
 package com.dsautocomplete.actions
 
+import com.dsautocomplete.core.model.ThinkingLevel
 import com.dsautocomplete.settings.DsEditorSupport
+import com.dsautocomplete.settings.DsRuntimeService
 import com.dsautocomplete.settings.DsSettingsService
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.ActionUpdateThread
@@ -17,9 +19,11 @@ import com.intellij.ui.components.JBTextField
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.WrapLayout
 import java.awt.BorderLayout
+import java.awt.Cursor
 import java.awt.Dimension
 import java.awt.FlowLayout
 import java.awt.event.ActionListener
+import java.awt.event.InputEvent
 import java.awt.event.KeyEvent
 import javax.swing.JButton
 import javax.swing.JComponent
@@ -48,12 +52,38 @@ class DsInlineEditAction : AnAction() {
     }
 
     companion object {
+        private const val MAX_HISTORY = 20
+        private val historyLock = Any()
+        private val promptHistory = ArrayDeque<String>(MAX_HISTORY)
+
         private val PRESETS = listOf(
             "优化代码" to DsSelectionHelper.PRESET_OPTIMIZE,
             "找 Bug 并修复" to DsSelectionHelper.PRESET_FIX_BUGS,
             "补充校验与异常处理" to "补充边界校验、空值保护与异常处理，保持原有外部接口签名不变",
             "精简重构" to "精简并重构这段代码，减少冗余与嵌套，保持外部行为不变",
         )
+
+        private fun recordPromptHistory(rawPrompt: String) {
+            val trimmed = rawPrompt.trim()
+            if (trimmed.isEmpty()) return
+            synchronized(historyLock) {
+                promptHistory.remove(trimmed)
+                while (promptHistory.size >= MAX_HISTORY) {
+                    promptHistory.removeFirst()
+                }
+                promptHistory.addLast(trimmed)
+            }
+        }
+
+        private fun snapshotPromptHistory(): List<String> = synchronized(historyLock) {
+            promptHistory.toList()
+        }
+
+        private fun formatThinkingText(level: ThinkingLevel): String =
+            "思考: ${level.label} (Alt+T)"
+
+        private fun formatThinkingTooltip(level: ThinkingLevel): String =
+            "点击或按 Alt+T 切换思考强度 · 当前: ${level.label} - ${level.description}"
 
         fun showInlineEditPopup(project: Project, editor: Editor, psiFile: PsiFile?) {
             if (!DsSelectionHelper.isEditorWritable(editor)) {
@@ -66,20 +96,47 @@ class DsInlineEditAction : AnAction() {
                 return
             }
 
+            val history = snapshotPromptHistory()
+            var historyIndex = history.size
+            var draftText = ""
+
             val thinking = DsSettingsService.getInstance().state.effectiveThinkingLevel()
             val inputField = JBTextField(38).apply {
-                emptyText.text = "输入修改要求 (Enter 提交, Esc 取消)"
+                emptyText.text = "输入修改要求 (Enter 提交, Up/Down 历史, Esc 取消)"
             }
 
-            val headerPanel = JPanel(BorderLayout(12, 0)).apply {
+            val thinkingBtn = JButton(formatThinkingText(thinking)).apply {
+                isFocusable = false
+                isBorderPainted = false
+                isContentAreaFilled = false
+                isOpaque = false
+                margin = JBUI.insets(2, 4)
+                cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+                foreground = JBUI.CurrentTheme.Link.Foreground.ENABLED
+                toolTipText = formatThinkingTooltip(thinking)
+            }
+            fun cycleThinkingTier() {
+                val state = DsSettingsService.getInstance().state
+                val cur = state.effectiveThinkingLevel()
+                val levels = ThinkingLevel.entries
+                val next = levels[(cur.ordinal + 1) % levels.size]
+                state.chatThinking = next.value
+                DsRuntimeService.getInstance().notifyStatusChanged()
+                thinkingBtn.text = formatThinkingText(next)
+                thinkingBtn.toolTipText = formatThinkingTooltip(next)
+            }
+            thinkingBtn.addActionListener { cycleThinkingTier() }
+
+            val headerPanel = JPanel(BorderLayout(JBUI.scale(12), 0)).apply {
                 add(JBLabel("DS: AI 修改选中代码 (${selection.endLine - selection.startLine + 1} 行)"), BorderLayout.WEST)
-                add(JBLabel("思考: ${thinking.label}"), BorderLayout.EAST)
+                add(thinkingBtn, BorderLayout.EAST)
             }
 
             var popupRef: JBPopup? = null
             fun submitInstruction(rawText: String) {
                 val trimmed = rawText.trim()
                 if (trimmed.isEmpty()) return
+                recordPromptHistory(trimmed)
                 popupRef?.closeOk(null)
                 DsSelectionHelper.runInlineEdit(project, editor, psiFile, trimmed)
             }
@@ -122,6 +179,36 @@ class DsInlineEditAction : AnAction() {
             root.minimumSize = JBUI.size(480, naturalPref.height)
 
             inputField.addActionListener { submitInstruction(inputField.text) }
+            inputField.registerKeyboardAction(
+                ActionListener {
+                    if (history.isEmpty()) return@ActionListener
+                    if (historyIndex == history.size) {
+                        draftText = inputField.text
+                    }
+                    if (historyIndex > 0) {
+                        historyIndex--
+                        inputField.text = history[historyIndex]
+                    }
+                    inputField.caretPosition = inputField.text.length
+                },
+                KeyStroke.getKeyStroke(KeyEvent.VK_UP, 0),
+                JComponent.WHEN_FOCUSED,
+            )
+            inputField.registerKeyboardAction(
+                ActionListener {
+                    if (historyIndex >= history.size) return@ActionListener
+                    historyIndex++
+                    if (historyIndex >= history.size) {
+                        historyIndex = history.size
+                        inputField.text = draftText
+                    } else {
+                        inputField.text = history[historyIndex]
+                    }
+                    inputField.caretPosition = inputField.text.length
+                },
+                KeyStroke.getKeyStroke(KeyEvent.VK_DOWN, 0),
+                JComponent.WHEN_FOCUSED,
+            )
             submitBtn.registerKeyboardAction(
                 ActionListener { submitInstruction(inputField.text) },
                 KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0),
@@ -135,6 +222,11 @@ class DsInlineEditAction : AnAction() {
             root.addHierarchyListener {
                 root.rootPane?.let { it.defaultButton = submitBtn }
             }
+            root.registerKeyboardAction(
+                ActionListener { cycleThinkingTier() },
+                KeyStroke.getKeyStroke(KeyEvent.VK_T, InputEvent.ALT_DOWN_MASK),
+                JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT,
+            )
             root.registerKeyboardAction(
                 ActionListener { popupRef?.cancel() },
                 KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0),

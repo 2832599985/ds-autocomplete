@@ -3,6 +3,7 @@ package com.dsautocomplete.ui
 import com.dsautocomplete.core.model.CompletionLengthMode
 import com.dsautocomplete.core.model.DsConstants
 import com.dsautocomplete.core.model.ThinkingLevel
+import com.dsautocomplete.core.transport.RemoteModelInfo
 import com.dsautocomplete.settings.DsCredentialStore
 import com.dsautocomplete.settings.DsEditorSupport
 import com.dsautocomplete.settings.DsRuntimeService
@@ -135,16 +136,11 @@ object DsControlCenter {
         var matchedCurrent = false
         if (remote.isNotEmpty()) {
             for (m in remote) {
-                val cleanName = sanitizePlainText(m.displayName).ifEmpty { m.id }
-                val isCur = m.id == curModel || curModel.endsWith("/${m.id}")
-                if (isCur) matchedCurrent = true
-                val meta = listOfNotNull(
-                    cleanName.takeIf { it != m.id }?.let { m.id },
-                    m.ownedBy.takeIf { it.isNotBlank() },
-                ).joinToString(" · ")
-                val suffix = if (meta.isNotEmpty()) " - $meta" else ""
-                val tag = if (isCur) " [当前]" else ""
-                modelChoices.add(m.id to "$cleanName$tag$suffix")
+                val item = formatRemoteModelOption(m, curModel)
+                if (m.id == curModel || curModel.endsWith("/${m.id}")) {
+                    matchedCurrent = true
+                }
+                modelChoices.add(item.id to item.label)
             }
         } else {
             for (m in DsConstants.availableModels) {
@@ -206,6 +202,18 @@ object DsControlCenter {
         return JBPopupFactory.getInstance().createListPopup(step)
     }
 
+    private fun formatRemoteModelOption(info: RemoteModelInfo, currentModel: String): RemoteModelPickItem {
+        val cleanName = sanitizePlainText(info.displayName).ifEmpty { info.id }
+        val isCur = info.id == currentModel || currentModel.endsWith("/${info.id}")
+        val meta = listOfNotNull(
+            cleanName.takeIf { it != info.id }?.let { info.id },
+            info.ownedBy.takeIf { it.isNotBlank() },
+        ).joinToString(" · ")
+        val tag = if (isCur) " [当前]" else ""
+        val suffix = if (meta.isNotEmpty()) " - $meta" else ""
+        return RemoteModelPickItem(info.id, "$cleanName$tag$suffix")
+    }
+
     fun toggleEnabled(project: Project?) {
         val state = DsSettingsService.getInstance().state
         val next = !state.enabled
@@ -213,7 +221,7 @@ object DsControlCenter {
         DsRuntimeService.getInstance().notifyStatusChanged()
         DsEditorSupport.notify(
             project,
-            if (next) "行内代码自动补全已恢复" else "行内代码自动补全已暂停（保留 AI 修改与生成注释）",
+            if (next) "行内代码自动补全已恢复" else "行内代码自动补全已暂停（保留 AI 修改、注释与编辑预测）",
         )
     }
 
@@ -264,12 +272,17 @@ object DsControlCenter {
             "设置 DeepSeek API Key",
             null,
         ) ?: return
-        DsCredentialStore.saveApiKey(entered)
-        if (entered.trim().isEmpty()) {
-            DsSettingsService.getInstance().state.apiKeyFallback = ""
+        val trimmed = entered.trim()
+        DsCredentialStore.saveApiKey(trimmed)
+        val state = DsSettingsService.getInstance().state
+        val runtime = DsRuntimeService.getInstance()
+        if (trimmed.isEmpty()) {
+            state.apiKeyFallback = ""
+        } else {
+            runtime.warmUpTransportAsync(state.effectiveApiBase(), trimmed)
         }
-        DsRuntimeService.getInstance().notifyStatusChanged()
-        val msg = if (entered.trim().isEmpty()) {
+        runtime.notifyStatusChanged()
+        val msg = if (trimmed.isEmpty()) {
             "已清除保存的 API Key"
         } else {
             "API Key 已保存至 JetBrains 安全凭据存储"
@@ -315,17 +328,7 @@ object DsControlCenter {
                     runtime.notifyStatusChanged()
 
                     val curModel = state.effectiveModel()
-                    val pickItems = fetched.map { info ->
-                        val cleanName = sanitizePlainText(info.displayName).ifEmpty { info.id }
-                        val isCur = info.id == curModel || curModel.endsWith("/${info.id}")
-                        val meta = listOfNotNull(
-                            cleanName.takeIf { it != info.id }?.let { info.id },
-                            info.ownedBy.takeIf { it.isNotBlank() },
-                        ).joinToString(" · ")
-                        val tag = if (isCur) " [当前]" else ""
-                        val suffix = if (meta.isNotEmpty()) " - $meta" else ""
-                        RemoteModelPickItem(info.id, "$cleanName$tag$suffix")
-                    }
+                    val pickItems = fetched.map { formatRemoteModelOption(it, curModel) }
 
                     val step = object : BaseListPopupStep<RemoteModelPickItem>(
                         "选择模型 (${pickItems.size} 个可用)",

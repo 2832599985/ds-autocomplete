@@ -67,7 +67,7 @@ object PolyglotContextEngine {
 
     private const val RECENT_EDITS_TTL_MS = 120_000L
     private const val RECENT_EDITS_BUDGET = 300
-    private const val NEIGHBOR_CACHE_MAX = 20
+    private const val NEIGHBOR_SUMMARY_CACHE_MAX = 64
     private const val NEIGHBOR_OUTLINE_MAX_DOCS = 3
     private const val NEIGHBOR_OUTLINE_BUDGET = 500
     private const val NEIGHBOR_SCAN_CAP = 12
@@ -75,10 +75,20 @@ object PolyglotContextEngine {
     private data class CachedOutlineEntry(val text: String, val languageId: String, val outline: String)
     private data class CachedImportsEntry(val text: String, val languageId: String, val imports: String)
 
-    private val neighborOutlineCache = object : LinkedHashMap<String, CachedOutlineEntry>(NEIGHBOR_CACHE_MAX + 1, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedOutlineEntry>?): Boolean =
-            size > NEIGHBOR_CACHE_MAX
-    }
+    internal data class NeighborCacheKey(
+        val uri: String,
+        val lang: String,
+        val textLength: Int,
+        val textHash: Int,
+        val headHash: Int,
+        val tailHash: Int,
+    )
+
+    internal val neighborSummaryCache: MutableMap<NeighborCacheKey, String> =
+        object : LinkedHashMap<NeighborCacheKey, String>(NEIGHBOR_SUMMARY_CACHE_MAX + 1, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<NeighborCacheKey, String>?): Boolean =
+                size > NEIGHBOR_SUMMARY_CACHE_MAX
+        }
     private val outlineCacheLock = Any()
     private var lastDocOutlineUri: String = ""
     private var lastDocOutlineEntry: CachedOutlineEntry? = null
@@ -2207,17 +2217,31 @@ object PolyglotContextEngine {
         return scheme in setOf("output", "git", "debug", "vscode-scm")
     }
 
-    private fun getCachedNeighborOutlineText(neighbor: NeighborFileSnapshot, normLang: String): String {
-        val uri = neighbor.uri
-        synchronized(neighborOutlineCache) {
-            val cached = neighborOutlineCache[uri]
-            if (cached != null && cached.languageId == normLang && cached.text == neighbor.text) {
-                return cached.outline
-            }
+    internal fun neighborCacheKey(neighbor: NeighborFileSnapshot, normLang: String): NeighborCacheKey {
+        val uri = neighbor.uri.ifBlank { neighbor.fileName }
+        val text = neighbor.text
+        return NeighborCacheKey(
+            uri = uri,
+            lang = normLang,
+            textLength = text.length,
+            textHash = text.hashCode(),
+            headHash = text.take(128).hashCode(),
+            tailHash = text.takeLast(128).hashCode(),
+        )
+    }
+
+    internal fun extractSingleNeighborSummary(
+        neighbor: NeighborFileSnapshot,
+        normLang: String = normalizeLangId(neighbor.languageId.ifBlank { neighbor.fileName.substringAfterLast('.', "") }),
+    ): String {
+        val key = neighborCacheKey(neighbor, normLang)
+        synchronized(neighborSummaryCache) {
+            val cached = neighborSummaryCache[key]
+            if (cached != null) return cached
         }
         val computed = extractOutlineFast(neighbor.text, normLang)
-        synchronized(neighborOutlineCache) {
-            neighborOutlineCache[uri] = CachedOutlineEntry(neighbor.text, normLang, computed)
+        synchronized(neighborSummaryCache) {
+            neighborSummaryCache[key] = computed
         }
         return computed
     }
@@ -2247,7 +2271,7 @@ object PolyglotContextEngine {
             val nLang = normalizeLangId(n.languageId.ifBlank { n.fileName.substringAfterLast('.', "") })
             if (!isCompatibleNeighborLang(curLang, nLang)) continue
             scanned++
-            val sigs = getCachedNeighborOutlineText(n, nLang)
+            val sigs = extractSingleNeighborSummary(n, nLang)
             if (sigs.isEmpty()) continue
             val name = n.fileName.ifBlank { uriFileName(uri) }
             entries.add(name to sigs)

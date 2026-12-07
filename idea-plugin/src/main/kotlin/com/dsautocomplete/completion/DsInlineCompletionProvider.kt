@@ -1,15 +1,14 @@
 package com.dsautocomplete.completion
 
 import com.dsautocomplete.core.cache.AdaptiveDebounce
+import com.dsautocomplete.core.cache.InFlightCompletionCoalescer
 import com.dsautocomplete.core.context.CompletionScopePlanner
-import com.dsautocomplete.core.context.ContextOptions
 import com.dsautocomplete.core.context.JavaPsiContextExtractor
 import com.dsautocomplete.core.context.PolyglotContextEngine
 import com.dsautocomplete.core.lexer.BraceReconciler
 import com.dsautocomplete.core.model.BraceContext
 import com.dsautocomplete.core.model.CompletionScopePlan
 import com.dsautocomplete.core.model.DocumentSnapshot
-import com.dsautocomplete.core.model.DsConstants
 import com.dsautocomplete.core.model.NeighborFileSnapshot
 import com.dsautocomplete.core.model.PostProcessOptions
 import com.dsautocomplete.core.postprocess.PostProcessor
@@ -24,6 +23,7 @@ import com.intellij.codeInsight.inline.completion.InlineCompletionEvent
 import com.intellij.codeInsight.inline.completion.InlineCompletionInsertEnvironment
 import com.intellij.codeInsight.inline.completion.InlineCompletionInsertHandler
 import com.intellij.codeInsight.inline.completion.InlineCompletionProviderID
+import com.intellij.codeInsight.inline.completion.InlineCompletionProviderPresentation
 import com.intellij.codeInsight.inline.completion.InlineCompletionRequest
 import com.intellij.codeInsight.inline.completion.elements.InlineCompletionElement
 import com.intellij.codeInsight.inline.completion.elements.InlineCompletionGrayTextElement
@@ -31,18 +31,32 @@ import com.intellij.codeInsight.inline.completion.suggestion.InlineCompletionSin
 import com.intellij.codeInsight.inline.completion.suggestion.InlineCompletionSuggestion
 import com.intellij.codeInsight.inline.completion.suggestion.InlineCompletionSuggestionUpdateManager
 import com.intellij.codeInsight.inline.completion.suggestion.InlineCompletionVariant
+import com.intellij.codeInsight.inline.completion.tooltip.InlineCompletionTooltipFactory
 import com.intellij.notification.NotificationType
+import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.application.readAction
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.psi.PsiDocumentManager
+import com.intellij.psi.util.PsiModificationTracker
+import com.intellij.util.concurrency.AppExecutorUtil
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import javax.swing.JComponent
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -52,6 +66,23 @@ import kotlin.time.Duration.Companion.milliseconds
  */
 class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
     override val id: InlineCompletionProviderID = InlineCompletionProviderID("ds-autocomplete")
+
+    override val providerPresentation: InlineCompletionProviderPresentation =
+        object : InlineCompletionProviderPresentation {
+            override fun getTooltip(project: Project?): JComponent {
+                val st = DsSettingsService.getInstanceOrNull()?.state
+                val comment = if (st != null) {
+                    "DS Autocomplete | ${st.effectiveModel()} | ${st.effectiveCompletionLengthMode().shortLabel}"
+                } else {
+                    "DS Autocomplete"
+                }
+                return InlineCompletionTooltipFactory.defaultProviderTooltip(
+                    comment,
+                    null,
+                    emptyArray<AnAction>(),
+                )
+            }
+        }
 
     override val suggestionUpdateManager: InlineCompletionSuggestionUpdateManager =
         object : InlineCompletionSuggestionUpdateManager.Default() {
@@ -69,6 +100,41 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                 return super.onLookupEvent(event, variant)
             }
 
+            override fun onDirectCall(
+                event: InlineCompletionEvent.DirectCall,
+                variant: InlineCompletionVariant.Snapshot,
+            ): InlineCompletionSuggestionUpdateManager.UpdateResult {
+                clearPendingForEditor(event.editor)
+                return InlineCompletionSuggestionUpdateManager.UpdateResult.Invalidated
+            }
+
+            override fun onDocumentChange(
+                event: InlineCompletionEvent.DocumentChange,
+                variant: InlineCompletionVariant.Snapshot,
+            ): InlineCompletionSuggestionUpdateManager.UpdateResult {
+                val result = super.onDocumentChange(event, variant)
+                if (result is InlineCompletionSuggestionUpdateManager.UpdateResult.Changed && !event.editor.isDisposed) {
+                    val remaining = result.snapshot.elements.joinToString("") { it.text }
+                    val uri = DsEditorSupport.resolveUri(DsEditorSupport.resolveFile(event.editor))
+                    if (uri.isNotEmpty()) {
+                        val runtime = DsRuntimeService.getInstance()
+                        if (remaining.isNotEmpty()) {
+                            runtime.setLastSuggestion(
+                                PendingSuggestion(
+                                    uri = uri,
+                                    anchorOffset = event.editor.caretModel.offset,
+                                    text = remaining,
+                                ),
+                            )
+                        } else {
+                            runtime.clearLastSuggestionIfUri(uri)
+                        }
+                    }
+                }
+                return result
+            }
+
+            @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
             override fun onCustomEvent(
                 event: InlineCompletionEvent,
                 variant: InlineCompletionVariant.Snapshot,
@@ -90,7 +156,7 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
     }
 
     override fun restartOn(event: InlineCompletionEvent): Boolean =
-        event is DsPostLookupInlineEvent
+        event is DsPostLookupInlineEvent || event is InlineCompletionEvent.DirectCall
 
     override val insertHandler: InlineCompletionInsertHandler = object : DefaultInlineCompletionInsertHandler() {
         override fun afterInsertion(
@@ -197,15 +263,22 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
         if (probe.skipImmediate) return Duration.ZERO
         val gapMs = if (isPostLookup) 200L else runtime.recordKeystrokeAndGetGapMs()
 
-        val slidingHit = runtime.cache.getSliding(
+        val isFastHit = runtime.cache.getFastHit(
+            model = cacheModelKey,
+            uri = probe.uri,
+            line = probe.line,
+            linePrefix = probe.linePrefix,
+            suffixHead = probe.suffixHead,
+        ) != null
+        val isCoalesceHit = runtime.coalescer.hasCompatibleInFlight(
             model = cacheModelKey,
             uri = probe.uri,
             line = probe.line,
             linePrefix = probe.linePrefix,
             suffixHead = probe.suffixHead,
         )
-        if (slidingHit != null) return Duration.ZERO
-        if (isPostLookup) return 80.milliseconds
+        if (isFastHit || isCoalesceHit) return Duration.ZERO
+        if (isPostLookup) return 35.milliseconds
 
         val delayMs = AdaptiveDebounce.computeDelayMs(
             baseMs = settings.debounceMs.toLong(),
@@ -227,7 +300,7 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
         val cacheModelKey = "$effectiveModel|${settings.effectiveApiBase()}|${lengthMode.value}"
 
         val isDirectManualCall = request.event is InlineCompletionEvent.DirectCall
-        val snap = readAction {
+        val initial = readAction {
             val editor = request.editor
             if (editor.isDisposed || editor.isViewer || !editor.document.isWritable || editor.selectionModel.hasSelection()) {
                 return@readAction null
@@ -251,156 +324,277 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
 
             val doc = request.document
             val docText = doc.text
+            val docModStamp = doc.modificationStamp
             val caretOffset = request.endOffset.coerceIn(0, docText.length)
             val fileName = DsEditorSupport.resolveFileName(vf, psiFile)
-            val snapshot = DocumentSnapshot(uri = uri, fileName = fileName, text = docText, languageId = languageId)
-
-            if (PolyglotContextEngine.shouldSkip(snapshot, caretOffset, contextOpts)) {
-                return@readAction null
-            }
-
-            val braceCtx = BraceReconciler.analyzeCursorBraceContext(snapshot, caretOffset)
-            val neighbors = collectNeighborSnapshots(editor.project, vf)
-            val recentEdits = runtime.recentEdits.getRecentForFile(uri)
-
-            val psiCtx = if (settings.enableJavaPsiContext && languageId == "java") {
-                JavaPsiContextExtractor.extract(psiFile, caretOffset)
-            } else {
-                JavaPsiContextExtractor.JavaPsiContext()
-            }
-
-            val fimPayload = PolyglotContextEngine.buildFIM(
-                doc = snapshot,
-                caretOffset = caretOffset,
-                opts = contextOpts,
-                neighbors = neighbors,
-                recentEdits = recentEdits,
-                psiTypeContext = psiCtx.relatedTypesLine,
-                psiScopeOverride = psiCtx.scopeChain.ifBlank { null },
-                psiOutlineOverride = psiCtx.classOutline.ifBlank { null },
-            )
-
-            val isComment = PolyglotContextEngine.isCommentBlock(snapshot, caretOffset, contextOpts)
-            val precedingCommentIndent = if (isComment) {
-                PolyglotContextEngine.getPrecedingCommentIndent(snapshot, caretOffset)
-            } else {
-                ""
-            }
-            val scopePlan = CompletionScopePlanner.plan(
-                doc = snapshot,
-                caretOffset = caretOffset,
-                braceCtx = braceCtx,
-                isComment = isComment,
-                isDirectCall = isDirectManualCall,
-                mode = lengthMode,
-                userMaxTokens = settings.maxTokens,
-                multiLineEnabled = settings.multiLine,
-            )
             val lineNumber = if (doc.lineCount > 0) doc.getLineNumber(caretOffset) else 0
             val lineStart = if (doc.lineCount > 0) doc.getLineStartOffset(lineNumber) else 0
             val lineEnd = if (doc.lineCount > 0) doc.getLineEndOffset(lineNumber) else docText.length
             val curLineText = docText.substring(lineStart, lineEnd)
             val beforeOnLine = docText.substring(lineStart, caretOffset)
+            val linePrefix = if ('\r' in beforeOnLine) beforeOnLine.replace("\r\n", "\n").replace('\r', '\n') else beforeOnLine
+            val rawSuffixHead = docText.substring(caretOffset, minOf(docText.length, caretOffset + 200))
+            val suffixHead = if ('\r' in rawSuffixHead) rawSuffixHead.replace("\r\n", "\n").replace('\r', '\n') else rawSuffixHead
+            val neighbors = collectNeighborSnapshots(editor.project, vf, runtime)
 
-            CompletionReadSnapshot(
-                snapshot = snapshot,
+            InitialReadSnapshot(
+                snapshot = DocumentSnapshot(uri = uri, fileName = fileName, text = docText, languageId = languageId),
+                docModStamp = docModStamp,
                 caretOffset = caretOffset,
                 lineNumber = lineNumber,
                 curLineText = curLineText,
                 beforeOnLine = beforeOnLine,
-                braceCtx = braceCtx,
-                fimPayload = fimPayload,
-                isComment = isComment,
-                precedingCommentIndent = precedingCommentIndent,
-                scopePlan = scopePlan,
+                linePrefix = linePrefix,
+                suffixHead = suffixHead,
+                neighbors = neighbors,
             )
         } ?: return InlineCompletionSuggestion.Empty
 
+        if (PolyglotContextEngine.shouldSkip(initial.snapshot, initial.caretOffset, contextOpts)) {
+            return InlineCompletionSuggestion.Empty
+        }
+
+        val braceCtx = BraceReconciler.analyzeCursorBraceContext(initial.snapshot, initial.caretOffset)
+        val isComment = PolyglotContextEngine.isCommentBlock(initial.snapshot, initial.caretOffset, contextOpts)
+        val precedingCommentIndent = if (isComment) {
+            PolyglotContextEngine.getPrecedingCommentIndent(initial.snapshot, initial.caretOffset)
+        } else {
+            ""
+        }
+        val scopePlan = CompletionScopePlanner.plan(
+            doc = initial.snapshot,
+            caretOffset = initial.caretOffset,
+            braceCtx = braceCtx,
+            isComment = isComment,
+            isDirectCall = isDirectManualCall,
+            mode = lengthMode,
+            userMaxTokens = settings.maxTokens,
+            multiLineEnabled = settings.multiLine,
+        )
         val postProcessOpts = PostProcessOptions(
-            multiLine = snap.scopePlan.multiLine,
+            multiLine = scopePlan.multiLine,
             replacePartialWord = settings.replacePartialWord,
-            scopePlan = snap.scopePlan,
+            scopePlan = scopePlan,
         )
 
-        val cacheKey = runtime.cache.cacheKey(
-            snap.fimPayload.prompt,
-            snap.fimPayload.suffix,
-            cacheModelKey,
-        )
-
-        if (!snap.isComment && !isDirectManualCall) {
-            val exact = runtime.cache.getExact(cacheKey)
-            val sliding = if (exact == null) {
-                runtime.cache.getSliding(
-                    model = cacheModelKey,
-                    uri = snap.snapshot.uri,
-                    line = snap.lineNumber,
-                    linePrefix = snap.fimPayload.linePrefix,
-                    suffixHead = snap.fimPayload.suffixHead,
+        if (!isComment && !isDirectManualCall) {
+            val fastHit = runtime.cache.getFastHit(
+                model = cacheModelKey,
+                uri = initial.snapshot.uri,
+                line = initial.lineNumber,
+                linePrefix = initial.linePrefix,
+                suffixHead = initial.suffixHead,
+            )
+            if (fastHit != null) {
+                val finalText = formatFimSuggestion(
+                    rawText = fastHit.text,
+                    snapshot = initial.snapshot,
+                    caretOffset = initial.caretOffset,
+                    braceCtx = braceCtx,
+                    postProcessOpts = postProcessOpts,
                 )
-            } else {
-                null
-            }
-            val cachedRaw = exact ?: sliding
-            if (!cachedRaw.isNullOrEmpty()) {
-                if (exact != null) runtime.telemetry.bumpCacheHits() else runtime.telemetry.bumpSlidingHits()
-                val cleaned = PostProcessor.cleanCompletion(cachedRaw, snap.scopePlan.multiLine)
-                val processed = PostProcessor.postProcessCompletion(
-                    cleaned = cleaned,
-                    doc = snap.snapshot,
-                    caretOffset = snap.caretOffset,
-                    options = postProcessOpts,
-                    braceCtx = snap.braceCtx,
-                )
-                val finalText = PostProcessor.normalizeForIdeaDocument(processed)
                 if (finalText.isNotEmpty()) {
-                    return emitSuggestion(runtime, snap.snapshot.uri, snap.caretOffset, finalText)
+                    runtime.coalescer.supersedeIfIncompatible(
+                        model = cacheModelKey,
+                        uri = initial.snapshot.uri,
+                        line = initial.lineNumber,
+                        linePrefix = initial.linePrefix,
+                        suffixHead = initial.suffixHead,
+                    )
+                    if (fastHit.isExactLine) {
+                        runtime.telemetry.bumpCacheHits()
+                    } else {
+                        runtime.telemetry.bumpSlidingHits()
+                    }
+                    return emitSuggestion(runtime, initial.snapshot.uri, initial.caretOffset, finalText)
+                }
+            }
+
+            val adopted = runtime.coalescer.tryAdopt(
+                model = cacheModelKey,
+                uri = initial.snapshot.uri,
+                line = initial.lineNumber,
+                linePrefix = initial.linePrefix,
+                suffixHead = initial.suffixHead,
+            )
+            if (adopted != null) {
+                val clearAdoptedStatus = runtime.showDelayedTransientStatus("DS: 补全生成中...", delayMs = 280L)
+                val adoptedRaw = try {
+                    awaitAdoptedResult(adopted)
+                } finally {
+                    clearAdoptedStatus()
+                }
+                if (!currentCoroutineContext().isActive) {
+                    return InlineCompletionSuggestion.Empty
+                }
+                if (adoptedRaw != null && adoptedRaw.startsWith(adopted.typedExtra)) {
+                    val rem = adoptedRaw.substring(adopted.typedExtra.length)
+                    if (rem.isNotBlank()) {
+                        val finalText = formatFimSuggestion(
+                            rawText = rem,
+                            snapshot = initial.snapshot,
+                            caretOffset = initial.caretOffset,
+                            braceCtx = braceCtx,
+                            postProcessOpts = postProcessOpts,
+                        )
+                        if (finalText.isNotEmpty()) {
+                            if (shouldSuppressAfterFetch(request.editor, isDirectManualCall, settings.preferIdeLookupOnTab)) {
+                                return InlineCompletionSuggestion.Empty
+                            }
+                            return emitSuggestion(runtime, initial.snapshot.uri, initial.caretOffset, finalText)
+                        }
+                    }
                 }
             }
         }
+
+        val psiCtx = if (settings.enableJavaPsiContext && initial.snapshot.languageId == "java") {
+            readAction {
+                val editor = request.editor
+                val doc = request.document
+                val project = editor.project
+                val psiFile = request.file
+                if (editor.isDisposed || doc.modificationStamp != initial.docModStamp) {
+                    null
+                } else {
+                    val validProject = project?.takeIf { !it.isDisposed }
+                    val psiModCount = validProject?.let {
+                        PsiModificationTracker.getInstance(it).modificationCount
+                    } ?: -1L
+                    val canCache = validProject != null &&
+                        !DumbService.isDumb(validProject) &&
+                        PsiDocumentManager.getInstance(validProject).isCommitted(doc)
+                    val cached = if (!isDirectManualCall && canCache) {
+                        runtime.getCachedPsiContext(
+                            uri = initial.snapshot.uri,
+                            modStamp = initial.docModStamp,
+                            caretOffset = initial.caretOffset,
+                            psiModCount = psiModCount,
+                        )
+                    } else {
+                        null
+                    }
+                    if (cached != null) {
+                        cached
+                    } else {
+                        val extracted = JavaPsiContextExtractor.extract(psiFile, initial.caretOffset)
+                        if (canCache) {
+                            runtime.putCachedPsiContext(
+                                uri = initial.snapshot.uri,
+                                modStamp = initial.docModStamp,
+                                caretOffset = initial.caretOffset,
+                                psiModCount = psiModCount,
+                                ctx = extracted,
+                            )
+                        }
+                        extracted
+                    }
+                }
+            } ?: JavaPsiContextExtractor.JavaPsiContext()
+        } else {
+            JavaPsiContextExtractor.JavaPsiContext()
+        }
+
+        val recentEdits = runtime.recentEdits.getRecentForFile(initial.snapshot.uri)
+        val fimPayload = PolyglotContextEngine.buildFIM(
+            doc = initial.snapshot,
+            caretOffset = initial.caretOffset,
+            opts = contextOpts,
+            neighbors = initial.neighbors,
+            recentEdits = recentEdits,
+            psiTypeContext = psiCtx.relatedTypesLine,
+            psiScopeOverride = psiCtx.scopeChain.ifBlank { null },
+            psiOutlineOverride = psiCtx.classOutline.ifBlank { null },
+        )
+
+        val cacheKey = runtime.cache.cacheKey(
+            fimPayload.prompt,
+            fimPayload.suffix,
+            cacheModelKey,
+        )
+
+        if (!isComment && !isDirectManualCall) {
+            val exact = runtime.cache.getExact(cacheKey)
+            if (!exact.isNullOrEmpty()) {
+                val finalText = formatFimSuggestion(
+                    rawText = exact,
+                    snapshot = initial.snapshot,
+                    caretOffset = initial.caretOffset,
+                    braceCtx = braceCtx,
+                    postProcessOpts = postProcessOpts,
+                )
+                if (finalText.isNotEmpty()) {
+                    runtime.telemetry.bumpCacheHits()
+                    return emitSuggestion(runtime, initial.snapshot.uri, initial.caretOffset, finalText)
+                }
+            }
+        }
+
+        val snap = CompletionReadSnapshot(
+            snapshot = initial.snapshot,
+            caretOffset = initial.caretOffset,
+            lineNumber = initial.lineNumber,
+            curLineText = initial.curLineText,
+            beforeOnLine = initial.beforeOnLine,
+            braceCtx = braceCtx,
+            fimPayload = fimPayload,
+            isComment = isComment,
+            precedingCommentIndent = precedingCommentIndent,
+            scopePlan = scopePlan,
+        )
 
         val callerCtx = currentCoroutineContext()
         val isCancelled: () -> Boolean = { !callerCtx.isActive }
 
         try {
-            val finalText = withContext(Dispatchers.IO) {
-                val apiKey = DsCredentialStore.resolveApiKey(settings.apiKeyFallback)
-                if (apiKey.isEmpty()) {
-                    if (isDirectManualCall) {
-                        runtime.showTransientStatus("DS: 未配置 API Key", autoClearMs = 4500L)
-                        DsEditorSupport.notify(
-                            request.editor.project,
-                            "未配置 DeepSeek API Key，请先在设置 (Tools -> DS Autocomplete) 或控制中心配置。",
-                            NotificationType.WARNING,
-                        )
-                    }
-                    return@withContext ""
-                }
-                if (isCancelled()) return@withContext ""
-
-                val clearStatus = runtime.showTransientStatus("DS: 补全生成中...")
-                try {
-                    val transportCfg = settings.toTransportConfig(apiKey).copy(
-                        maxTokens = snap.scopePlan.maxTokens,
-                        multiLine = snap.scopePlan.multiLine,
-                        scopePlan = snap.scopePlan,
+            val apiKey = withContext(Dispatchers.IO) {
+                DsCredentialStore.resolveApiKey(settings.apiKeyFallback)
+            }
+            if (apiKey.isEmpty()) {
+                if (isDirectManualCall) {
+                    runtime.showTransientStatus("DS: 未配置 API Key", autoClearMs = 4500L)
+                    DsEditorSupport.notify(
+                        request.editor.project,
+                        "未配置 DeepSeek API Key，请先在设置 (Tools -> DS Autocomplete) 或控制中心配置。",
+                        NotificationType.WARNING,
                     )
+                }
+                return InlineCompletionSuggestion.Empty
+            }
+            if (isCancelled()) return InlineCompletionSuggestion.Empty
 
+            val clearStatus = runtime.showDelayedTransientStatus(
+                text = "DS: 补全生成中...",
+                delayMs = if (isDirectManualCall) 0L else 280L,
+            )
+            val finalText = try {
+                val transportCfg = settings.toTransportConfig(apiKey).copy(
+                    maxTokens = snap.scopePlan.maxTokens,
+                    multiLine = snap.scopePlan.multiLine,
+                    scopePlan = snap.scopePlan,
+                )
+
+                if (snap.isComment || isDirectManualCall) {
+                    runtime.coalescer.cancelAll()
+                    var completedText = ""
                     if (snap.isComment) {
                         val chatRaw = try {
-                            runtime.transport.requestCommentToCode(
-                                doc = snap.snapshot,
-                                caretOffset = snap.caretOffset,
-                                cfg = transportCfg,
-                                braceCtx = snap.braceCtx,
-                                isCancelled = isCancelled,
-                            )
+                            runInterruptibleTransport { cancelFlag, hook ->
+                                runtime.transport.requestCommentToCode(
+                                    doc = snap.snapshot,
+                                    caretOffset = snap.caretOffset,
+                                    cfg = transportCfg,
+                                    braceCtx = snap.braceCtx,
+                                    isCancelled = cancelFlag,
+                                    registerCancelHook = hook,
+                                )
+                            }
                         } catch (ce: CancellationException) {
                             throw ce
                         } catch (_: Throwable) {
                             null
                         }
-                        if (isCancelled()) return@withContext ""
+                        if (isCancelled()) return InlineCompletionSuggestion.Empty
                         if (!chatRaw.isNullOrBlank()) {
                             runtime.telemetry.addTokensUsed(((chatRaw.length + 3) / 4).toLong())
                             val cleaned = PostProcessor.cleanCompletion(chatRaw, true)
@@ -417,60 +611,134 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                             )
                             if (final.isNotBlank()) {
                                 final = adjustCommentToCodeAlignment(final, snap)
-                                return@withContext PostProcessor.normalizeForIdeaDocument(final)
+                                completedText = PostProcessor.normalizeForIdeaDocument(final)
                             }
                         }
                     }
 
-                    val fimRaw = runtime.transport.evaluateFIM(
-                        prompt = snap.fimPayload.prompt,
-                        suffix = snap.fimPayload.suffix,
-                        cfg = transportCfg,
-                        languageId = snap.snapshot.languageId,
-                        braceCtx = snap.braceCtx,
-                        isCancelled = isCancelled,
+                    if (completedText.isEmpty()) {
+                        val fimRaw = runInterruptibleTransport { cancelFlag, hook ->
+                            runtime.transport.evaluateFIM(
+                                prompt = snap.fimPayload.prompt,
+                                suffix = snap.fimPayload.suffix,
+                                cfg = transportCfg,
+                                languageId = snap.snapshot.languageId,
+                                braceCtx = snap.braceCtx,
+                                isCancelled = cancelFlag,
+                                registerCancelHook = hook,
+                                supersedePrevious = true,
+                            )
+                        }
+                        if (!isCancelled() && !fimRaw.isNullOrBlank()) {
+                            if (!isDirectManualCall) {
+                                runtime.cache.put(
+                                    key = cacheKey,
+                                    text = fimRaw,
+                                    model = cacheModelKey,
+                                    uri = snap.snapshot.uri,
+                                    line = snap.lineNumber,
+                                    linePrefix = snap.fimPayload.linePrefix,
+                                    suffixHead = snap.fimPayload.suffixHead,
+                                )
+                            }
+                            runtime.telemetry.addTokensUsed(((fimRaw.length + 3) / 4).toLong())
+                            completedText = formatFimSuggestion(
+                                rawText = fimRaw,
+                                snapshot = snap.snapshot,
+                                caretOffset = snap.caretOffset,
+                                braceCtx = snap.braceCtx,
+                                postProcessOpts = postProcessOpts,
+                            )
+                        }
+                    }
+                    completedText
+                } else {
+                    val cancelRequested = AtomicBoolean(false)
+                    val streamCancelRef = AtomicReference<(() -> Unit)?>(null)
+                    val resultFuture = CompletableFuture<String?>()
+                    val registration = runtime.coalescer.register(
+                        model = cacheModelKey,
+                        uri = snap.snapshot.uri,
+                        line = snap.lineNumber,
+                        linePrefix = initial.linePrefix,
+                        suffixHead = initial.suffixHead,
+                        cancelRequest = {
+                            cancelRequested.set(true)
+                            streamCancelRef.getAndSet(null)?.invoke()
+                        },
                     )
-                    if (isCancelled() || fimRaw.isNullOrBlank()) {
-                        return@withContext ""
+                    val registerHook: (() -> Unit) -> () -> Unit = { fn ->
+                        streamCancelRef.set(fn)
+                        if (cancelRequested.get()) {
+                            fn()
+                        }
+                        val unregister: () -> Unit = { streamCancelRef.compareAndSet(fn, null) }
+                        unregister
                     }
 
-                    if (!isDirectManualCall) {
-                        runtime.cache.put(
-                            key = cacheKey,
-                            text = fimRaw,
-                            model = cacheModelKey,
-                            uri = snap.snapshot.uri,
-                            line = snap.lineNumber,
-                            linePrefix = snap.fimPayload.linePrefix,
-                            suffixHead = snap.fimPayload.suffixHead,
+                    try {
+                        AppExecutorUtil.getAppExecutorService().execute {
+                            try {
+                                val raw = if (cancelRequested.get()) {
+                                    null
+                                } else {
+                                    runtime.transport.evaluateFIM(
+                                        prompt = snap.fimPayload.prompt,
+                                        suffix = snap.fimPayload.suffix,
+                                        cfg = transportCfg,
+                                        languageId = snap.snapshot.languageId,
+                                        braceCtx = snap.braceCtx,
+                                        isCancelled = { cancelRequested.get() },
+                                        registerCancelHook = registerHook,
+                                        supersedePrevious = false,
+                                    )
+                                }
+                                if (!raw.isNullOrBlank()) {
+                                    runtime.cache.put(
+                                        key = cacheKey,
+                                        text = raw,
+                                        model = cacheModelKey,
+                                        uri = snap.snapshot.uri,
+                                        line = snap.lineNumber,
+                                        linePrefix = initial.linePrefix,
+                                        suffixHead = initial.suffixHead,
+                                    )
+                                    runtime.telemetry.addTokensUsed(((raw.length + 3) / 4).toLong())
+                                }
+                                registration.complete(raw)
+                                resultFuture.complete(raw)
+                            } catch (t: Throwable) {
+                                registration.complete(null)
+                                resultFuture.completeExceptionally(t)
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        registration.complete(null)
+                        resultFuture.completeExceptionally(t)
+                    }
+
+                    val fimRaw = awaitFutureWithCoalescerCancel(resultFuture, registration)
+                    if (isCancelled() || fimRaw.isNullOrBlank()) {
+                        ""
+                    } else {
+                        formatFimSuggestion(
+                            rawText = fimRaw,
+                            snapshot = snap.snapshot,
+                            caretOffset = snap.caretOffset,
+                            braceCtx = snap.braceCtx,
+                            postProcessOpts = postProcessOpts,
                         )
                     }
-                    runtime.telemetry.addTokensUsed(((fimRaw.length + 3) / 4).toLong())
-
-                    val cleaned = PostProcessor.cleanCompletion(fimRaw, snap.scopePlan.multiLine)
-                    val processed = PostProcessor.postProcessCompletion(
-                        cleaned = cleaned,
-                        doc = snap.snapshot,
-                        caretOffset = snap.caretOffset,
-                        options = postProcessOpts,
-                        braceCtx = snap.braceCtx,
-                    )
-                    PostProcessor.normalizeForIdeaDocument(processed)
-                } finally {
-                    clearStatus()
                 }
+            } finally {
+                clearStatus()
             }
 
             if (finalText.isEmpty() || !callerCtx.isActive) {
                 return InlineCompletionSuggestion.Empty
             }
-            if (!isDirectManualCall && settings.preferIdeLookupOnTab) {
-                val suppressedAfterFetch = readAction {
-                    request.editor.isDisposed || DsIdeCompletionConflictDetector.isIdeLookupOrTemplateActive(request.editor)
-                }
-                if (suppressedAfterFetch) {
-                    return InlineCompletionSuggestion.Empty
-                }
+            if (shouldSuppressAfterFetch(request.editor, isDirectManualCall, settings.preferIdeLookupOnTab)) {
+                return InlineCompletionSuggestion.Empty
             }
             return emitSuggestion(runtime, snap.snapshot.uri, snap.caretOffset, finalText)
         } catch (ce: CancellationException) {
@@ -483,6 +751,145 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
             }
             return InlineCompletionSuggestion.Empty
         }
+    }
+
+    private suspend fun <T> runInterruptibleTransport(
+        block: (isCancelled: () -> Boolean, registerCancelHook: ((() -> Unit) -> () -> Unit)) -> T,
+    ): T = suspendCancellableCoroutine { cont ->
+        val cancelled = AtomicBoolean(false)
+        val activeCancelRef = AtomicReference<(() -> Unit)?>(null)
+        val settled = AtomicBoolean(false)
+
+        cont.invokeOnCancellation {
+            cancelled.set(true)
+            activeCancelRef.getAndSet(null)?.invoke()
+        }
+
+        val hook: (() -> Unit) -> () -> Unit = { cancelFn ->
+            activeCancelRef.set(cancelFn)
+            if (cancelled.get() || !cont.isActive) {
+                cancelFn()
+            }
+            val unregister: () -> Unit = { activeCancelRef.compareAndSet(cancelFn, null) }
+            unregister
+        }
+
+        try {
+            AppExecutorUtil.getAppExecutorService().execute {
+                if (cancelled.get() || !cont.isActive) {
+                    settled.compareAndSet(false, true)
+                    return@execute
+                }
+                try {
+                    val res = block({ cancelled.get() || !cont.isActive }, hook)
+                    if (settled.compareAndSet(false, true) && cont.isActive) {
+                        cont.resume(res)
+                    }
+                } catch (ce: CancellationException) {
+                    if (settled.compareAndSet(false, true) && cont.isActive) {
+                        cont.resumeWithException(ce)
+                    }
+                } catch (t: Throwable) {
+                    if (settled.compareAndSet(false, true) && cont.isActive) {
+                        cont.resumeWithException(t)
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            if (settled.compareAndSet(false, true) && cont.isActive) {
+                cont.resumeWithException(t)
+            }
+        }
+    }
+
+    private suspend fun awaitFutureWithCoalescerCancel(
+        future: CompletableFuture<String?>,
+        registration: InFlightCompletionCoalescer.InFlightRegistration,
+    ): String? {
+        if (future.isDone) {
+            return try {
+                future.getNow(null)
+            } catch (ce: CompletionException) {
+                throw (ce.cause ?: ce)
+            }
+        }
+        return suspendCancellableCoroutine { cont ->
+            val settled = AtomicBoolean(false)
+            cont.invokeOnCancellation {
+                if (settled.compareAndSet(false, true)) {
+                    registration.markCallerCancelled()
+                }
+            }
+            future.whenComplete { res, err ->
+                if (settled.compareAndSet(false, true) && cont.isActive) {
+                    if (err != null) {
+                        val cause = (err as? CompletionException)?.cause ?: err
+                        cont.resumeWithException(cause)
+                    } else {
+                        cont.resume(res)
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun awaitAdoptedResult(
+        adopted: InFlightCompletionCoalescer.AdoptedInFlight,
+    ): String? {
+        if (adopted.future.isDone) {
+            return try {
+                adopted.future.getNow(null)
+            } catch (_: Throwable) {
+                null
+            } finally {
+                adopted.detach()
+            }
+        }
+        return suspendCancellableCoroutine { cont ->
+            val settled = AtomicBoolean(false)
+            cont.invokeOnCancellation {
+                if (settled.compareAndSet(false, true)) {
+                    adopted.detach()
+                }
+            }
+            adopted.future.whenComplete { res, _ ->
+                if (settled.compareAndSet(false, true)) {
+                    adopted.detach()
+                    if (cont.isActive) {
+                        cont.resume(res)
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun shouldSuppressAfterFetch(
+        editor: Editor,
+        isDirectManualCall: Boolean,
+        preferIdeLookupOnTab: Boolean,
+    ): Boolean {
+        if (isDirectManualCall || !preferIdeLookupOnTab) return false
+        return readAction {
+            editor.isDisposed || DsIdeCompletionConflictDetector.isIdeLookupOrTemplateActive(editor)
+        }
+    }
+
+    private fun formatFimSuggestion(
+        rawText: String,
+        snapshot: DocumentSnapshot,
+        caretOffset: Int,
+        braceCtx: BraceContext,
+        postProcessOpts: PostProcessOptions,
+    ): String {
+        val cleaned = PostProcessor.cleanCompletion(rawText, postProcessOpts.multiLine)
+        val processed = PostProcessor.postProcessCompletion(
+            cleaned = cleaned,
+            doc = snapshot,
+            caretOffset = caretOffset,
+            options = postProcessOpts,
+            braceCtx = braceCtx,
+        )
+        return PostProcessor.normalizeForIdeaDocument(processed)
     }
 
     private fun adjustCommentToCodeAlignment(
@@ -532,7 +939,11 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
         }
     }
 
-    private fun collectNeighborSnapshots(project: Project?, currentFile: VirtualFile?): List<NeighborFileSnapshot> {
+    private fun collectNeighborSnapshots(
+        project: Project?,
+        currentFile: VirtualFile?,
+        runtime: DsRuntimeService,
+    ): List<NeighborFileSnapshot> {
         if (project == null || project.isDisposed) return emptyList()
         val openFiles = FileEditorManager.getInstance(project).openFiles
         if (openFiles.isEmpty()) return emptyList()
@@ -545,11 +956,12 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
             val doc = docManager.getCachedDocument(vf) ?: continue
             val langId = DsEditorSupport.resolveLanguageId(null, vf)
             result.add(
-                NeighborFileSnapshot(
+                runtime.getOrCreateNeighborSnapshot(
                     uri = vf.url,
                     fileName = vf.name,
                     languageId = langId,
-                    text = doc.text,
+                    modStamp = doc.modificationStamp,
+                    textProvider = { doc.text },
                 ),
             )
             if (result.size >= 6) break
@@ -571,6 +983,18 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
         val linePrefix: String = "",
         val suffixHead: String = "",
         val prevLines: List<String> = emptyList(),
+    )
+
+    private data class InitialReadSnapshot(
+        val snapshot: DocumentSnapshot,
+        val docModStamp: Long,
+        val caretOffset: Int,
+        val lineNumber: Int,
+        val curLineText: String,
+        val beforeOnLine: String,
+        val linePrefix: String,
+        val suffixHead: String,
+        val neighbors: List<NeighborFileSnapshot>,
     )
 
     private data class CompletionReadSnapshot(

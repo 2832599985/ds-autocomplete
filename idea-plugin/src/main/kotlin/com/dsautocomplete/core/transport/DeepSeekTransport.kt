@@ -28,6 +28,7 @@ import java.time.Duration
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
@@ -104,6 +105,8 @@ class DeepSeekTransport(
 
     private val autocompleteHandle = AtomicReference<InFlightHandle?>(null)
     private val commandHandle = AtomicReference<InFlightHandle?>(null)
+    private val autocompleteHandles = ConcurrentHashMap.newKeySet<InFlightHandle>()
+    private val commandHandles = ConcurrentHashMap.newKeySet<InFlightHandle>()
 
     private val proxySelector: ProxySelector = object : ProxySelector() {
         override fun select(uri: URI?): List<Proxy> {
@@ -139,9 +142,17 @@ class DeepSeekTransport(
         RequestChannel.COMMAND -> commandHandle
     }
 
+    private fun handleSet(channel: RequestChannel): MutableSet<InFlightHandle> = when (channel) {
+        RequestChannel.AUTOCOMPLETE -> autocompleteHandles
+        RequestChannel.COMMAND -> commandHandles
+    }
+
     fun supersedeChannel(channel: RequestChannel) {
-        val prev = handleRef(channel).getAndSet(null) ?: return
-        prev.cancel(isSupersede = true)
+        handleRef(channel).getAndSet(null)?.cancel(isSupersede = true)
+        val activeSet = handleSet(channel)
+        for (h in activeSet) {
+            h.cancel(isSupersede = true)
+        }
     }
 
     fun supersedeAll() {
@@ -178,8 +189,19 @@ class DeepSeekTransport(
         languageId: String = "",
         braceCtx: BraceContext? = null,
         isCancelled: () -> Boolean = { false },
+        registerCancelHook: ((() -> Unit) -> () -> Unit)? = null,
+        supersedePrevious: Boolean = true,
     ): String? {
-        return executeFIM(prompt, suffix, cfg, languageId, braceCtx, isCancelled)
+        return executeFIM(
+            prompt = prompt,
+            suffix = suffix,
+            cfg = cfg,
+            languageId = languageId,
+            braceCtx = braceCtx,
+            isCancelled = isCancelled,
+            registerCancelHook = registerCancelHook,
+            supersedePrevious = supersedePrevious,
+        )
     }
 
     fun evaluateFIM(
@@ -189,13 +211,24 @@ class DeepSeekTransport(
         languageId: String = "",
         braceCtx: BraceContext? = null,
         isCancelled: () -> Boolean = { false },
+        registerCancelHook: ((() -> Unit) -> () -> Unit)? = null,
+        supersedePrevious: Boolean = true,
     ): String? {
         val maxRetry = 1
         var attempt = 0
         while (true) {
             if (isCancelled()) return null
             try {
-                return executeFIM(prompt, suffix, cfg, languageId, braceCtx, isCancelled)
+                return executeFIM(
+                    prompt = prompt,
+                    suffix = suffix,
+                    cfg = cfg,
+                    languageId = languageId,
+                    braceCtx = braceCtx,
+                    isCancelled = isCancelled,
+                    registerCancelHook = registerCancelHook,
+                    supersedePrevious = supersedePrevious,
+                )
             } catch (err: TransportException) {
                 if (isCancelled()) return null
                 if (attempt < maxRetry && err.retryable) {
@@ -221,6 +254,8 @@ class DeepSeekTransport(
         disableStop: Boolean = false,
         jsonMode: Boolean = false,
         isCancelled: () -> Boolean = { false },
+        registerCancelHook: ((() -> Unit) -> () -> Unit)? = null,
+        onProgress: ((charsReceived: Int, ttftMs: Long?) -> Unit)? = null,
     ): String? {
         if (isCancelled()) return null
         val key = cfg.apiKey.trim()
@@ -260,7 +295,7 @@ class DeepSeekTransport(
         telemetry.bumpRequests()
 
         val reqStart = System.currentTimeMillis()
-        var ttftRecorded = false
+        var currentTtftMs: Long? = null
         val accumulated = StringBuilder()
 
         return try {
@@ -275,11 +310,18 @@ class DeepSeekTransport(
                 onJson = { j, earlyStop ->
                     val delta = extractChatDelta(j)
                     if (delta.isNotEmpty()) {
-                        if (!ttftRecorded) {
-                            ttftRecorded = true
-                            telemetry.recordTtft(System.currentTimeMillis() - reqStart)
+                        if (currentTtftMs == null) {
+                            val ttft = (System.currentTimeMillis() - reqStart).coerceAtLeast(0L)
+                            currentTtftMs = ttft
+                            telemetry.recordTtft(ttft)
                         }
                         accumulated.append(delta)
+                        onProgress?.let { callback ->
+                            try {
+                                callback(accumulated.length, currentTtftMs)
+                            } catch (_: Throwable) {
+                            }
+                        }
                         if (!disableStop) {
                             val acc = accumulated.toString()
                             val stopIdx = acc.indexOf("\n\n\n")
@@ -291,6 +333,7 @@ class DeepSeekTransport(
                     }
                     false
                 },
+                registerCancelHook = registerCancelHook,
             ) ?: return null
 
             val cleaned = raw.replace(DsConstants.RE_DSML_TAIL, "")
@@ -307,6 +350,7 @@ class DeepSeekTransport(
         cfg: TransportConfig,
         braceCtx: BraceContext? = null,
         isCancelled: () -> Boolean = { false },
+        registerCancelHook: ((() -> Unit) -> () -> Unit)? = null,
     ): String? {
         if (isCancelled()) return null
         if (cfg.apiKey.trim().isEmpty()) throw TransportException("No API key", statusCode = 0, retryable = false)
@@ -408,7 +452,16 @@ class DeepSeekTransport(
             channel = RequestChannel.AUTOCOMPLETE,
             maxTokensOverride = c2cMaxTokens,
             isCancelled = isCancelled,
+            registerCancelHook = registerCancelHook,
         )
+    }
+
+    fun warmUpConnection(apiBase: String, apiKey: String, timeoutMs: Int = 3000): List<RemoteModelInfo> {
+        return try {
+            fetchRemoteModels(apiBase, apiKey, timeoutMs)
+        } catch (_: Throwable) {
+            emptyList()
+        }
     }
 
     fun fetchRemoteModels(apiBase: String, apiKey: String, timeoutMs: Int = 4000): List<RemoteModelInfo> {
@@ -473,6 +526,8 @@ class DeepSeekTransport(
         languageId: String,
         braceCtx: BraceContext?,
         isCancelled: () -> Boolean,
+        registerCancelHook: ((() -> Unit) -> () -> Unit)? = null,
+        supersedePrevious: Boolean = true,
     ): String? {
         if (isCancelled()) return null
         val key = cfg.apiKey.trim()
@@ -616,6 +671,8 @@ class DeepSeekTransport(
                 }
                 false
             },
+            registerCancelHook = registerCancelHook,
+            supersedePrevious = supersedePrevious,
         ) ?: return null
 
         telemetry.recordLatency(System.currentTimeMillis() - reqStart)
@@ -631,15 +688,29 @@ class DeepSeekTransport(
         isCancelled: () -> Boolean,
         getAccumulated: () -> String,
         onJson: (Map<String, Any?>, (String) -> Unit) -> Boolean,
+        registerCancelHook: ((() -> Unit) -> () -> Unit)? = null,
+        supersedePrevious: Boolean = true,
     ): String? {
         if (isCancelled()) return null
 
         val ref = handleRef(channel)
+        val activeSet = handleSet(channel)
         val handle = InFlightHandle()
-        val prev = ref.getAndSet(handle)
-        prev?.cancel(isSupersede = true)
+        activeSet.add(handle)
+        if (supersedePrevious) {
+            val prev = ref.getAndSet(handle)
+            prev?.cancel(isSupersede = true)
+            for (other in activeSet) {
+                if (other !== handle) {
+                    other.cancel(isSupersede = true)
+                }
+            }
+        } else {
+            ref.compareAndSet(null, handle)
+        }
 
         var watcherFuture: ScheduledFuture<*>? = null
+        var unregisterCancelHook: (() -> Unit)? = null
         try {
             if (isCancelled() || handle.cancelled.get()) return null
 
@@ -655,16 +726,24 @@ class DeepSeekTransport(
             val future = httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream())
             handle.futureRef.set(future)
 
-            watcherFuture = cancelWatcherExecutor.scheduleAtFixedRate(
-                {
-                    if (isCancelled() && !handle.cancelled.get()) {
+            if (registerCancelHook != null) {
+                unregisterCancelHook = registerCancelHook {
+                    if (!handle.cancelled.get()) {
                         handle.cancel(isSupersede = false)
                     }
-                },
-                30L,
-                50L,
-                TimeUnit.MILLISECONDS,
-            )
+                }
+            } else {
+                watcherFuture = cancelWatcherExecutor.scheduleAtFixedRate(
+                    {
+                        if (isCancelled() && !handle.cancelled.get()) {
+                            handle.cancel(isSupersede = false)
+                        }
+                    },
+                    30L,
+                    50L,
+                    TimeUnit.MILLISECONDS,
+                )
+            }
 
             if (isCancelled() || handle.cancelled.get()) {
                 handle.cancel(isSupersede = false)
@@ -675,7 +754,7 @@ class DeepSeekTransport(
                 future.get()
             } catch (e: Throwable) {
                 val root = unwrapAsyncException(e)
-                if (handle.superseded.get() || isCancelled() || root is CancellationException) {
+                if (handle.superseded.get() || handle.cancelled.get() || isCancelled() || root is CancellationException) {
                     return null
                 }
                 if (e is InterruptedException) {
@@ -687,6 +766,10 @@ class DeepSeekTransport(
 
             val stream = response.body()
             handle.streamRef.set(stream)
+            if (handle.cancelled.get() || isCancelled()) {
+                try { stream.close() } catch (_: Throwable) {}
+                return null
+            }
 
             val status = response.statusCode()
             val ctype = response.headers().firstValue("content-type").orElse("").lowercase()
@@ -694,12 +777,12 @@ class DeepSeekTransport(
                 val errBody = try {
                     readBoundedUtf8(stream, 64 * 1024)
                 } catch (e: IOException) {
-                    if (handle.superseded.get() || isCancelled()) return null
+                    if (handle.superseded.get() || handle.cancelled.get() || isCancelled()) return null
                     throw toTransportException(e)
                 } finally {
                     try { stream.close() } catch (_: Throwable) {}
                 }
-                if (handle.superseded.get() || isCancelled()) return null
+                if (handle.superseded.get() || handle.cancelled.get() || isCancelled()) return null
                 val fallbackMsg = if (status == 200) {
                     "HTTP 200 text/html (proxy/portal page?)"
                 } else {
@@ -742,7 +825,9 @@ class DeepSeekTransport(
                         val payload = line.substring(5).trim()
                         if (payload == "[DONE]") {
                             flushBufferedDataLines()
-                            if (handle.superseded.get() || isCancelled()) return null
+                            if (handle.superseded.get() || isCancelled() || (handle.cancelled.get() && earlyResult == null)) {
+                                return null
+                            }
                             return earlyResult ?: getAccumulated()
                         }
                         if (dataLines.isNotEmpty()) {
@@ -797,11 +882,12 @@ class DeepSeekTransport(
                 } catch (e: IOException) {
                     if (handle.superseded.get() || isCancelled()) return null
                     if (earlyResult != null) return earlyResult
+                    if (handle.cancelled.get()) return null
                     throw toTransportException(e)
                 } finally {
                     try { stream.close() } catch (_: Throwable) {}
                 }
-                if (handle.superseded.get() || isCancelled()) return null
+                if (handle.superseded.get() || handle.cancelled.get() || isCancelled()) return null
                 val parsedObj = MiniJson.parseObject(jsonBody)
                 if (parsedObj != null) {
                     extractErrorMessage(parsedObj)?.let { errMsg ->
@@ -809,34 +895,49 @@ class DeepSeekTransport(
                     }
                     onJson(parsedObj, earlyStop)
                     if (handle.superseded.get() || isCancelled()) return null
-                    return earlyResult ?: getAccumulated()
+                    if (earlyResult != null) return earlyResult
+                    if (handle.cancelled.get()) return null
+                    return getAccumulated()
                 }
                 val doneVal = BufferedReader(java.io.StringReader(jsonBody)).use { processSseStream(it) }
-                if (doneVal != null || handle.superseded.get() || isCancelled()) return doneVal
-                return earlyResult ?: getAccumulated()
+                if (doneVal != null) {
+                    return if (handle.superseded.get() || isCancelled()) null else doneVal
+                }
+                if (handle.superseded.get() || isCancelled()) return null
+                if (earlyResult != null) return earlyResult
+                if (handle.cancelled.get()) return null
+                return getAccumulated()
             }
 
             try {
                 BufferedReader(InputStreamReader(stream, StandardCharsets.UTF_8)).use { reader ->
                     val doneVal = processSseStream(reader)
-                    if (doneVal != null || handle.superseded.get() || isCancelled()) {
-                        return doneVal
+                    if (doneVal != null) {
+                        return if (handle.superseded.get() || isCancelled()) null else doneVal
                     }
+                    if (handle.superseded.get() || isCancelled()) return null
                 }
             } catch (e: IOException) {
                 if (handle.superseded.get() || isCancelled()) return null
                 if (earlyResult != null) return earlyResult
+                if (handle.cancelled.get()) return null
                 throw toTransportException(e)
             }
 
             if (handle.superseded.get() || isCancelled()) return null
             if (earlyResult != null) return earlyResult
+            if (handle.cancelled.get()) return null
             return getAccumulated()
         } finally {
+            try {
+                unregisterCancelHook?.invoke()
+            } catch (_: Throwable) {
+            }
             watcherFuture?.cancel(false)
             handle.streamRef.getAndSet(null)?.let {
                 try { it.close() } catch (_: Throwable) {}
             }
+            activeSet.remove(handle)
             ref.compareAndSet(handle, null)
         }
     }

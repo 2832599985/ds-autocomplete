@@ -1,15 +1,25 @@
 package com.dsautocomplete.unit
 
 import com.dsautocomplete.core.cache.AdaptiveDebounce
+import com.dsautocomplete.core.cache.FastCacheHit
+import com.dsautocomplete.core.cache.InFlightCompletionCoalescer
 import com.dsautocomplete.core.cache.PrefixSlidingCache
 import com.dsautocomplete.core.cache.RecentEditsTracker
 import com.dsautocomplete.core.model.DsConstants
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
+import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class CacheAndDebounceTest {
 
@@ -357,5 +367,273 @@ class CacheAndDebounceTest {
 
         tracker.clear()
         assertTrue(tracker.getAllRecent(nowMs = checkTime).isEmpty())
+    }
+
+    @Test
+    fun prefixSlidingCacheGetFastHitExactSlidingBackspaceAndTtlExpiry() {
+        var now = 50_000L
+        val cache = PrefixSlidingCache(maxEntries = 3, ttlMs = 5_000L).apply {
+            nowProvider = { now }
+        }
+        cache.put(
+            key = "k_old",
+            text = "total + tax;",
+            model = "deepseek-v4.1-flash",
+            uri = "file:///Order.java",
+            line = 12,
+            linePrefix = "    return ",
+            suffixHead = "",
+        )
+        cache.put(
+            key = "k_other1",
+            text = "alpha",
+            model = "deepseek-v4.1-flash",
+            uri = "file:///Other1.java",
+            line = 1,
+            linePrefix = "int a = ",
+            suffixHead = "",
+        )
+        cache.put(
+            key = "k_other2",
+            text = "beta",
+            model = "deepseek-v4.1-flash",
+            uri = "file:///Other2.java",
+            line = 2,
+            linePrefix = "int b = ",
+            suffixHead = "",
+        )
+
+        // Exact-line hit (e.g. cursor at original anchor) refreshes LRU
+        assertEquals(
+            FastCacheHit("total + tax;", isExactLine = true),
+            cache.getFastHit("deepseek-v4.1-flash", "file:///Order.java", 12, "    return ", ""),
+        )
+        // Sliding hit while typing forward
+        assertEquals(
+            FastCacheHit("al + tax;", isExactLine = false),
+            cache.getFastHit("deepseek-v4.1-flash", "file:///Order.java", 12, "    return tot", ""),
+        )
+        // Backspace back to original anchor resolves via exact-line hit at 0ms
+        assertEquals(
+            FastCacheHit("total + tax;", isExactLine = true),
+            cache.getFastHit("deepseek-v4.1-flash", "file:///Order.java", 12, "    return ", ""),
+        )
+
+        // Evict least-recently-used k_other1, verifying getFastHit kept k_old fresh
+        cache.put("k_new", "gamma", "deepseek-v4.1-flash", "file:///New.java", 3, "int c = ", "")
+        assertNull(cache.getExact("k_other1"))
+        assertNotNull(cache.getFastHit("deepseek-v4.1-flash", "file:///Order.java", 12, "    return ", ""))
+
+        // Diverging prefix misses
+        assertNull(cache.getFastHit("deepseek-v4.1-flash", "file:///Order.java", 12, "    return other", ""))
+
+        // Boundary TTL valid, +1ms expired & pruned
+        now += 5_000L
+        assertEquals(
+            FastCacheHit("al + tax;", isExactLine = false),
+            cache.getFastHit("deepseek-v4.1-flash", "file:///Order.java", 12, "    return tot", ""),
+        )
+        now += 1L
+        assertNull(cache.getFastHit("deepseek-v4.1-flash", "file:///Order.java", 12, "    return ", ""))
+        assertNull(cache.getFastHit("deepseek-v4.1-flash", "file:///Order.java", 12, "    return tot", ""))
+        assertNull(cache.getExact("k_old"))
+    }
+
+    @Test
+    fun adaptiveDebounceFastOnEqualsOperator() {
+        assertEquals(90L, AdaptiveDebounce.computeDelayMs(200L, 120L, "int total =", emptyList()))
+        assertEquals(90L, AdaptiveDebounce.computeDelayMs(200L, 120L, "    val result = ", emptyList()))
+        // Burst typing still slows down even after '='
+        assertEquals(270L, AdaptiveDebounce.computeDelayMs(200L, 25L, "int total = ", emptyList()))
+    }
+
+    private class RecordingScheduler : ScheduledThreadPoolExecutor(
+        1,
+        ThreadFactory { r -> Thread(r, "test-coalescer-sched").apply { isDaemon = true } },
+    ) {
+        data class RecordedTask(
+            val delayMs: Long,
+            val future: ScheduledFuture<*>,
+        )
+
+        val tasks = CopyOnWriteArrayList<RecordedTask>()
+
+        override fun schedule(command: Runnable, delay: Long, unit: TimeUnit): ScheduledFuture<*> {
+            val f = super.schedule(command, delay, unit)
+            tasks.add(RecordedTask(delayMs = unit.toMillis(delay), future = f))
+            return f
+        }
+    }
+
+    @Test
+    fun inFlightCompletionCoalescerCompatibleAdoptionAndTypedExtra() {
+        val coalescer = InFlightCompletionCoalescer(orphanGraceMs = 350L)
+        val cancelCalls = AtomicInteger(0)
+        try {
+            val reg = coalescer.register(
+                model = "deepseek-v4.1-flash",
+                uri = "file:///Calc.java",
+                line = 10,
+                linePrefix = "    return ",
+                suffixHead = ";",
+                cancelRequest = { cancelCalls.incrementAndGet() },
+            )
+
+            assertTrue(coalescer.hasCompatibleInFlight("deepseek-v4.1-flash", "file:///Calc.java", 10, "    return ", ";"))
+            assertTrue(coalescer.hasCompatibleInFlight("deepseek-v4.1-flash", "file:///Calc.java", 10, "    return compute", ";"))
+            val extra24 = "a".repeat(24)
+            assertTrue(coalescer.hasCompatibleInFlight("deepseek-v4.1-flash", "file:///Calc.java", 10, "    return $extra24", ";"))
+            val extra25 = "a".repeat(25)
+            assertFalse(coalescer.hasCompatibleInFlight("deepseek-v4.1-flash", "file:///Calc.java", 10, "    return $extra25", ";"))
+            assertFalse(coalescer.hasCompatibleInFlight("deepseek-v4.1-flash", "file:///Calc.java", 11, "    return ", ";"))
+            assertFalse(coalescer.hasCompatibleInFlight("deepseek-v4-pro", "file:///Calc.java", 10, "    return ", ";"))
+
+            val adopted = coalescer.tryAdopt("deepseek-v4.1-flash", "file:///Calc.java", 10, "    return foo", ";")
+            assertNotNull(adopted)
+            assertEquals("foo", adopted!!.typedExtra)
+            assertFalse(adopted.future.isDone)
+
+            reg.complete("fooBar()")
+            assertEquals("fooBar()", adopted.future.get(1, TimeUnit.SECONDS))
+            assertEquals(0, cancelCalls.get())
+            assertFalse(coalescer.hasCompatibleInFlight("deepseek-v4.1-flash", "file:///Calc.java", 10, "    return ", ";"))
+            assertNull(coalescer.tryAdopt("deepseek-v4.1-flash", "file:///Calc.java", 10, "    return foo", ";"))
+        } finally {
+            coalescer.cancelAll()
+        }
+    }
+
+    @Test
+    fun inFlightCompletionCoalescerIncompatibleCancelsExistingSlot() {
+        val coalescer = InFlightCompletionCoalescer(orphanGraceMs = 350L)
+        val cancel1 = AtomicInteger(0)
+        val cancel2 = AtomicInteger(0)
+        try {
+            val reg1 = coalescer.register("m", "file:///A.java", 5, "int x = ", ";") {
+                cancel1.incrementAndGet()
+            }
+            val adopted = coalescer.tryAdopt("m", "file:///A.java", 5, "int x = val", ";")!!
+            reg1.markCallerCancelled()
+
+            // Compatible check must not cancel active slot
+            coalescer.supersedeIfIncompatible("m", "file:///A.java", 5, "int x = value", ";")
+            assertEquals(0, cancel1.get())
+            assertFalse(adopted.future.isDone)
+
+            // Incompatible context cancels slot 1 immediately and completes adopted future with null
+            coalescer.supersedeIfIncompatible("m", "file:///A.java", 6, "int y = ", ";")
+            assertEquals(1, cancel1.get())
+            assertTrue(adopted.future.isDone)
+            assertNull(adopted.future.get(1, TimeUnit.SECONDS))
+
+            // Registering a new slot also cancels any previous incomplete slot cleanly
+            coalescer.register("m", "file:///A.java", 7, "return ", ";") {
+                cancel2.incrementAndGet()
+            }
+            val adopted2 = coalescer.tryAdopt("m", "file:///A.java", 7, "return 1", ";")!!
+            coalescer.register("m", "file:///B.java", 1, "void f() ", "") {}
+            assertEquals(1, cancel2.get())
+            assertTrue(adopted2.future.isDone)
+            assertNull(adopted2.future.get(1, TimeUnit.SECONDS))
+        } finally {
+            coalescer.cancelAll()
+        }
+    }
+
+    @Test
+    fun inFlightCompletionCoalescerOrphanGraceExpiration() {
+        val coalescer = InFlightCompletionCoalescer(orphanGraceMs = 40L)
+        val cancelLatch = CountDownLatch(1)
+        val cancelCount = AtomicInteger(0)
+        try {
+            val reg = coalescer.register("m", "file:///Grace.java", 3, "return ", ";") {
+                cancelCount.incrementAndGet()
+                cancelLatch.countDown()
+            }
+            // Adopt then detach before primary cancels so we retain future reference while waiters == 0
+            val probe = coalescer.tryAdopt("m", "file:///Grace.java", 3, "return x", ";")!!
+            probe.detach()
+
+            reg.markCallerCancelled()
+            assertTrue(cancelLatch.await(3, TimeUnit.SECONDS), "Orphan grace timer must cancel request after expiry")
+            assertEquals(1, cancelCount.get())
+            assertTrue(probe.future.isDone)
+            assertNull(probe.future.get(1, TimeUnit.SECONDS))
+            assertFalse(coalescer.hasCompatibleInFlight("m", "file:///Grace.java", 3, "return ", ";"))
+
+            // Zero-grace configuration cancels immediately on orphan markCallerCancelled
+            val zeroCancelCount = AtomicInteger(0)
+            val zeroCoalescer = InFlightCompletionCoalescer(orphanGraceMs = 0L)
+            val zeroReg = zeroCoalescer.register("m", "file:///Zero.java", 1, "a", "") {
+                zeroCancelCount.incrementAndGet()
+            }
+            zeroReg.markCallerCancelled()
+            assertEquals(1, zeroCancelCount.get())
+            zeroCoalescer.cancelAll()
+        } finally {
+            coalescer.cancelAll()
+        }
+    }
+
+    @Test
+    fun inFlightCompletionCoalescerAdoptionCancelsGraceAndDetachRestartsWhenWaitersZero() {
+        val scheduler = RecordingScheduler()
+        val coalescer = InFlightCompletionCoalescer(orphanGraceMs = 5_000L, scheduler = scheduler)
+        val cancelCount = AtomicInteger(0)
+        try {
+            val reg = coalescer.register("m", "file:///Adopt.java", 8, "return ", ";") {
+                cancelCount.incrementAndGet()
+            }
+            reg.markCallerCancelled()
+            assertEquals(1, scheduler.tasks.size)
+            assertEquals(5_000L, scheduler.tasks[0].delayMs)
+            assertFalse(scheduler.tasks[0].future.isCancelled)
+
+            // Waiter 1 adopts -> cancels grace timer #1
+            val waiter1 = coalescer.tryAdopt("m", "file:///Adopt.java", 8, "return a", ";")!!
+            assertTrue(scheduler.tasks[0].future.isCancelled)
+            assertEquals(0, cancelCount.get())
+
+            // Waiter 2 adopts too -> waiters == 2
+            val waiter2 = coalescer.tryAdopt("m", "file:///Adopt.java", 8, "return ab", ";")!!
+            assertEquals("ab", waiter2.typedExtra)
+
+            // Waiter 1 detaches -> waiters == 1 -> no grace timer restarted yet
+            waiter1.detach()
+            waiter1.detach() // idempotent extra detach must not drop waiter2's count
+            assertEquals(1, scheduler.tasks.size)
+            assertEquals(0, cancelCount.get())
+
+            // Waiter 2 detaches -> waiters == 0 -> restarts grace timer #2
+            waiter2.detach()
+            assertEquals(2, scheduler.tasks.size)
+            assertEquals(5_000L, scheduler.tasks[1].delayMs)
+            assertFalse(scheduler.tasks[1].future.isCancelled)
+
+            // Verify cancelAll cancels pending grace timer #2 and active slot cleanly
+            coalescer.cancelAll()
+            assertTrue(scheduler.tasks[1].future.isCancelled)
+            assertEquals(1, cancelCount.get())
+            assertTrue(waiter1.future.isDone)
+            assertNull(waiter1.future.get(1, TimeUnit.SECONDS))
+        } finally {
+            scheduler.shutdownNow()
+        }
+
+        // Also verify restarted grace timer actually fires and cancels when short orphanGraceMs elapses
+        val fastCoalescer = InFlightCompletionCoalescer(orphanGraceMs = 45L)
+        val firedLatch = CountDownLatch(1)
+        try {
+            val reg = fastCoalescer.register("m", "file:///Fast.java", 2, "x = ", ";") {
+                firedLatch.countDown()
+            }
+            reg.markCallerCancelled()
+            val adopted = fastCoalescer.tryAdopt("m", "file:///Fast.java", 2, "x = 1", ";")!!
+            adopted.detach()
+            assertTrue(firedLatch.await(3, TimeUnit.SECONDS), "Restarted grace timer must fire when waiters reach 0")
+            assertNull(adopted.future.get(1, TimeUnit.SECONDS))
+        } finally {
+            fastCoalescer.cancelAll()
+        }
     }
 }

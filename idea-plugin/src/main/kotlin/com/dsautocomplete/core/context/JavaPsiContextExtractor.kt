@@ -2,23 +2,36 @@ package com.dsautocomplete.core.context
 
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.IndexNotReadyException
+import com.intellij.psi.JavaTokenType
 import com.intellij.psi.PsiAnonymousClass
 import com.intellij.psi.PsiArrayType
 import com.intellij.psi.PsiClass
 import com.intellij.psi.PsiClassType
+import com.intellij.psi.PsiCodeBlock
+import com.intellij.psi.PsiComment
 import com.intellij.psi.PsiDisjunctionType
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiEnumConstant
+import com.intellij.psi.PsiErrorElement
+import com.intellij.psi.PsiExpression
+import com.intellij.psi.PsiExpressionList
 import com.intellij.psi.PsiField
 import com.intellij.psi.PsiFile
+import com.intellij.psi.PsiInvalidElementAccessException
 import com.intellij.psi.PsiJavaFile
+import com.intellij.psi.PsiJavaToken
 import com.intellij.psi.PsiLocalVariable
 import com.intellij.psi.PsiMethod
+import com.intellij.psi.PsiMethodReferenceExpression
 import com.intellij.psi.PsiModifier
 import com.intellij.psi.PsiModifierListOwner
+import com.intellij.psi.PsiParenthesizedExpression
 import com.intellij.psi.PsiRecordComponent
+import com.intellij.psi.PsiReferenceExpression
+import com.intellij.psi.PsiStatement
 import com.intellij.psi.PsiType
 import com.intellij.psi.PsiTypeParameter
+import com.intellij.psi.PsiWhiteSpace
 import com.intellij.psi.PsiWildcardType
 import com.intellij.psi.util.PsiTreeUtil
 import com.intellij.psi.util.PsiTypesUtil
@@ -43,6 +56,8 @@ object JavaPsiContextExtractor {
         } catch (e: CancellationException) {
             throw e
         } catch (_: IndexNotReadyException) {
+            defaultValue
+        } catch (_: PsiInvalidElementAccessException) {
             defaultValue
         }
     }
@@ -71,7 +86,9 @@ object JavaPsiContextExtractor {
 
             val scopeChain = safePsi("") { buildScopeChain(element) }
             val classOutline = safePsi("") { buildClassOutline(enclosingClass, psiFile) }
-            val relatedTypesLine = safePsi("") { extractRelatedTypes(enclosingClass, enclosingMethod, maxRelatedChars) }
+            val relatedTypesLine = safePsi("") {
+                extractRelatedTypes(element, caretOffset, enclosingClass, enclosingMethod, maxRelatedChars)
+            }
 
             JavaPsiContext(
                 scopeChain = scopeChain,
@@ -220,7 +237,164 @@ object JavaPsiContextExtractor {
         return joinWithinBudget(parts, " | ", MAX_OUTLINE_CHARS)
     }
 
+    private fun prevNonWsSibling(el: PsiElement?): PsiElement? {
+        var cur = el?.prevSibling
+        while (cur != null && (cur is PsiWhiteSpace || cur is PsiComment)) {
+            cur = cur.prevSibling
+        }
+        return cur
+    }
+
+    private fun isDotElement(el: PsiElement?): Boolean {
+        if (el == null) return false
+        if (el is PsiJavaToken && el.tokenType == JavaTokenType.DOT) return true
+        return el.firstChild == null && el.text == "."
+    }
+
+    private fun isIncompleteDotReference(ref: PsiReferenceExpression): Boolean {
+        if (ref.referenceNameElement != null || ref.qualifierExpression == null) return false
+        if (ref.text.trimEnd().endsWith(".")) return true
+        var last = ref.lastChild
+        while (last != null && (last is PsiWhiteSpace || last is PsiComment)) {
+            last = last.prevSibling
+        }
+        return isDotElement(last) || (last is PsiErrorElement && isDotElement(prevNonWsSibling(last)))
+    }
+
+    private fun resolveExprType(expr: PsiExpression?): PsiType? {
+        var cur: PsiExpression? = expr
+        var depth = 0
+        while (cur != null && depth <= 8) {
+            val direct = cur.type
+            if (direct != null) return direct
+            cur = when {
+                cur is PsiReferenceExpression &&
+                    cur !is PsiMethodReferenceExpression &&
+                    isIncompleteDotReference(cur) -> cur.qualifierExpression
+                cur is PsiParenthesizedExpression -> cur.expression
+                else -> null
+            }
+            depth++
+        }
+        return null
+    }
+
+    private fun resolveReceiverFromDot(dot: PsiElement): PsiType? {
+        val parentRef = dot.parent as? PsiReferenceExpression
+        if (parentRef != null && parentRef !is PsiMethodReferenceExpression) {
+            val qual = parentRef.qualifierExpression
+            if (qual != null) return resolveExprType(qual)
+        }
+        val prev = prevNonWsSibling(dot)
+        if (prev is PsiExpression) return resolveExprType(prev)
+        if (dot.parent is PsiErrorElement) {
+            val beforeErr = prevNonWsSibling(dot.parent)
+            if (beforeErr is PsiExpression) return resolveExprType(beforeErr)
+        }
+        return null
+    }
+
+    private fun lastNonWsChildBeforeCaret(container: PsiElement, caretOffset: Int): PsiElement? {
+        var cur = container.lastChild
+        while (cur != null) {
+            val beforeCaret = caretOffset <= 0 || cur.textOffset < caretOffset
+            if (beforeCaret && cur !is PsiWhiteSpace && cur !is PsiComment) {
+                return cur
+            }
+            cur = cur.prevSibling
+        }
+        return null
+    }
+
+    internal fun extractReceiverType(element: PsiElement, caretOffset: Int): PsiType? {
+        return safePsi(null) {
+            if (isDotElement(element)) {
+                return@safePsi resolveReceiverFromDot(element)
+            }
+
+            if (element is PsiErrorElement) {
+                val parentRef = element.parent as? PsiReferenceExpression
+                if (parentRef != null && parentRef !is PsiMethodReferenceExpression && parentRef.qualifierExpression != null) {
+                    return@safePsi resolveExprType(parentRef.qualifierExpression)
+                }
+                val lastInErr = lastNonWsChildBeforeCaret(element, caretOffset)
+                if (lastInErr != null && isDotElement(lastInErr)) {
+                    return@safePsi resolveReceiverFromDot(lastInErr)
+                }
+                val prev = prevNonWsSibling(element)
+                if (prev != null && isDotElement(prev)) {
+                    return@safePsi resolveReceiverFromDot(prev)
+                }
+                if (prev is PsiReferenceExpression && prev !is PsiMethodReferenceExpression && isIncompleteDotReference(prev)) {
+                    return@safePsi resolveExprType(prev)
+                }
+                return@safePsi null
+            }
+
+            if (element is PsiWhiteSpace) {
+                val prev = prevNonWsSibling(element)
+                if (prev != null && isDotElement(prev)) {
+                    return@safePsi resolveReceiverFromDot(prev)
+                }
+                if (prev is PsiErrorElement) {
+                    val lastInErr = lastNonWsChildBeforeCaret(prev, caretOffset)
+                    if (lastInErr != null && isDotElement(lastInErr)) {
+                        return@safePsi resolveReceiverFromDot(lastInErr)
+                    }
+                    val beforeErr = prevNonWsSibling(prev)
+                    if (beforeErr != null && isDotElement(beforeErr)) {
+                        return@safePsi resolveReceiverFromDot(beforeErr)
+                    }
+                }
+                if (prev is PsiReferenceExpression && prev !is PsiMethodReferenceExpression && isIncompleteDotReference(prev)) {
+                    return@safePsi resolveExprType(prev)
+                }
+                return@safePsi null
+            }
+
+            var cur: PsiElement? = element
+            var refExpr: PsiReferenceExpression? = null
+            while (cur != null) {
+                if (cur is PsiReferenceExpression) {
+                    refExpr = cur
+                    break
+                }
+                if (cur is PsiExpressionList || cur is PsiStatement || cur is PsiCodeBlock || cur is PsiMethod || cur is PsiClass || cur is PsiFile) {
+                    break
+                }
+                cur = cur.parent
+            }
+            if (refExpr != null && refExpr !is PsiMethodReferenceExpression) {
+                val qual = refExpr.qualifierExpression
+                if (qual != null) {
+                    return@safePsi resolveExprType(qual)
+                }
+            }
+
+            val prev = prevNonWsSibling(element)
+            if (prev != null && isDotElement(prev)) {
+                return@safePsi resolveReceiverFromDot(prev)
+            }
+
+            val parentErr = element.parent as? PsiErrorElement
+            if (parentErr != null) {
+                val parentRef = parentErr.parent as? PsiReferenceExpression
+                if (parentRef != null && parentRef !is PsiMethodReferenceExpression && parentRef.qualifierExpression != null) {
+                    return@safePsi resolveExprType(parentRef.qualifierExpression)
+                }
+                val beforeErr = prevNonWsSibling(parentErr)
+                if (beforeErr != null && isDotElement(beforeErr)) {
+                    return@safePsi resolveReceiverFromDot(beforeErr)
+                }
+            }
+
+            null
+        }
+    }
+
     private fun extractRelatedTypes(
+        element: PsiElement,
+        caretOffset: Int,
         enclosingClass: PsiClass?,
         enclosingMethod: PsiMethod?,
         maxRelatedChars: Int,
@@ -291,10 +465,17 @@ object JavaPsiContextExtractor {
         }
 
         safePsi(Unit) {
+            val receiverType = extractReceiverType(element, caretOffset)
+            if (receiverType != null) {
+                collectFromType(receiverType)
+            }
+        }
+
+        safePsi(Unit) {
             if (enclosingMethod != null && enclosingMethod.isValid) {
                 for (param in enclosingMethod.parameterList.parameters) {
-                    safePsi(Unit) { collectFromType(param.type) }
                     if (resolvedClasses.size >= MAX_RELATED_TYPES) break
+                    safePsi(Unit) { collectFromType(param.type) }
                 }
                 if (resolvedClasses.size < MAX_RELATED_TYPES) {
                     safePsi(Unit) { collectFromType(enclosingMethod.returnType) }
@@ -302,6 +483,8 @@ object JavaPsiContextExtractor {
                 val body = enclosingMethod.body
                 if (body != null && resolvedClasses.size < MAX_RELATED_TYPES) {
                     val locals = PsiTreeUtil.findChildrenOfType(body, PsiLocalVariable::class.java)
+                        .filter { local -> safePsi(false) { local.textOffset <= caretOffset } }
+                        .sortedByDescending { local -> safePsi(Int.MIN_VALUE) { local.textOffset } }
                     for (local in locals) {
                         safePsi(Unit) { collectFromType(local.type) }
                         if (resolvedClasses.size >= MAX_RELATED_TYPES) break
@@ -329,15 +512,7 @@ object JavaPsiContextExtractor {
 
         val entries = mutableListOf<String>()
         for (cls in resolvedClasses.values) {
-            val formatted = try {
-                formatRelatedClassSummary(cls)
-            } catch (e: ProcessCanceledException) {
-                throw e
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: IndexNotReadyException) {
-                ""
-            }
+            val formatted = safePsi("") { formatRelatedClassSummary(cls) }
             if (formatted.isNotEmpty()) entries.add(formatted)
         }
         if (entries.isEmpty()) return ""
@@ -376,11 +551,41 @@ object JavaPsiContextExtractor {
             sigs.add("${cls.name}(${formatParams(ctor, maxLen = 64)})")
         }
 
-        val methods = cls.methods.filter {
+        val declaredMethods = cls.methods.filter {
             !it.isConstructor &&
                 (cls.isInterface || !it.hasModifierProperty(PsiModifier.PRIVATE))
-        }.take(6)
-        for (m in methods) {
+        }
+        val chosenMethods = mutableListOf<PsiMethod>()
+        val seenMethodKeys = HashSet<String>()
+        for (m in declaredMethods) {
+            if (chosenMethods.size >= 6) break
+            chosenMethods.add(m)
+            val key = safePsi("") { "${m.name}#${m.parameterList.parametersCount}" }
+            if (key.isNotEmpty()) seenMethodKeys.add(key)
+        }
+        if (declaredMethods.size < 4 && chosenMethods.size < 6) {
+            val supers = safePsi(emptyArray<PsiClass>()) { cls.supers }
+            for (sup in supers) {
+                if (chosenMethods.size >= 6) break
+                val supValid = safePsi(false) { sup.isValid }
+                if (!supValid) continue
+                val sqn = safePsi("") { sup.qualifiedName ?: "" }
+                if (sqn == "java.lang.Object" || isJdkOrPlatformType(sqn)) continue
+                val supMethods = safePsi(emptyArray<PsiMethod>()) { sup.methods }
+                for (m in supMethods) {
+                    if (chosenMethods.size >= 6) break
+                    val nonPrivate = safePsi(false) {
+                        !m.isConstructor && (sup.isInterface || !m.hasModifierProperty(PsiModifier.PRIVATE))
+                    }
+                    if (!nonPrivate) continue
+                    val key = safePsi("") { "${m.name}#${m.parameterList.parametersCount}" }
+                    if (key.isNotEmpty() && seenMethodKeys.add(key)) {
+                        chosenMethods.add(m)
+                    }
+                }
+            }
+        }
+        for (m in chosenMethods) {
             val sig = formatMethodCompact(m)
             if (sig.isNotEmpty()) sigs.add(sig)
         }

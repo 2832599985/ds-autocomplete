@@ -699,4 +699,56 @@ class PostProcessorTest {
             PostProcessor.postProcessCompletion("new", newDoc, newCaret),
         )
     }
+
+    @Test
+    fun postProcessCompletionDedupSingleLeadingSpaceAfterSpaceWithoutCorruptingAlignmentOrComments() {
+        val (retDoc, retCaret) = docWithCaret(
+            "class R {\n    int f(int x) {\n        return §\n    }\n}",
+            "java",
+            "R.java",
+        )
+        assertEquals("x + 1;", PostProcessor.postProcessCompletion(" x + 1;", retDoc, retCaret))
+
+        val (assignDoc, assignCaret) = docWithCaret(
+            "class S {\n    void f() {\n        String x = §\n    }\n}",
+            "java",
+            "S.java",
+        )
+        assertEquals("\"hello\";", PostProcessor.postProcessCompletion(" \"hello\";", assignDoc, assignCaret))
+        assertEquals("\n  \"aligned\";", PostProcessor.postProcessCompletion("  \"aligned\";", assignDoc, assignCaret))
+
+        val (slashCmtDoc, slashCmtCaret) = docWithCaret(
+            "class C {\n    void f() {\n        // todo: §\n    }\n}",
+            "java",
+            "C.java",
+        )
+        assertEquals(" finish this", PostProcessor.postProcessCompletion(" finish this", slashCmtDoc, slashCmtCaret))
+
+        val (pyCmtDoc, pyCmtCaret) = docWithCaret(
+            "def f():\n    # note: §\n    pass\n",
+            "python",
+            "c.py",
+        )
+        assertEquals(" check input", PostProcessor.postProcessCompletion(" check input", pyCmtDoc, pyCmtCaret))
+
+        val (blkCmtDoc, blkCmtCaret) = docWithCaret(
+            "class B {\n    void f() {\n        /* note: §\n    }\n}",
+            "java",
+            "B.java",
+        )
+        assertEquals(" check", PostProcessor.postProcessCompletion(" check", blkCmtDoc, blkCmtCaret))
+
+        val (stmtDoc, stmtCaret) = docWithCaret(
+            "class E {\n    void f() {\n        int a = 1; §\n    }\n}",
+            "java",
+            "E.java",
+        )
+        assertEquals(" //", PostProcessor.postProcessCompletion(" //", stmtDoc, stmtCaret))
+        assertEquals("// count", PostProcessor.postProcessCompletion(" // count", stmtDoc, stmtCaret))
+
+        assertEquals(
+            " x +\n            1;",
+            PostProcessor.postProcessCompletion(" x +\n            1;", retDoc, retCaret),
+        )
+    }
 }

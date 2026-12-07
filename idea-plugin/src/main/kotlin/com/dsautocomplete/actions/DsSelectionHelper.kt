@@ -12,16 +12,28 @@ import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.editor.markup.HighlighterLayer
+import com.intellij.openapi.editor.markup.HighlighterTargetArea
+import com.intellij.openapi.editor.markup.TextAttributes
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.progress.Task
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.popup.JBPopupFactory
 import com.intellij.openapi.util.TextRange
 import com.intellij.psi.PsiFile
+import com.intellij.ui.JBColor
 import com.intellij.ui.awt.RelativePoint
+import com.intellij.util.concurrency.AppExecutorUtil
+import java.awt.Color
+import java.awt.Font
 import java.awt.Point
+import java.util.concurrent.CancellationException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Shared selection normalization, viewport-centered popup anchoring, background LLM execution,
@@ -32,6 +44,26 @@ object DsSelectionHelper {
         "优化这段代码，提升可读性与性能，保持原有外部行为和签名不变"
     const val PRESET_FIX_BUGS =
         "找出这段代码中的所有潜在 Bug 并直接修复，在关键修复处添加简明行内注释说明"
+
+    private const val PROGRESS_THROTTLE_MS = 120L
+    private const val HIGHLIGHT_FLASH_MS = 1100L
+
+    internal fun createThrottledProgressReporter(indicator: ProgressIndicator): (Int, Long?) -> Unit {
+        val lastUpdateMs = AtomicLong(0L)
+        return { chars, ttftMs ->
+            if (!indicator.isCanceled) {
+                val now = System.currentTimeMillis()
+                val prev = lastUpdateMs.get()
+                if (now - prev >= PROGRESS_THROTTLE_MS && lastUpdateMs.compareAndSet(prev, now)) {
+                    indicator.text2 = if (ttftMs != null) {
+                        "首字 ${ttftMs}ms · 已生成 ${chars} 字符..."
+                    } else {
+                        "已生成 ${chars} 字符..."
+                    }
+                }
+            }
+        }
+    }
 
     data class NormalizedSelection(
         val startOffset: Int,
@@ -329,6 +361,8 @@ object DsSelectionHelper {
         object : Task.Backgroundable(project, taskTitle, true) {
             override fun run(indicator: ProgressIndicator) {
                 indicator.isIndeterminate = true
+                indicator.text = taskTitle
+                indicator.text2 = "等待模型首字响应..."
                 var handedOffToEdt = false
                 try {
                     val apiKey = DsCredentialStore.resolveApiKey(settings.apiKeyFallback)
@@ -352,6 +386,7 @@ object DsSelectionHelper {
                         timeoutMsOverride = timeoutMsOverride,
                         disableStop = true,
                         isCancelled = { indicator.isCanceled },
+                        onProgress = createThrottledProgressReporter(indicator),
                     )
                     if (raw == null || indicator.isCanceled) return
                     if (raw.isBlank()) {
@@ -384,6 +419,10 @@ object DsSelectionHelper {
                         handedOffToEdt = false
                         throw t
                     }
+                } catch (e: ProcessCanceledException) {
+                    throw e
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (t: Throwable) {
                     if (!indicator.isCanceled) {
                         runtime.telemetry.bumpErrors()
@@ -436,6 +475,17 @@ object DsSelectionHelper {
                     DsEditorSupport.notify(project, conflictMessage, NotificationType.WARNING)
                     return@invokeLater
                 }
+                if (normalized == expectedOriginalText) {
+                    if (uri.isNotEmpty()) {
+                        DsRuntimeService.getInstance().clearLastSuggestionIfUri(uri)
+                    }
+                    DsEditorSupport.notify(
+                        project,
+                        "DS: 代码无需修改（输出与原文一致）",
+                        NotificationType.INFORMATION,
+                    )
+                    return@invokeLater
+                }
 
                 WriteCommandAction.runWriteCommandAction(
                     project,
@@ -443,11 +493,42 @@ object DsSelectionHelper {
                     "com.dsautocomplete",
                     Runnable {
                         doc.replaceString(startOffset, endOffset, normalized)
-                        editor.selectionModel.removeSelection()
-                        val newCaret = (startOffset + normalized.length).coerceIn(0, doc.textLength)
-                        editor.caretModel.moveToOffset(newCaret)
+                        if (!editor.isDisposed) {
+                            editor.selectionModel.removeSelection()
+                            val newCaret = (startOffset + normalized.length).coerceIn(0, doc.textLength)
+                            editor.caretModel.moveToOffset(newCaret)
+                        }
                     },
                 )
+                if (!project.isDisposed && !editor.isDisposed && normalized.isNotEmpty()) {
+                    val safeStart = startOffset.coerceIn(0, doc.textLength)
+                    val endOffsetNew = (safeStart + normalized.length).coerceIn(safeStart, doc.textLength)
+                    if (endOffsetNew > safeStart) {
+                        val bgColor = JBColor(Color(0xD6, 0xF5, 0xD6), Color(0x23, 0x3F, 0x29))
+                        val attrs = TextAttributes(null, bgColor, null, null, Font.PLAIN)
+                        val highlighter = editor.markupModel.addRangeHighlighter(
+                            safeStart,
+                            endOffsetNew,
+                            HighlighterLayer.SELECTION - 1,
+                            attrs,
+                            HighlighterTargetArea.EXACT_RANGE,
+                        )
+                        AppExecutorUtil.getAppScheduledExecutorService().schedule(
+                            {
+                                app.invokeLater(
+                                    {
+                                        if (!project.isDisposed && !editor.isDisposed && highlighter.isValid) {
+                                            editor.markupModel.removeHighlighter(highlighter)
+                                        }
+                                    },
+                                    ModalityState.any(),
+                                )
+                            },
+                            HIGHLIGHT_FLASH_MS,
+                            TimeUnit.MILLISECONDS,
+                        )
+                    }
+                }
                 if (uri.isNotEmpty()) {
                     DsRuntimeService.getInstance().clearLastSuggestionIfUri(uri)
                 }

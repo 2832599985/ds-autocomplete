@@ -1,11 +1,13 @@
 package com.dsautocomplete.ui
 
+import com.dsautocomplete.core.model.CompletionLengthMode
 import com.dsautocomplete.settings.DsEditorSupport
 import com.dsautocomplete.settings.DsRuntimeService
 import com.dsautocomplete.settings.DsSettingsService
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Computable
 import com.intellij.openapi.util.Disposer
@@ -16,6 +18,7 @@ import com.intellij.psi.PsiDocumentManager
 import com.intellij.util.Consumer
 import java.awt.Component
 import java.awt.event.MouseEvent
+import java.util.concurrent.CancellationException
 
 /**
  * Status bar widget factory displaying active model, thinking tier, and pause/disabled state.
@@ -89,7 +92,9 @@ class DsStatusBarWidgetFactory : StatusBarWidgetFactory {
             if (activeLang.isNotEmpty() && settings.isLanguageDisabled(activeLang)) {
                 return "DS: $modelLabel (已禁用) · $thinkShort"
             }
-            return "DS: $modelLabel · $thinkShort"
+            val lengthMode = settings.effectiveCompletionLengthMode()
+            val modePart = if (lengthMode != CompletionLengthMode.SMART) " · ${lengthMode.shortLabel}" else ""
+            return "DS: $modelLabel$modePart · $thinkShort"
         }
 
         override fun getTooltipText(): String {
@@ -124,6 +129,10 @@ class DsStatusBarWidgetFactory : StatusBarWidgetFactory {
             if (project.isDisposed) return ""
             val editor = try {
                 FileEditorManager.getInstance(project).selectedTextEditor
+            } catch (e: ProcessCanceledException) {
+                throw e
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Throwable) {
                 null
             } ?: return ""
@@ -136,6 +145,10 @@ class DsStatusBarWidgetFactory : StatusBarWidgetFactory {
                         else PsiDocumentManager.getInstance(project).getCachedPsiFile(editor.document)
                     },
                 )
+            } catch (e: ProcessCanceledException) {
+                throw e
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Throwable) {
                 null
             }

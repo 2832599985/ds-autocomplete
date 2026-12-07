@@ -364,9 +364,9 @@ object PostProcessor {
         }
 
         // 1b. Tail overlap dedup against auto-closed brackets/quotes/semicolons on rest of line
+        val beforeOnLineCur = curLine.substring(0, charIdx)
         val afterOnLineCur = curLine.substring(charIdx)
         if (afterOnLineCur.isNotEmpty()) {
-            val beforeOnLineCur = curLine.substring(0, charIdx)
             if (!CodeLexer.isCommentLine(beforeOnLineCur, langId)) {
                 val mBase = scanLineMetrics(beforeOnLineCur)
                 val maxOverlap = minOf(out.length, afterOnLineCur.length)
@@ -445,6 +445,28 @@ object PostProcessor {
                         if (out.isBlank()) return ""
                     }
                 }
+            }
+        }
+
+        // 1d. Conservative duplicate leading single-space dedup when cursor is preceded by a space
+        if (
+            beforeOnLineCur.trim().isNotEmpty() &&
+            beforeOnLineCur.endsWith(" ") &&
+            '\n' !in out &&
+            out.startsWith(" ") &&
+            !out.startsWith("  ") &&
+            !CodeLexer.isCommentLine(beforeOnLineCur, langId) &&
+            bCtx.prefixEndState?.inBlockComment != true
+        ) {
+            val stripped = out.substring(1)
+            val strippedTrim = stripped.trim()
+            val isEmptyLineComment =
+                strippedTrim == "//" ||
+                    strippedTrim == "#" ||
+                    strippedTrim == "--" ||
+                    strippedTrim == "/*"
+            if (strippedTrim.isNotEmpty() && !stripped[0].isWhitespace() && !isEmptyLineComment) {
+                out = stripped
             }
         }
 

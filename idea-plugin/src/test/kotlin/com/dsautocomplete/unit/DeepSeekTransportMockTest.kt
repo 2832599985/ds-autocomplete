@@ -37,6 +37,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class DeepSeekTransportMockTest {
 
@@ -1052,5 +1053,240 @@ class DeepSeekTransportMockTest {
             pluginXml.contains("<actionPromoter"),
             "plugin.xml must declare <actionPromoter> extension",
         )
+    }
+
+    @Test
+    fun registerCancelHookAbortsStalledStreamImmediatelyAndUnregistersInFinally() {
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        queue.add { ex, _ ->
+            ex.responseHeaders.set("Content-Type", "text/event-stream; charset=utf-8")
+            ex.sendResponseHeaders(200, 0L)
+            ex.responseBody.write(("data: ${sseChunk("partial", "fim")}\n\n").toByteArray(StandardCharsets.UTF_8))
+            ex.responseBody.flush()
+            started.countDown()
+            release.await(4, TimeUnit.SECONDS)
+        }
+        queue.add { ex, _ ->
+            writeSse(ex, listOf("chat_ok"), mode = "chat")
+        }
+        queue.add { ex, _ ->
+            writeSse(ex, listOf("return 1;"), mode = "chat")
+        }
+
+        val transport = DeepSeekTransport()
+        val cfg = TransportConfig(
+            apiBase = "$baseUrl/beta/completions",
+            apiKey = "test-api-key",
+            model = "vendor-ai/deepseek-v4.1-flash",
+        )
+        val pool = Executors.newSingleThreadExecutor()
+        try {
+            val hookRegistered = CountDownLatch(1)
+            val cancelHookRef = AtomicReference<(() -> Unit)?>(null)
+            val hookUnregistered = AtomicBoolean(false)
+
+            val future = pool.submit<String?> {
+                // Keep isCancelled = { false } to prove registerCancelHook aborts without 50ms polling
+                transport.evaluateFIM(
+                    prompt = "p",
+                    suffix = "s",
+                    cfg = cfg,
+                    languageId = "java",
+                    isCancelled = { false },
+                    registerCancelHook = { onCancel ->
+                        cancelHookRef.set(onCancel)
+                        hookRegistered.countDown()
+                        val unregister: () -> Unit = { hookUnregistered.set(true) }
+                        unregister
+                    },
+                )
+            }
+
+            assertTrue(started.await(3, TimeUnit.SECONDS), "Stream should start")
+            assertTrue(hookRegistered.await(3, TimeUnit.SECONDS), "Cancel hook should be registered")
+            assertFalse(hookUnregistered.get(), "Hook must remain registered while stream is active")
+
+            cancelHookRef.get()!!.invoke()
+            val result = future.get(1500, TimeUnit.MILLISECONDS)
+            assertNull(result)
+            assertTrue(hookUnregistered.get(), "Unregister callback must run in finally")
+
+            // Verify requestChat & requestCommentToCode forward registerCancelHook and always unregister
+            val chatUnregistered = AtomicBoolean(false)
+            val chatOut = transport.requestChat(
+                systemMsg = "sys",
+                userMsg = "usr",
+                cfg = cfg,
+                registerCancelHook = { _ -> { chatUnregistered.set(true) } },
+            )
+            assertEquals("chat_ok", chatOut)
+            assertTrue(chatUnregistered.get())
+
+            val c2cUnregistered = AtomicBoolean(false)
+            val c2cOut = transport.requestCommentToCode(
+                doc = DocumentSnapshot("file:///C.java", "C.java", "// return 1\n", "java"),
+                caretOffset = 12,
+                cfg = cfg,
+                registerCancelHook = { _ -> { c2cUnregistered.set(true) } },
+            )
+            assertEquals("return 1;", c2cOut)
+            assertTrue(c2cUnregistered.get())
+        } finally {
+            release.countDown()
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun requestChatOnProgressReportsTtftAndGrowingCharCounts() {
+        queue.add { ex, _ ->
+            writeSse(ex, listOf("hello", " world", "!"), mode = "chat", chunkDelayMs = 15L)
+        }
+        queue.add { ex, _ ->
+            writeSse(ex, listOf("ok", "!"), mode = "chat")
+        }
+
+        val transport = DeepSeekTransport()
+        val cfg = TransportConfig(
+            apiBase = "$baseUrl/v1",
+            apiKey = "test-api-key",
+            model = "vendor-ai/deepseek-v4.1-flash",
+        )
+        val updates = CopyOnWriteArrayList<Pair<Int, Long?>>()
+        val out = transport.requestChat(
+            systemMsg = "sys",
+            userMsg = "usr",
+            cfg = cfg,
+            onProgress = { charsReceived, ttftMs ->
+                updates.add(charsReceived to ttftMs)
+            },
+        )
+        assertEquals("hello world!", out)
+        assertEquals(listOf(5, 11, 12), updates.map { it.first })
+        val firstTtft = updates.first().second
+        assertNotNull(firstTtft)
+        assertTrue(firstTtft!! >= 0L)
+        assertTrue(updates.all { it.second == firstTtft }, "TTFT must stay consistent across deltas in one stream")
+
+        val snap = transport.telemetry.snapshot()
+        assertTrue(snap.hasTtftSample)
+        assertEquals(firstTtft, snap.lastTtftMs)
+
+        // Throwing onProgress callback must not break streaming
+        val resilientOut = transport.requestChat(
+            systemMsg = "sys",
+            userMsg = "usr",
+            cfg = cfg,
+            onProgress = { _, _ -> throw IllegalStateException("callback failure") },
+        )
+        assertEquals("ok!", resilientOut)
+    }
+
+    @Test
+    fun warmUpConnectionDelegatesWithoutThrowingOrBumpingErrors() {
+        queue.add { ex, _ ->
+            sendJson(
+                ex,
+                200,
+                """
+                {
+                  "data": [
+                    {"id": "vendor-ai/deepseek-v4.1-flash", "display_name": "DeepSeek V4.1 Flash", "owned_by": "vendor-ai"}
+                  ]
+                }
+                """.trimIndent(),
+            )
+        }
+        queue.add { ex, _ ->
+            sendJson(ex, 500, """{"error":{"message":"unavailable"}}""")
+        }
+
+        val transport = DeepSeekTransport()
+        val models = transport.warmUpConnection("$baseUrl/beta/completions", "test-api-key")
+        assertEquals(
+            listOf(
+                RemoteModelInfo(
+                    id = "vendor-ai/deepseek-v4.1-flash",
+                    displayName = "DeepSeek V4.1 Flash",
+                    ownedBy = "vendor-ai",
+                ),
+            ),
+            models,
+        )
+        assertEquals("/v1/models", recorded.single().pathAndQuery)
+
+        assertTrue(transport.warmUpConnection("$baseUrl/v1", "test-api-key").isEmpty())
+        assertTrue(transport.warmUpConnection("http://127.0.0.1:1/v1", "test-api-key", timeoutMs = 200).isEmpty())
+        assertTrue(transport.warmUpConnection("://invalid-url", "test-api-key", timeoutMs = 200).isEmpty())
+
+        val snap = transport.telemetry.snapshot()
+        assertEquals(0L, snap.errors)
+        assertEquals(0L, snap.requests)
+    }
+
+    @Test
+    fun supersedePreviousFalsePreservesPriorInFlightFimAndRespectsSupersedeAll() {
+        val started1 = CountDownLatch(1)
+        val release1 = CountDownLatch(1)
+        val started3 = CountDownLatch(1)
+        val release3 = CountDownLatch(1)
+
+        queue.add { ex, _ ->
+            ex.responseHeaders.set("Content-Type", "text/event-stream; charset=utf-8")
+            ex.sendResponseHeaders(200, 0L)
+            val out = ex.responseBody
+            out.write(("data: ${sseChunk("first ", "fim")}\n\n").toByteArray(StandardCharsets.UTF_8))
+            out.flush()
+            started1.countDown()
+            release1.await(4, TimeUnit.SECONDS)
+            out.write(("data: ${sseChunk("done;", "fim")}\n\ndata: [DONE]\n\n").toByteArray(StandardCharsets.UTF_8))
+            out.flush()
+            out.close()
+        }
+        queue.add { ex, _ ->
+            writeSse(ex, listOf("second;"), mode = "fim")
+        }
+        queue.add { ex, _ ->
+            ex.responseHeaders.set("Content-Type", "text/event-stream; charset=utf-8")
+            ex.sendResponseHeaders(200, 0L)
+            ex.responseBody.write(("data: ${sseChunk("third", "fim")}\n\n").toByteArray(StandardCharsets.UTF_8))
+            ex.responseBody.flush()
+            started3.countDown()
+            release3.await(4, TimeUnit.SECONDS)
+        }
+
+        val transport = DeepSeekTransport()
+        val cfg = TransportConfig(
+            apiBase = "$baseUrl/beta/completions",
+            apiKey = "test-api-key",
+            model = "vendor-ai/deepseek-v4.1-flash",
+        )
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            val f1 = pool.submit<String?> {
+                transport.requestFIM("p1", "s", cfg, "java")
+            }
+            assertTrue(started1.await(3, TimeUnit.SECONDS))
+
+            // Non-superseding request completes without cancelling f1
+            val out2 = transport.requestFIM("p2", "s", cfg, "java", supersedePrevious = false)
+            assertEquals("second;", out2)
+
+            release1.countDown()
+            assertEquals("first done;", f1.get(3, TimeUnit.SECONDS))
+
+            // Non-superseding handles remain tracked for supersedeAll()
+            val f3 = pool.submit<String?> {
+                transport.requestFIM("p3", "s", cfg, "java", supersedePrevious = false)
+            }
+            assertTrue(started3.await(3, TimeUnit.SECONDS))
+            transport.supersedeAll()
+            assertNull(f3.get(3, TimeUnit.SECONDS))
+        } finally {
+            release1.countDown()
+            release3.countDown()
+            pool.shutdownNow()
+        }
     }
 }

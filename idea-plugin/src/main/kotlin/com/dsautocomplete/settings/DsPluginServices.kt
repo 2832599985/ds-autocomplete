@@ -1,8 +1,11 @@
 package com.dsautocomplete.settings
 
+import com.dsautocomplete.core.cache.InFlightCompletionCoalescer
 import com.dsautocomplete.core.cache.PrefixSlidingCache
 import com.dsautocomplete.core.cache.RecentEditsTracker
+import com.dsautocomplete.core.context.JavaPsiContextExtractor
 import com.dsautocomplete.core.model.DsConstants
+import com.dsautocomplete.core.model.NeighborFileSnapshot
 import com.dsautocomplete.core.telemetry.DsTelemetry
 import com.dsautocomplete.core.transport.DeepSeekTransport
 import com.dsautocomplete.core.transport.RemoteModelInfo
@@ -58,11 +61,148 @@ class DsRuntimeService : Disposable {
         val text: String,
     )
 
+    private data class CachedNeighborDoc(
+        val modStamp: Long,
+        val snapshot: NeighborFileSnapshot,
+    )
+
+    private data class PsiCacheKey(
+        val uri: String,
+        val modStamp: Long,
+        val caretOffset: Int,
+        val psiModCount: Long,
+    )
+
+    /**
+     * Thread-safe bounded LRU cache for neighbor editor tab snapshots keyed by URI and document
+     * modification stamp, avoiding redundant full-document text copies on unmodified tabs.
+     */
+    private class NeighborDocCache(
+        private val maxEntries: Int = 24,
+    ) {
+        private val lock = Any()
+        private val entries = object : LinkedHashMap<String, CachedNeighborDoc>(maxEntries + 1, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedNeighborDoc>?): Boolean =
+                size > maxEntries
+        }
+
+        fun getOrCreate(
+            uri: String,
+            fileName: String,
+            languageId: String,
+            modStamp: Long,
+            textProvider: () -> String,
+        ): NeighborFileSnapshot {
+            if (uri.isEmpty()) {
+                return NeighborFileSnapshot(uri = uri, fileName = fileName, languageId = languageId, text = textProvider())
+            }
+            synchronized(lock) {
+                val cached = entries[uri]
+                if (cached != null &&
+                    cached.modStamp == modStamp &&
+                    cached.snapshot.fileName == fileName &&
+                    cached.snapshot.languageId == languageId
+                ) {
+                    return cached.snapshot
+                }
+            }
+            val created = NeighborFileSnapshot(
+                uri = uri,
+                fileName = fileName,
+                languageId = languageId,
+                text = textProvider(),
+            )
+            synchronized(lock) {
+                val existing = entries[uri]
+                if (existing != null &&
+                    existing.modStamp == modStamp &&
+                    existing.snapshot.fileName == fileName &&
+                    existing.snapshot.languageId == languageId
+                ) {
+                    return existing.snapshot
+                }
+                entries[uri] = CachedNeighborDoc(modStamp = modStamp, snapshot = created)
+                return created
+            }
+        }
+
+        fun clear() {
+            synchronized(lock) {
+                entries.clear()
+            }
+        }
+    }
+
+    /**
+     * Thread-safe bounded LRU cache for extracted Java PSI context keyed by
+     * `(uri, modificationStamp, caretOffset, psiModCount)`.
+     */
+    private class JavaPsiContextCache(
+        private val maxEntries: Int = 16,
+    ) {
+        private val lock = Any()
+        private val entries = object : LinkedHashMap<PsiCacheKey, JavaPsiContextExtractor.JavaPsiContext>(
+            maxEntries + 1,
+            0.75f,
+            true,
+        ) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<PsiCacheKey, JavaPsiContextExtractor.JavaPsiContext>?,
+            ): Boolean = size > maxEntries
+        }
+
+        fun get(
+            uri: String,
+            modStamp: Long,
+            caretOffset: Int,
+            psiModCount: Long,
+        ): JavaPsiContextExtractor.JavaPsiContext? {
+            if (uri.isEmpty()) return null
+            val key = PsiCacheKey(
+                uri = uri,
+                modStamp = modStamp,
+                caretOffset = caretOffset,
+                psiModCount = psiModCount,
+            )
+            synchronized(lock) {
+                return entries[key]
+            }
+        }
+
+        fun put(
+            uri: String,
+            modStamp: Long,
+            caretOffset: Int,
+            psiModCount: Long,
+            ctx: JavaPsiContextExtractor.JavaPsiContext,
+        ) {
+            if (uri.isEmpty()) return
+            val key = PsiCacheKey(
+                uri = uri,
+                modStamp = modStamp,
+                caretOffset = caretOffset,
+                psiModCount = psiModCount,
+            )
+            synchronized(lock) {
+                entries[key] = ctx
+            }
+        }
+
+        fun clear() {
+            synchronized(lock) {
+                entries.clear()
+            }
+        }
+    }
+
     val telemetry: DsTelemetry = DsTelemetry()
     val transport: DeepSeekTransport = DeepSeekTransport(telemetry)
     val cache: PrefixSlidingCache = PrefixSlidingCache()
+    val coalescer: InFlightCompletionCoalescer = InFlightCompletionCoalescer()
     val recentEdits: RecentEditsTracker = RecentEditsTracker()
 
+    private val neighborDocCache = NeighborDocCache(maxEntries = 24)
+    private val javaPsiContextCache = JavaPsiContextCache(maxEntries = 16)
     private val remoteModelsState = AtomicReference<Pair<String, List<RemoteModelInfo>>?>(null)
     private val activeTransformingUris = ConcurrentHashMap<String, AtomicInteger>()
     private val lastKeystrokeAtMs = AtomicLong(0L)
@@ -162,6 +302,119 @@ class DsRuntimeService : Disposable {
         return clearer
     }
 
+    fun getOrCreateNeighborSnapshot(
+        uri: String,
+        fileName: String,
+        languageId: String,
+        modStamp: Long,
+        textProvider: () -> String,
+    ): NeighborFileSnapshot = neighborDocCache.getOrCreate(
+        uri = uri,
+        fileName = fileName,
+        languageId = languageId,
+        modStamp = modStamp,
+        textProvider = textProvider,
+    )
+
+    fun getCachedPsiContext(
+        uri: String,
+        modStamp: Long,
+        caretOffset: Int,
+        psiModCount: Long,
+    ): JavaPsiContextExtractor.JavaPsiContext? =
+        javaPsiContextCache.get(uri, modStamp, caretOffset, psiModCount)
+
+    fun putCachedPsiContext(
+        uri: String,
+        modStamp: Long,
+        caretOffset: Int,
+        psiModCount: Long,
+        ctx: JavaPsiContextExtractor.JavaPsiContext,
+    ) {
+        javaPsiContextCache.put(uri, modStamp, caretOffset, psiModCount, ctx)
+    }
+
+    fun clearPsiContextCache() {
+        javaPsiContextCache.clear()
+    }
+
+    /**
+     * Schedules a transient status update after [delayMs], returning an idempotent cancellation
+     * callback. If cancelled before [delayMs] elapses, no status bar update or listener notification
+     * occurs, eliminating status bar flicker on fast completions.
+     */
+    fun showDelayedTransientStatus(
+        text: String,
+        delayMs: Long = 280L,
+        autoClearMs: Long = 0L,
+    ): () -> Unit {
+        if (delayMs <= 0L) {
+            return showTransientStatus(text, autoClearMs)
+        }
+        val gen = transientGeneration.incrementAndGet()
+        val cleared = AtomicBoolean(false)
+        val activeClearer = AtomicReference<(() -> Unit)?>(null)
+        val scheduledFuture = try {
+            AppExecutorUtil.getAppScheduledExecutorService().schedule(
+                {
+                    if (cleared.get() || transientGeneration.get() != gen) return@schedule
+                    val state = TransientState(gen, text)
+                    if (cleared.get() || transientGeneration.get() != gen) return@schedule
+                    transientStatus.set(state)
+                    notifyStatusChanged()
+                    val clearFn: () -> Unit = {
+                        if (transientStatus.compareAndSet(state, null)) {
+                            notifyStatusChanged()
+                        }
+                    }
+                    activeClearer.set(clearFn)
+                    if (cleared.get()) {
+                        clearFn()
+                    } else if (autoClearMs > 0L) {
+                        try {
+                            AppExecutorUtil.getAppScheduledExecutorService().schedule(
+                                clearFn,
+                                autoClearMs,
+                                TimeUnit.MILLISECONDS,
+                            )
+                        } catch (_: Throwable) {
+                        }
+                    }
+                },
+                delayMs,
+                TimeUnit.MILLISECONDS,
+            )
+        } catch (_: Throwable) {
+            null
+        }
+        return {
+            if (cleared.compareAndSet(false, true)) {
+                scheduledFuture?.cancel(false)
+                activeClearer.get()?.invoke()
+            }
+        }
+    }
+
+    /**
+     * Asynchronously warms the HTTP connection pool against [apiBase] and pre-populates remote
+     * models if none are cached for that endpoint yet.
+     */
+    fun warmUpTransportAsync(apiBase: String, apiKey: String) {
+        val trimmedKey = apiKey.trim()
+        if (trimmedKey.isEmpty()) return
+        val normBase = apiBase.trim().ifEmpty { DsConstants.DEFAULT_FIM_URL }
+        try {
+            AppExecutorUtil.getAppExecutorService().execute {
+                val models = transport.warmUpConnection(normBase, trimmedKey, timeoutMs = 3000)
+                if (models.isNotEmpty() && getRemoteModelsForBase(normBase).isEmpty()) {
+                    setRemoteModels(normBase, models)
+                    notifyStatusChanged()
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     fun clearTransientStatus() {
         transientGeneration.incrementAndGet()
         if (transientStatus.getAndSet(null) != null) {
@@ -184,8 +437,11 @@ class DsRuntimeService : Disposable {
     }
 
     override fun dispose() {
+        coalescer.cancelAll()
         transport.supersedeAll()
         cache.clear()
+        neighborDocCache.clear()
+        javaPsiContextCache.clear()
         remoteModelsState.set(null)
         statusListeners.clear()
         activeTransformingUris.clear()

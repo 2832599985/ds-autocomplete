@@ -4,7 +4,19 @@ import com.dsautocomplete.core.model.DsConstants
 import com.dsautocomplete.core.model.RecentEdit
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToLong
+
+data class FastCacheHit(
+    val text: String,
+    val isExactLine: Boolean,
+)
 
 class PrefixSlidingCache(
     private val maxEntries: Int = 120,
@@ -84,46 +96,87 @@ class PrefixSlidingCache(
         }
     }
 
+    fun getFastHit(
+        model: String,
+        uri: String,
+        line: Int,
+        linePrefix: String,
+        suffixHead: String,
+    ): FastCacheHit? = synchronized(lock) {
+        findFastHitLocked(
+            model = model,
+            uri = uri,
+            line = line,
+            linePrefix = linePrefix,
+            suffixHead = suffixHead,
+            allowExactLine = true,
+        )
+    }
+
     fun getSliding(
         model: String,
         uri: String,
         line: Int,
         linePrefix: String,
         suffixHead: String,
-    ): String? {
-        synchronized(lock) {
-            if (entries.isEmpty()) return null
-            val now = nowProvider()
-            val snapshot = entries.entries.toList()
-            for (i in snapshot.lastIndex downTo 0) {
-                val (key, entry) = snapshot[i]
-                if (now - entry.timeMs > ttlMs) {
-                    entries.remove(key)
-                    continue
-                }
-                if (
-                    entry.model != model ||
-                    entry.uri != uri ||
-                    entry.line != line ||
-                    entry.suffixHead != suffixHead
-                ) {
-                    continue
-                }
-                if (linePrefix.length <= entry.linePrefix.length || !linePrefix.startsWith(entry.linePrefix)) {
-                    continue
-                }
-                val typedExtra = linePrefix.substring(entry.linePrefix.length)
-                if (typedExtra.isEmpty() || typedExtra.length > 40) continue
-                if (!entry.text.startsWith(typedExtra)) continue
-                val remainder = entry.text.substring(typedExtra.length)
-                if (remainder.isBlank()) continue
+    ): String? = synchronized(lock) {
+        findFastHitLocked(
+            model = model,
+            uri = uri,
+            line = line,
+            linePrefix = linePrefix,
+            suffixHead = suffixHead,
+            allowExactLine = false,
+        )?.text
+    }
 
+    private fun findFastHitLocked(
+        model: String,
+        uri: String,
+        line: Int,
+        linePrefix: String,
+        suffixHead: String,
+        allowExactLine: Boolean,
+    ): FastCacheHit? {
+        if (entries.isEmpty()) return null
+        val now = nowProvider()
+        val snapshot = entries.entries.toList()
+        for (i in snapshot.lastIndex downTo 0) {
+            val (key, entry) = snapshot[i]
+            if (now - entry.timeMs > ttlMs) {
                 entries.remove(key)
-                entries[key] = entry
-                return remainder
+                continue
             }
-            return null
+            if (
+                entry.model != model ||
+                entry.uri != uri ||
+                entry.line != line ||
+                entry.suffixHead != suffixHead
+            ) {
+                continue
+            }
+            if (allowExactLine && entry.linePrefix == linePrefix) {
+                if (entry.text.isNotBlank()) {
+                    entries.remove(key)
+                    entries[key] = entry
+                    return FastCacheHit(text = entry.text, isExactLine = true)
+                }
+                continue
+            }
+            if (linePrefix.length <= entry.linePrefix.length || !linePrefix.startsWith(entry.linePrefix)) {
+                continue
+            }
+            val typedExtra = linePrefix.substring(entry.linePrefix.length)
+            if (typedExtra.isEmpty() || typedExtra.length > 40) continue
+            if (!entry.text.startsWith(typedExtra)) continue
+            val remainder = entry.text.substring(typedExtra.length)
+            if (remainder.isBlank()) continue
+
+            entries.remove(key)
+            entries[key] = entry
+            return FastCacheHit(text = remainder, isExactLine = false)
         }
+        return null
     }
 
     fun clear() {
@@ -133,8 +186,266 @@ class PrefixSlidingCache(
     }
 }
 
+class InFlightCompletionCoalescer(
+    private val orphanGraceMs: Long = 350L,
+    private val scheduler: ScheduledExecutorService = defaultScheduler,
+) {
+    data class AdoptedInFlight(
+        val typedExtra: String,
+        val future: CompletableFuture<String?>,
+        val detach: () -> Unit,
+    )
+
+    inner class InFlightRegistration internal constructor(
+        private val slot: ActiveSlot,
+    ) {
+        fun complete(result: String?) {
+            var futureToComplete: CompletableFuture<String?>? = null
+            synchronized(lock) {
+                if (slot.completed) return
+                slot.completed = true
+                slot.graceToken++
+                slot.graceFuture?.cancel(false)
+                slot.graceFuture = null
+                if (activeSlot?.id == slot.id) {
+                    activeSlot = null
+                }
+                futureToComplete = slot.future
+            }
+            futureToComplete?.complete(result)
+        }
+
+        fun markCallerCancelled() {
+            var postAction: (() -> Unit)? = null
+            synchronized(lock) {
+                if (slot.completed || slot.callerCancelled) return
+                slot.callerCancelled = true
+                if (slot.waiters == 0) {
+                    postAction = scheduleOrCancelOrphanLocked(slot)
+                }
+            }
+            postAction?.invoke()
+        }
+    }
+
+    internal class ActiveSlot(
+        val id: Long,
+        val model: String,
+        val uri: String,
+        val line: Int,
+        val linePrefix: String,
+        val suffixHead: String,
+        val future: CompletableFuture<String?>,
+        val cancelRequest: () -> Unit,
+        var waiters: Int = 0,
+        var callerCancelled: Boolean = false,
+        var completed: Boolean = false,
+        var graceFuture: ScheduledFuture<*>? = null,
+        var graceToken: Long = 0L,
+    )
+
+    private val lock = Any()
+    private val nextId = AtomicLong(0L)
+    private var activeSlot: ActiveSlot? = null
+
+    fun hasCompatibleInFlight(
+        model: String,
+        uri: String,
+        line: Int,
+        linePrefix: String,
+        suffixHead: String,
+    ): Boolean = synchronized(lock) {
+        isCompatibleLocked(activeSlot, model, uri, line, linePrefix, suffixHead)
+    }
+
+    fun tryAdopt(
+        model: String,
+        uri: String,
+        line: Int,
+        linePrefix: String,
+        suffixHead: String,
+    ): AdoptedInFlight? = synchronized(lock) {
+        val slot = activeSlot ?: return null
+        if (!isCompatibleLocked(slot, model, uri, line, linePrefix, suffixHead)) {
+            return null
+        }
+        slot.graceToken++
+        slot.graceFuture?.cancel(false)
+        slot.graceFuture = null
+        slot.waiters++
+        val typedExtra = linePrefix.substring(slot.linePrefix.length)
+        val detached = AtomicBoolean(false)
+        val detach: () -> Unit = {
+            if (detached.compareAndSet(false, true)) {
+                var postAction: (() -> Unit)? = null
+                synchronized(lock) {
+                    if (slot.waiters > 0) {
+                        slot.waiters--
+                    }
+                    if (!slot.completed && slot.callerCancelled && slot.waiters == 0) {
+                        postAction = scheduleOrCancelOrphanLocked(slot)
+                    }
+                }
+                postAction?.invoke()
+            }
+        }
+        AdoptedInFlight(
+            typedExtra = typedExtra,
+            future = slot.future,
+            detach = detach,
+        )
+    }
+
+    fun register(
+        model: String,
+        uri: String,
+        line: Int,
+        linePrefix: String,
+        suffixHead: String,
+        cancelRequest: () -> Unit,
+    ): InFlightRegistration {
+        val newSlot = ActiveSlot(
+            id = nextId.incrementAndGet(),
+            model = model,
+            uri = uri,
+            line = line,
+            linePrefix = linePrefix,
+            suffixHead = suffixHead,
+            future = CompletableFuture<String?>(),
+            cancelRequest = cancelRequest,
+        )
+        var postAction: (() -> Unit)? = null
+        synchronized(lock) {
+            val prev = activeSlot
+            if (prev != null) {
+                postAction = terminateSlotLocked(prev)
+            }
+            activeSlot = newSlot
+        }
+        postAction?.invoke()
+        return InFlightRegistration(newSlot)
+    }
+
+    fun supersedeIfIncompatible(
+        model: String,
+        uri: String,
+        line: Int,
+        linePrefix: String,
+        suffixHead: String,
+    ) {
+        var postAction: (() -> Unit)? = null
+        synchronized(lock) {
+            val slot = activeSlot ?: return
+            if (!isCompatibleLocked(slot, model, uri, line, linePrefix, suffixHead)) {
+                postAction = terminateSlotLocked(slot)
+            }
+        }
+        postAction?.invoke()
+    }
+
+    fun cancelAll() {
+        var postAction: (() -> Unit)? = null
+        synchronized(lock) {
+            val slot = activeSlot ?: return
+            postAction = terminateSlotLocked(slot)
+        }
+        postAction?.invoke()
+    }
+
+    private fun isCompatibleLocked(
+        slot: ActiveSlot?,
+        model: String,
+        uri: String,
+        line: Int,
+        linePrefix: String,
+        suffixHead: String,
+    ): Boolean {
+        if (slot == null || slot.completed || slot.future.isDone) return false
+        if (slot.model != model || slot.uri != uri || slot.line != line || slot.suffixHead != suffixHead) {
+            return false
+        }
+        if (!linePrefix.startsWith(slot.linePrefix)) return false
+        return (linePrefix.length - slot.linePrefix.length) in 0..MAX_COALESCE_TYPED_CHARS
+    }
+
+    private fun scheduleOrCancelOrphanLocked(slot: ActiveSlot): (() -> Unit)? {
+        if (orphanGraceMs <= 0L) {
+            return terminateSlotLocked(slot)
+        }
+        slot.graceToken++
+        val token = slot.graceToken
+        slot.graceFuture?.cancel(false)
+        val scheduled = try {
+            scheduler.schedule(
+                { onGraceTimeout(slot, token) },
+                orphanGraceMs,
+                TimeUnit.MILLISECONDS,
+            )
+        } catch (_: Throwable) {
+            null
+        }
+        if (scheduled == null) {
+            return terminateSlotLocked(slot)
+        }
+        if (!slot.completed) {
+            slot.graceFuture = scheduled
+        } else {
+            scheduled.cancel(false)
+        }
+        return null
+    }
+
+    private fun onGraceTimeout(slot: ActiveSlot, token: Long) {
+        var postAction: (() -> Unit)? = null
+        synchronized(lock) {
+            if (!slot.completed &&
+                slot.callerCancelled &&
+                slot.waiters == 0 &&
+                slot.graceToken == token
+            ) {
+                postAction = terminateSlotLocked(slot)
+            }
+        }
+        postAction?.invoke()
+    }
+
+    private fun terminateSlotLocked(slot: ActiveSlot): (() -> Unit)? {
+        slot.graceToken++
+        slot.graceFuture?.cancel(false)
+        slot.graceFuture = null
+        if (activeSlot?.id == slot.id) {
+            activeSlot = null
+        }
+        if (slot.completed) {
+            return null
+        }
+        slot.completed = true
+        return {
+            if (!slot.future.isDone) {
+                slot.future.complete(null)
+            }
+            try {
+                slot.cancelRequest()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    companion object {
+        private const val MAX_COALESCE_TYPED_CHARS = 24
+
+        private val defaultScheduler: ScheduledExecutorService by lazy {
+            Executors.newSingleThreadScheduledExecutor { r ->
+                Thread(r, "ds-inflight-coalescer").apply {
+                    isDaemon = true
+                }
+            }
+        }
+    }
+}
+
 object AdaptiveDebounce {
-    private val RE_FAST_PUNCT_BEFORE = Regex("[{(:;.,>]\\s*\\z")
+    private val RE_FAST_PUNCT_BEFORE = Regex("[{(:;.,>=]\\s*\\z")
 
     fun computeDelayMs(
         baseMs: Long,

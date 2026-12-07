@@ -33,6 +33,13 @@ class DsEditorActivityStartup : ProjectActivity {
         val runtime = DsRuntimeService.getInstance()
         DsCredentialStore.warmUpAsync {
             runtime.notifyStatusChanged()
+            val settings = DsSettingsService.getInstanceOrNull()?.state
+            if (settings != null && settings.enabled) {
+                val apiKey = DsCredentialStore.resolveApiKeySafe(settings.apiKeyFallback.orEmpty())
+                if (apiKey.isNotEmpty()) {
+                    runtime.warmUpTransportAsync(settings.effectiveApiBase(), apiKey)
+                }
+            }
         }
 
         if (listenerInstalled.compareAndSet(false, true)) {
@@ -67,13 +74,28 @@ class DsEditorActivityStartup : ProjectActivity {
                                 val lookupProject = event.lookup.project
                                 ApplicationManager.getApplication()?.invokeLater {
                                     if (lookupProject.isDisposed || editor.isDisposed) return@invokeLater
-                                    val conflict = runReadActionBlocking {
-                                        DsIdeCompletionConflictDetector.isIdeLookupOrTemplateActive(editor)
+                                    val skipPostLookup = runReadActionBlocking {
+                                        if (editor.isDisposed || editor.isViewer || !editor.document.isWritable) {
+                                            return@runReadActionBlocking true
+                                        }
+                                        if (DsIdeCompletionConflictDetector.isIdeLookupOrTemplateActive(editor)) {
+                                            return@runReadActionBlocking true
+                                        }
+                                        val doc = editor.document
+                                        val chars = doc.charsSequence
+                                        val offset = editor.caretModel.offset.coerceIn(0, chars.length)
+                                        val line = if (doc.lineCount > 0) doc.getLineNumber(offset) else 0
+                                        val lineStart = if (doc.lineCount > 0) doc.getLineStartOffset(line) else 0
+                                        val lineEnd = if (doc.lineCount > 0) doc.getLineEndOffset(line) else chars.length
+                                        val afterCaretBlank = chars.subSequence(offset, lineEnd).isBlank()
+                                        val beforeCaret = chars.subSequence(lineStart, offset).toString().trimEnd()
+                                        afterCaretBlank && (beforeCaret.endsWith(";") || beforeCaret.endsWith("}"))
                                     }
-                                    if (conflict) {
+                                    if (skipPostLookup) {
                                         return@invokeLater
                                     }
                                     val topEditor = InjectedLanguageEditorUtil.getTopLevelEditor(editor)
+                                    if (topEditor.isDisposed) return@invokeLater
                                     val targetEditor = if (InlineCompletion.getHandlerOrNull(topEditor) != null) {
                                         topEditor
                                     } else {
@@ -105,14 +127,18 @@ class DsEditorActivityStartup : ProjectActivity {
                 return
             }
 
-            if (!event.isWholeTextReplaced && uri.isNotEmpty() && event.newLength > 0) {
-                val safeOffset = event.offset.coerceIn(0, document.textLength)
-                val line = if (document.lineCount > 0) document.getLineNumber(safeOffset) else 0
-                runtime.recentEdits.recordEdit(uri, line, event.newFragment.toString())
+            val insertedRaw = event.newFragment.toString()
+            if (insertedRaw.isEmpty()) {
+                return
             }
 
-            val insertedRaw = event.newFragment.toString()
-            if (insertedRaw.isNotEmpty() && uri.isNotEmpty()) {
+            if (!event.isWholeTextReplaced && uri.isNotEmpty()) {
+                val safeOffset = event.offset.coerceIn(0, document.textLength)
+                val line = if (document.lineCount > 0) document.getLineNumber(safeOffset) else 0
+                runtime.recentEdits.recordEdit(uri, line, insertedRaw)
+            }
+
+            if (uri.isNotEmpty()) {
                 val normalized = PostProcessor.normalizeForIdeaDocument(insertedRaw)
                 if (runtime.markPendingAccepted(uri, expectedText = normalized, expectedOffset = event.offset)) {
                     runtime.telemetry.bumpAccepted()

@@ -24,7 +24,7 @@ class DsSettingsState : BaseState() {
     var completionLengthMode by string("smart")
     var maxTokens by property(96)
     var temperature by property(0.0f)
-    var debounceMs by property(200)
+    var debounceMs by property(150)
     var requestTimeoutMs by property(20000)
     var multiLine by property(true)
     var commentToCode by property(true)

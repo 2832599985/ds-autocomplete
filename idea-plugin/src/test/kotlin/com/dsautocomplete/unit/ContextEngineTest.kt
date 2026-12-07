@@ -766,4 +766,90 @@ class ContextEngineTest {
         assertTrue(outline.contains("class Svc"), outline)
         assertTrue(outline.contains("run()"), outline)
     }
+
+    @Test
+    fun buildFimNeighborSummaryCacheHitMiddleEditInvalidationAndEmptyCaching() {
+        val (doc, caret) = docWithCaret(
+            """
+            package com.acme.neighbor;
+
+            public class MainCaller {
+                public void call() {
+                    §
+                }
+            }
+            """.trimIndent(),
+            "java",
+            "MainCaller.java",
+            "file:///workspace/cache/MainCaller.java",
+        )
+
+        val head = "package com.acme.neighbor;\n\npublic class NeighborCacheTarget {\n    // " + "h".repeat(120) + "\n"
+        val tail = "    // " + "t".repeat(140) + "\n}\n"
+        val middleAlpha = "    public String middleMethodAlpha(int count) { return \"a\"; }\n"
+        val middleBravo = "    public String middleMethodBravo(int count) { return \"a\"; }\n"
+
+        val initialText = head + middleAlpha + tail
+        val editedText = head + middleBravo + tail
+        assertEquals(initialText.length, editedText.length)
+        assertEquals(initialText.take(128), editedText.take(128))
+        assertEquals(initialText.takeLast(128), editedText.takeLast(128))
+
+        val neighborV1 = NeighborFileSnapshot(
+            uri = "file:///workspace/cache/NeighborCacheTarget.java",
+            fileName = "NeighborCacheTarget.java",
+            languageId = "java",
+            text = initialText,
+        )
+        val neighborV1Copy = neighborV1.copy(text = String(initialText.toCharArray()))
+
+        val first = PolyglotContextEngine.buildFIM(doc, caret, neighbors = listOf(neighborV1))
+        val second = PolyglotContextEngine.buildFIM(doc, caret, neighbors = listOf(neighborV1Copy))
+        assertEquals(first.prompt, second.prompt)
+        assertTrue(first.prompt.contains("// 相关文件: NeighborCacheTarget.java:"), first.prompt)
+        assertTrue(first.prompt.contains("String middleMethodAlpha(int count)"), first.prompt)
+
+        val v1Key = PolyglotContextEngine.neighborCacheKey(neighborV1, "java")
+        synchronized(PolyglotContextEngine.neighborSummaryCache) {
+            assertTrue(PolyglotContextEngine.neighborSummaryCache.containsKey(v1Key))
+        }
+
+        val neighborV2 = neighborV1.copy(text = editedText)
+        val afterEdit = PolyglotContextEngine.buildFIM(doc, caret, neighbors = listOf(neighborV2))
+        assertTrue(afterEdit.prompt.contains("String middleMethodBravo(int count)"), afterEdit.prompt)
+        assertFalse(afterEdit.prompt.contains("middleMethodAlpha"), afterEdit.prompt)
+
+        // Empty summary must also be cached accurately without polluting neighbor output
+        val emptyNeighbor = NeighborFileSnapshot(
+            uri = "file:///workspace/cache/CommentsOnly.java",
+            fileName = "CommentsOnly.java",
+            languageId = "java",
+            text = "// no declarations here\n// just comments\n",
+        )
+        val withEmpty1 = PolyglotContextEngine.buildFIM(doc, caret, neighbors = listOf(emptyNeighbor))
+        val withEmpty2 = PolyglotContextEngine.buildFIM(doc, caret, neighbors = listOf(emptyNeighbor))
+        assertEquals(withEmpty1.prompt, withEmpty2.prompt)
+        assertFalse(withEmpty1.prompt.contains("CommentsOnly.java"))
+        val emptyKey = PolyglotContextEngine.neighborCacheKey(emptyNeighbor, "java")
+        synchronized(PolyglotContextEngine.neighborSummaryCache) {
+            assertEquals("", PolyglotContextEngine.neighborSummaryCache[emptyKey])
+        }
+
+        // Verify LRU bound stays <= 64
+        for (i in 0 until 72) {
+            val extra = NeighborFileSnapshot(
+                uri = "file:///workspace/cache/Lru$i.java",
+                fileName = "Lru$i.java",
+                languageId = "java",
+                text = "public class Lru$i {}",
+            )
+            PolyglotContextEngine.extractSingleNeighborSummary(extra, "java")
+        }
+        synchronized(PolyglotContextEngine.neighborSummaryCache) {
+            assertTrue(
+                PolyglotContextEngine.neighborSummaryCache.size <= 64,
+                "Expected neighborSummaryCache size <= 64, got ${PolyglotContextEngine.neighborSummaryCache.size}",
+            )
+        }
+    }
 }

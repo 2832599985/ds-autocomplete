@@ -15,6 +15,7 @@ import com.intellij.openapi.util.UserDataHolder
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.pom.java.LanguageLevel
 import com.intellij.psi.FileViewProvider
+import com.intellij.psi.JavaTokenType
 import com.intellij.psi.PsiAnnotation
 import com.intellij.psi.PsiAnonymousClass
 import com.intellij.psi.PsiClass
@@ -25,20 +26,30 @@ import com.intellij.psi.PsiDisjunctionType
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiElementVisitor
 import com.intellij.psi.PsiEnumConstant
+import com.intellij.psi.PsiErrorElement
+import com.intellij.psi.PsiExpressionList
+import com.intellij.psi.PsiExpressionStatement
 import com.intellij.psi.PsiField
 import com.intellij.psi.PsiFile
+import com.intellij.psi.PsiIdentifier
 import com.intellij.psi.PsiJavaCodeReferenceElement
 import com.intellij.psi.PsiJavaFile
+import com.intellij.psi.PsiJavaToken
+import com.intellij.psi.PsiLiteralExpression
 import com.intellij.psi.PsiLocalVariable
 import com.intellij.psi.PsiManager
 import com.intellij.psi.PsiMethod
+import com.intellij.psi.PsiMethodCallExpression
 import com.intellij.psi.PsiModifier
 import com.intellij.psi.PsiParameter
 import com.intellij.psi.PsiParameterList
+import com.intellij.psi.PsiParenthesizedExpression
 import com.intellij.psi.PsiRecordComponent
+import com.intellij.psi.PsiReferenceExpression
 import com.intellij.psi.PsiSubstitutor
 import com.intellij.psi.PsiTreeChangeListener
 import com.intellij.psi.PsiType
+import com.intellij.psi.PsiWhiteSpace
 import com.intellij.psi.PsiWildcardType
 import com.intellij.psi.search.GlobalSearchScope
 import com.intellij.psi.util.CachedValue
@@ -231,6 +242,7 @@ class JavaPsiContextExtractorTest {
         }.toTypedArray()
         val plState = NodeState("ParamList($name)")
         plState.handlers["getParameters"] = { paramProxies }
+        plState.handlers["getParametersCount"] = { paramProxies.size }
         val paramList = makeProxy<PsiParameterList>(plState)
 
         st.handlers["getName"] = { name }
@@ -252,6 +264,7 @@ class JavaPsiContextExtractorTest {
         fields: List<PsiField> = emptyList(),
         methods: List<PsiMethod> = emptyList(),
         ctors: List<PsiMethod> = emptyList(),
+        supers: List<PsiClass> = emptyList(),
     ): Pair<NodeState, PsiClass> {
         val st = NodeState("Class($name)")
         st.handlers["getName"] = { name }
@@ -263,6 +276,7 @@ class JavaPsiContextExtractorTest {
         st.handlers["getFields"] = { fields.toTypedArray() }
         st.handlers["getMethods"] = { methods.toTypedArray() }
         st.handlers["getConstructors"] = { ctors.toTypedArray() }
+        st.handlers["getSupers"] = { supers.toTypedArray() }
         st.handlers["getRecordComponents"] = { emptyArray<PsiRecordComponent>() }
         return st to makeProxy(st)
     }
@@ -436,5 +450,287 @@ class JavaPsiContextExtractorTest {
         } finally {
             Disposer.dispose(disp)
         }
+    }
+
+    @Test
+    fun receiverExpressionTypeTakesFirstSlotAcrossDotChainAndPartialRefEvenWithFourParams() {
+        val (_, orderIdMethod) = mockMethod("orderId", simpleType("java.lang.String", "String"))
+        val (_, orderCls) = mockClass(name = "Order", qualifiedName = "com.acme.Order", methods = listOf(orderIdMethod))
+        val orderType = simpleType("com.acme.Order", "Order", resolved = orderCls)
+        val optionalOrderType = simpleType(
+            canonical = "java.util.Optional<com.acme.Order>",
+            presentable = "Optional<Order>",
+            resolved = null,
+            typeParams = arrayOf(orderType),
+        )
+
+        val params = (1..4).map { idx ->
+            val (_, m) = mockMethod("tag$idx", simpleType("java.lang.String", "String"))
+            val (_, pCls) = mockClass(name = "ParamType$idx", qualifiedName = "com.acme.ParamType$idx", methods = listOf(m))
+            "p$idx" to simpleType("com.acme.ParamType$idx", "ParamType$idx", resolved = pCls)
+        }
+
+        fun runWithLeaf(buildBody: (NodeState, PsiCodeBlock) -> PsiElement): String {
+            val bodyState = NodeState("Body")
+            val body = makeProxy<PsiCodeBlock>(bodyState)
+            val leaf = buildBody(bodyState, body)
+            val (methodState, method) = mockMethod(
+                name = "handle",
+                retType = simpleType("void", "void"),
+                params = params,
+                body = body,
+            )
+            val (clsState, cls) = mockClass(name = "Handler", methods = listOf(method))
+            val fileState = NodeState("File(Handler.java)")
+            fileState.handlers["getTextLength"] = { 300 }
+            fileState.handlers["findElementAt"] = { leaf }
+            fileState.handlers["getClasses"] = { arrayOf(cls) }
+            val psiFile = makeProxy<PsiJavaFile>(fileState)
+
+            linkChild(fileState, psiFile, clsState, cls)
+            linkChild(clsState, cls, methodState, method)
+            linkChild(methodState, method, bodyState, body)
+            return JavaPsiContextExtractor.extract(psiFile, 150).relatedTypesLine
+        }
+
+        // 1. Partial member access `order.getI<caret>` via PsiIdentifier inside PsiReferenceExpression
+        val partialRelated = runWithLeaf { bodyState, body ->
+            val qualState = NodeState("Qual(order)")
+            qualState.handlers["getType"] = { orderType }
+            val qualExpr = makeProxy<PsiReferenceExpression>(qualState)
+
+            val refState = NodeState("Ref(order.getI)")
+            refState.handlers["getQualifierExpression"] = { qualExpr }
+            val refExpr = makeProxy<PsiReferenceExpression>(refState)
+
+            val identState = NodeState("Ident(getI)")
+            identState.handlers["getText"] = { "getI" }
+            val ident = makeProxy<PsiIdentifier>(identState)
+
+            linkChild(bodyState, body, refState, refExpr)
+            linkChild(refState, refExpr, qualState, qualExpr)
+            linkChild(refState, refExpr, identState, ident)
+            ident
+        }
+        assertTrue(partialRelated.startsWith("Order: String orderId()"), partialRelated)
+        assertTrue(partialRelated.contains("ParamType1:"), partialRelated)
+        assertTrue(partialRelated.contains("ParamType3:"), partialRelated)
+        assertFalse(partialRelated.contains("ParamType4:"), "4-slot cap should drop 4th param when receiver wins Slot #1: $partialRelated")
+
+        // 2. Chained call `service.findOrder(id).<caret>` returning Optional<Order>, caret on `.` before PsiErrorElement
+        val chainRelated = runWithLeaf { bodyState, body ->
+            val stmtState = NodeState("Stmt")
+            val stmt = makeProxy<PsiExpressionStatement>(stmtState)
+
+            val callState = NodeState("Call(findOrder)")
+            callState.handlers["getType"] = { optionalOrderType }
+            val callExpr = makeProxy<PsiMethodCallExpression>(callState)
+
+            val dotState = NodeState("Dot")
+            dotState.handlers["getTokenType"] = { JavaTokenType.DOT }
+            dotState.handlers["getText"] = { "." }
+            val dot = makeProxy<PsiJavaToken>(dotState)
+
+            val errState = NodeState("Err")
+            val err = makeProxy<PsiErrorElement>(errState)
+
+            linkChild(bodyState, body, stmtState, stmt)
+            linkChild(stmtState, stmt, callState, callExpr)
+            linkChild(stmtState, stmt, dotState, dot)
+            linkChild(stmtState, stmt, errState, err)
+            err
+        }
+        assertTrue(chainRelated.startsWith("Order: String orderId()"), chainRelated)
+        assertFalse(chainRelated.contains("ParamType4:"), chainRelated)
+
+        // 3. Parenthesized expression `((Order) raw). <caret>` with whitespace after dot
+        val parenRelated = runWithLeaf { bodyState, body ->
+            val stmtState = NodeState("StmtParen")
+            val stmt = makeProxy<PsiExpressionStatement>(stmtState)
+
+            val parenState = NodeState("Paren((Order) raw)")
+            parenState.handlers["getType"] = { orderType }
+            val parenExpr = makeProxy<PsiParenthesizedExpression>(parenState)
+
+            val dotState = NodeState("DotParen")
+            dotState.handlers["getTokenType"] = { JavaTokenType.DOT }
+            dotState.handlers["getText"] = { "." }
+            val dot = makeProxy<PsiJavaToken>(dotState)
+
+            val wsState = NodeState("WsAfterDot")
+            val ws = makeProxy<PsiWhiteSpace>(wsState)
+
+            linkChild(bodyState, body, stmtState, stmt)
+            linkChild(stmtState, stmt, parenState, parenExpr)
+            linkChild(stmtState, stmt, dotState, dot)
+            linkChild(stmtState, stmt, wsState, ws)
+            ws
+        }
+        assertTrue(parenRelated.startsWith("Order: String orderId()"), parenRelated)
+
+        // 4. Argument inside `service.findOrder(123<caret>).orElseThrow()` must NOT pick outer receiver
+        val insideArgRelated = runWithLeaf { bodyState, body ->
+            val outerRefState = NodeState("OuterRef(.orElseThrow)")
+            val callProxy = makeProxy<PsiMethodCallExpression>(NodeState("InnerCall").apply {
+                handlers["getType"] = { optionalOrderType }
+            })
+            outerRefState.handlers["getQualifierExpression"] = { callProxy }
+            val outerRef = makeProxy<PsiReferenceExpression>(outerRefState)
+
+            val argListState = NodeState("ArgList")
+            val argList = makeProxy<PsiExpressionList>(argListState)
+
+            val litState = NodeState("Lit(123)")
+            val lit = makeProxy<PsiLiteralExpression>(litState)
+
+            linkChild(bodyState, body, outerRefState, outerRef)
+            linkChild(outerRefState, outerRef, argListState, argList)
+            linkChild(argListState, argList, litState, lit)
+            lit
+        }
+        assertFalse(insideArgRelated.contains("Order:"), "Inside call arg list must not resolve outer dot receiver: $insideArgRelated")
+        assertTrue(insideArgRelated.startsWith("ParamType1:"), insideArgRelated)
+    }
+
+    @Test
+    fun localsAreOrderedClosestToCaretFirstAndAfterCaretExcluded() {
+        fun localVar(name: String, offset: Int): Pair<NodeState, PsiLocalVariable> {
+            val (_, m) = mockMethod("get$name", simpleType("java.lang.String", "String"))
+            val (_, cls) = mockClass(name = name, qualifiedName = "com.acme.$name", methods = listOf(m))
+            val t = simpleType("com.acme.$name", name, resolved = cls)
+            val st = NodeState("Local($name@$offset)")
+            st.handlers["getType"] = { t }
+            st.handlers["getTextOffset"] = { offset }
+            return st to makeProxy(st)
+        }
+
+        val bodyState = NodeState("Body")
+        val body = makeProxy<PsiCodeBlock>(bodyState)
+
+        val entries = listOf(
+            localVar("FarFirst", 10),
+            localVar("MidSecond", 30),
+            localVar("MidThird", 55),
+            localVar("NearFourth", 85),
+            localVar("AtCaret", 100),
+            localVar("AfterCaret", 130),
+        )
+        for ((st, proxy) in entries) {
+            linkChild(bodyState, body, st, proxy)
+        }
+
+        val leafState = NodeState("Leaf")
+        val leaf = makeProxy<PsiElement>(leafState)
+        linkChild(bodyState, body, leafState, leaf)
+
+        val (methodState, method) = mockMethod("run", simpleType("void", "void"), body = body)
+        val (clsState, cls) = mockClass(name = "Service", methods = listOf(method))
+        val fileState = NodeState("File(Service.java)")
+        fileState.handlers["getTextLength"] = { 200 }
+        fileState.handlers["findElementAt"] = { leaf }
+        fileState.handlers["getClasses"] = { arrayOf(cls) }
+        val psiFile = makeProxy<PsiJavaFile>(fileState)
+
+        linkChild(fileState, psiFile, clsState, cls)
+        linkChild(clsState, cls, methodState, method)
+        linkChild(methodState, method, bodyState, body)
+
+        val related = JavaPsiContextExtractor.extract(psiFile, caretOffset = 100).relatedTypesLine
+        assertFalse(related.contains("AfterCaret:"), "Locals after caret must be excluded: $related")
+        assertFalse(related.contains("FarFirst:"), "Oldest local should be displaced by 4 closer locals: $related")
+
+        val idxAt = related.indexOf("AtCaret:")
+        val idxNear = related.indexOf("NearFourth:")
+        val idxThird = related.indexOf("MidThird:")
+        val idxSecond = related.indexOf("MidSecond:")
+        assertTrue(idxAt >= 0 && idxNear > idxAt && idxThird > idxNear && idxSecond > idxThird, "Expected closest-to-caret ordering: $related")
+    }
+
+    @Test
+    fun supertypeMethodsFillInUnderFourDeclaredWhileExcludingJavaLangObjectAndDuplicates() {
+        val strType = simpleType("java.lang.String", "String")
+        val boolType = simpleType("boolean", "boolean")
+        val voidType = simpleType("void", "void")
+
+        val (_, objToString) = mockMethod("toString", strType)
+        val (_, objHashCode) = mockMethod("hashCode", simpleType("int", "int"))
+        val (_, objectCls) = mockClass(
+            name = "Object",
+            qualifiedName = "java.lang.Object",
+            methods = listOf(objToString, objHashCode),
+        )
+
+        val (_, baseId) = mockMethod("id", strType)
+        val (_, baseValidate) = mockMethod("validate", voidType)
+        val (_, baseShared1) = mockMethod("shared", voidType, params = listOf("tag" to strType))
+        val (_, baseSecret) = mockMethod("secretBase", voidType, visibility = PsiModifier.PRIVATE)
+        val (_, baseEntityCls) = mockClass(
+            name = "BaseEntity",
+            qualifiedName = "com.acme.BaseEntity",
+            methods = listOf(baseId, baseValidate, baseShared1, baseSecret),
+        )
+
+        // 3 declared non-private methods (< 4) -> should pull non-private, non-duplicate methods from BaseEntity
+        val (_, subSubmit) = mockMethod("submit", voidType)
+        val (_, subShared1) = mockMethod("shared", voidType, params = listOf("tag" to strType))
+        val (_, subShared2) = mockMethod("shared", voidType, params = listOf("tag" to strType, "force" to boolType))
+        val (_, subInternal) = mockMethod("internalCheck", voidType, visibility = PsiModifier.PRIVATE)
+        val (_, subOrderCls) = mockClass(
+            name = "SubOrder",
+            qualifiedName = "com.acme.SubOrder",
+            methods = listOf(subSubmit, subShared1, subShared2, subInternal),
+            supers = listOf(baseEntityCls, objectCls),
+        )
+
+        // 4 declared non-private methods (>= 4) -> should NOT pull from BaseEntity
+        val (_, r1) = mockMethod("m1", voidType)
+        val (_, r2) = mockMethod("m2", voidType)
+        val (_, r3) = mockMethod("m3", voidType)
+        val (_, r4) = mockMethod("m4", voidType)
+        val (_, richOrderCls) = mockClass(
+            name = "RichOrder",
+            qualifiedName = "com.acme.RichOrder",
+            methods = listOf(r1, r2, r3, r4),
+            supers = listOf(baseEntityCls, objectCls),
+        )
+
+        val subType = simpleType("com.acme.SubOrder", "SubOrder", resolved = subOrderCls)
+        val richType = simpleType("com.acme.RichOrder", "RichOrder", resolved = richOrderCls)
+        val leafState = NodeState("Leaf")
+        val leaf = makeProxy<PsiElement>(leafState)
+        val (methodState, method) = mockMethod(
+            name = "process",
+            retType = voidType,
+            params = listOf("sub" to subType, "rich" to richType),
+        )
+        val (clsState, callerCls) = mockClass(name = "Processor", methods = listOf(method))
+        val fileState = NodeState("File(Processor.java)")
+        fileState.handlers["getTextLength"] = { 100 }
+        fileState.handlers["findElementAt"] = { leaf }
+        fileState.handlers["getClasses"] = { arrayOf(callerCls) }
+        val psiFile = makeProxy<PsiJavaFile>(fileState)
+
+        linkChild(fileState, psiFile, clsState, callerCls)
+        linkChild(clsState, callerCls, methodState, method)
+        linkChild(methodState, method, leafState, leaf)
+
+        val related = JavaPsiContextExtractor.extract(psiFile, 50, maxRelatedChars = 600).relatedTypesLine
+        val parts = related.split("; ")
+        val subSummary = parts.firstOrNull { it.startsWith("SubOrder:") } ?: ""
+        val richSummary = parts.firstOrNull { it.startsWith("RichOrder:") } ?: ""
+
+        assertTrue(subSummary.contains("void submit()"), subSummary)
+        assertTrue(subSummary.contains("void shared(String tag)"), subSummary)
+        assertTrue(subSummary.contains("void shared(String tag, boolean force)"), subSummary)
+        assertTrue(subSummary.contains("String id()"), "Missing inherited BaseEntity.id(): $subSummary")
+        assertTrue(subSummary.contains("void validate()"), "Missing inherited BaseEntity.validate(): $subSummary")
+        assertFalse(subSummary.contains("internalCheck"), subSummary)
+        assertFalse(subSummary.contains("secretBase"), subSummary)
+        assertFalse(subSummary.contains("toString"), "java.lang.Object methods must be excluded: $subSummary")
+        assertFalse(subSummary.contains("hashCode"), "java.lang.Object methods must be excluded: $subSummary")
+        assertEquals(1, Regex("void shared\\(String tag\\)").findAll(subSummary).count(), "Duplicate overridden method must appear once: $subSummary")
+
+        assertTrue(richSummary.contains("void m1()") && richSummary.contains("void m4()"), richSummary)
+        assertFalse(richSummary.contains("String id()"), "Subclass with >= 4 methods should not pull supertype methods: $richSummary")
     }
 }

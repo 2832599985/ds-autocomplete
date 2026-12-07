@@ -17,8 +17,10 @@ import com.intellij.openapi.actionSystem.DataContext
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.actionSystem.EditorAction
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.impl.source.tree.injected.InjectedLanguageEditorUtil
+import java.util.concurrent.CancellationException
 
 /**
  * Custom inline-completion trigger emitted right after the user accepts a native IDE Lookup item,
@@ -29,7 +31,9 @@ class DsPostLookupInlineEvent(
 ) : InlineCompletionEvent {
     override fun toRequest(): InlineCompletionRequest? {
         return runReadActionBlocking {
-            if (editor.isDisposed) return@runReadActionBlocking null
+            if (editor.isDisposed || editor.isViewer || !editor.document.isWritable) {
+                return@runReadActionBlocking null
+            }
             val project = editor.project ?: return@runReadActionBlocking null
             if (project.isDisposed) return@runReadActionBlocking null
             val psiFile = PsiDocumentManager.getInstance(project).getPsiFile(editor.document)
@@ -55,18 +59,19 @@ class DsPostLookupInlineEvent(
 object DsIdeCompletionConflictDetector {
     fun hasActiveLookupSelection(editor: Editor): Boolean {
         if (editor.isDisposed) return false
+        if (LookupManager.getActiveLookup(editor)?.currentItem != null) return true
         val topEditor = InjectedLanguageEditorUtil.getTopLevelEditor(editor)
-        return LookupManager.getActiveLookup(editor)?.currentItem != null ||
-            LookupManager.getActiveLookup(topEditor)?.currentItem != null
+        return topEditor !== editor && !topEditor.isDisposed && LookupManager.getActiveLookup(topEditor)?.currentItem != null
     }
 
     fun hasActiveTemplate(editor: Editor): Boolean {
         if (editor.isDisposed) return false
         val topEditor = InjectedLanguageEditorUtil.getTopLevelEditor(editor)
-        val project = editor.project ?: topEditor.project ?: return false
+        val project = editor.project ?: topEditor.takeIf { !it.isDisposed }?.project ?: return false
         if (project.isDisposed) return false
         val tm = TemplateManager.getInstance(project)
-        return tm.getActiveTemplate(editor) != null || tm.getActiveTemplate(topEditor) != null
+        return tm.getActiveTemplate(editor) != null ||
+            (topEditor !== editor && !topEditor.isDisposed && tm.getActiveTemplate(topEditor) != null)
     }
 
     fun isIdeLookupOrTemplateActive(editor: Editor): Boolean =
@@ -90,7 +95,7 @@ class DsLookupActionPromoter : ActionPromoter {
         if (editor.isDisposed) return emptyList()
 
         val topEditor = InjectedLanguageEditorUtil.getTopLevelEditor(editor)
-        val session = InlineCompletionSession.getOrNull(topEditor)
+        val session = (if (!topEditor.isDisposed) InlineCompletionSession.getOrNull(topEditor) else null)
             ?: InlineCompletionSession.getOrNull(editor)
             ?: return emptyList()
         if (session.provider !is DsInlineCompletionProvider) return emptyList()
@@ -109,7 +114,13 @@ class DsLookupActionPromoter : ActionPromoter {
         fun isActionHandlerEnabled(action: EditorAction): Boolean {
             return try {
                 action.handler.isEnabled(editor, caret, context) ||
-                    (topEditor !== editor && action.handler.isEnabled(topEditor, topEditor.caretModel.currentCaret, context))
+                    (topEditor !== editor &&
+                        !topEditor.isDisposed &&
+                        action.handler.isEnabled(topEditor, topEditor.caretModel.currentCaret, context))
+            } catch (e: ProcessCanceledException) {
+                throw e
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Throwable) {
                 false
             }
