@@ -1607,6 +1607,568 @@ test("PF-18", "Concurrent command stream survives 4 rapid incompatible autocompl
   assert(last && last.length === 1 && last[0].insertText.includes("name"), `expected final autocomplete output, got ${JSON.stringify(last)}`);
 });
 
+test("PF-19", "Full-file sibling/entry-point context awareness and anti-duplicate-main guard across scopePlanner, transport, and postProcess", async () => {
+  const { containsEntryPointMainDecl, planCompletionScope } = scopePlannerMod;
+  const { postProcessCompletion } = postProcessMod;
+  const expectedHint =
+    "Note: this file already defines a main() entry point; do NOT generate another main() method here — suggest a field, constructor, or helper method appropriate for this class instead.";
+
+  const makeSiblingFile = (mod2BodyLines) => [
+    "import java.util.ArrayList;",
+    "import java.util.List;",
+    "",
+    "public class ArrayListDemo2 {",
+    "    public static void main(String[] args) {",
+    "        List<String> list = new ArrayList<>();",
+    '        list.add("a");',
+    "    }",
+    "}",
+    "",
+    "class mod2 {",
+    ...mod2BodyLines,
+    "}",
+    "",
+  ].join("\n");
+
+  // 1. Blank line, 'public ', 'p', BLOCK, ALWAYS, LINE, NEVER inside sibling class mod2
+  const docBlank = new FakeDocument(makeSiblingFile(["    "]), "java");
+  const posBlank = new Position(11, 4);
+  for (const mode of ["auto", "smart", "block", "always", "line", "never"]) {
+    const plan = planCompletionScope({
+      document: docBlank,
+      position: posBlank,
+      mode,
+      multiLine: mode !== "never",
+      userMaxTokens: 200,
+    });
+    assert.strictEqual(plan.suppressDuplicateMain, true, `expected suppressDuplicateMain=true in mode=${mode}`);
+    assert(
+      plan.promptScopeHint.includes(expectedHint),
+      `expected anti-duplicate-main hint in mode=${mode}, got ${JSON.stringify(plan.promptScopeHint)}`
+    );
+    if (mode === "block" || mode === "always") {
+      assert.strictEqual(plan.promptScopeHint, expectedHint);
+    }
+  }
+
+  const docPublic = new FakeDocument(makeSiblingFile(["    public "]), "java");
+  const planPublic = planCompletionScope({
+    document: docPublic,
+    position: new Position(11, 11),
+    mode: "auto",
+    userMaxTokens: 200,
+  });
+  assert.strictEqual(planPublic.suppressDuplicateMain, true);
+
+  const docP = new FakeDocument(makeSiblingFile(["    p"]), "java");
+  const planP = planCompletionScope({
+    document: docP,
+    position: new Position(11, 5),
+    mode: "auto",
+    userMaxTokens: 200,
+  });
+  assert.strictEqual(planP.suppressDuplicateMain, true);
+
+  // Also works when planCompletionScope is called with plain documentText (without FakeDocument)
+  const planPlainText = planCompletionScope({
+    documentText: makeSiblingFile(["    "]),
+    cursorLine: 11,
+    cursorChar: 4,
+    languageId: "java",
+    mode: "auto",
+  });
+  assert.strictEqual(planPlainText.suppressDuplicateMain, true);
+
+  // 2. Explicit intent escape hatches: 'void ma', 'psvm', and direct comments (main / 主方法 / 入口)
+  const docVoidMa = new FakeDocument(makeSiblingFile(["    void ma"]), "java");
+  assert.strictEqual(
+    planCompletionScope({ document: docVoidMa, position: new Position(11, 11), mode: "auto" }).suppressDuplicateMain,
+    false
+  );
+
+  const docPsvm = new FakeDocument(makeSiblingFile(["    psvm"]), "java");
+  assert.strictEqual(
+    planCompletionScope({ document: docPsvm, position: new Position(11, 8), mode: "auto" }).suppressDuplicateMain,
+    false
+  );
+
+  for (const commentLine of ["    // 添加 main 方法", "    // 添加主方法", "    // 程序入口"]) {
+    const docCommentAbove = new FakeDocument(makeSiblingFile([commentLine, "    "]), "java");
+    assert.strictEqual(
+      planCompletionScope({ document: docCommentAbove, position: new Position(12, 4), mode: "auto" }).suppressDuplicateMain,
+      false,
+      `comment escape hatch failed for ${commentLine}`
+    );
+  }
+
+  const docBlankSkippedComment = new FakeDocument(
+    makeSiblingFile(["    // 添加 main 方法", "", "", "", "    "]),
+    "java"
+  );
+  assert.strictEqual(
+    planCompletionScope({ document: docBlankSkippedComment, position: new Position(15, 4), mode: "auto" }).suppressDuplicateMain,
+    false,
+    "up to 3 blank lines between comment and cursor should still allow main"
+  );
+
+  const docTooManyBlanks = new FakeDocument(
+    makeSiblingFile(["    // 添加 main 方法", "", "", "", "", "    "]),
+    "java"
+  );
+  assert.strictEqual(
+    planCompletionScope({ document: docTooManyBlanks, position: new Position(16, 4), mode: "auto" }).suppressDuplicateMain,
+    true,
+    "4+ blank lines separates comment from cursor"
+  );
+
+  // 3. Inside method body (main body), file without main, and block-commented main -> false
+  const insideMainSrc = makeSiblingFile(["    "]).replace(
+    '        list.add("a");',
+    '        list.add("a");\n        '
+  );
+  const docInsideMain = new FakeDocument(insideMainSrc, "java");
+  const insideMainPlan = planCompletionScope({
+    document: docInsideMain,
+    position: new Position(7, 8),
+    mode: "auto",
+  });
+  assert.strictEqual(insideMainPlan.suppressDuplicateMain, false);
+
+  const noMainSrc = [
+    "public class Helper {",
+    "    public void run() {",
+    '        String domain = "main";',
+    "    }",
+    "    /* public static void main(String[] args) {} */",
+    "}",
+    "class mod2 {",
+    "    ",
+    "}",
+    "",
+  ].join("\n");
+  const docNoMain = new FakeDocument(noMainSrc, "java");
+  assert.strictEqual(
+    planCompletionScope({ document: docNoMain, position: new Position(7, 4), mode: "auto" }).suppressDuplicateMain,
+    false
+  );
+
+  // 4. Polyglot containsEntryPointMainDecl coverage & comment/string guards
+  assert.strictEqual(containsEntryPointMainDecl("public static void main(String[] args) {}", "java"), true);
+  assert.strictEqual(containsEntryPointMainDecl("void main() {}", "java"), true);
+  assert.strictEqual(containsEntryPointMainDecl("void main(String... args) {}", "java"), true);
+  assert.strictEqual(containsEntryPointMainDecl("void main(int count) {}", "java"), false);
+  assert.strictEqual(containsEntryPointMainDecl("/*\npublic static void main(String[] args) {}\n*/", "java"), false);
+  assert.strictEqual(containsEntryPointMainDecl("fun main(args: Array<String>) {}", "kotlin"), true);
+  assert.strictEqual(containsEntryPointMainDecl("public static async Task<int> Main(string[] args) {}", "csharp"), true);
+  assert.strictEqual(containsEntryPointMainDecl("public void Main() {}", "csharp"), false);
+  assert.strictEqual(containsEntryPointMainDecl("func main() {}", "go"), true);
+  assert.strictEqual(containsEntryPointMainDecl("func (s *Srv) main() {}", "go"), false);
+  assert.strictEqual(containsEntryPointMainDecl("pub async fn main() {}", "rust"), true);
+  assert.strictEqual(containsEntryPointMainDecl("int main(int argc, char** argv) { return 0; }", "cpp"), true);
+  assert.strictEqual(containsEntryPointMainDecl('if __name__ == "__main__":\n    pass', "python"), true);
+  assert.strictEqual(containsEntryPointMainDecl('"""\nif __name__ == "__main__":\n"""', "python"), false);
+
+  // 5. postProcessCompletion: suppresses duplicate main variants (including partial 'p' + 'ublic...'), keeps domain methods & comments
+  const bCtxBlank = lexerMod.analyzeCursorBraceContext(docBlank, posBlank);
+  assert.strictEqual(
+    postProcessCompletion("public static void main(String[] args) {\n}", docBlank, posBlank, bCtxBlank, {
+      scopePlan: planBlankForPP(),
+    }),
+    ""
+  );
+  function planBlankForPP() {
+    return planCompletionScope({ document: docBlank, position: posBlank, mode: "block" });
+  }
+  assert.strictEqual(
+    postProcessCompletion("static void main(String[] args) {\n    System.out.println();\n}", docBlank, posBlank, bCtxBlank, {
+      scopePlan: planBlankForPP(),
+    }),
+    ""
+  );
+
+  const posP = new Position(11, 5);
+  const bCtxP = lexerMod.analyzeCursorBraceContext(docP, posP);
+  assert.strictEqual(
+    postProcessCompletion("ublic static void main(String[] args) {\n}", docP, posP, bCtxP, {
+      scopePlan: planP,
+    }),
+    ""
+  );
+
+  const validMethod = "public void show(List<String> list) {\n    System.out.println(list);\n}";
+  assert.strictEqual(
+    postProcessCompletion(validMethod, docBlank, posBlank, bCtxBlank, { scopePlan: planBlankForPP() }),
+    "public void show(List<String> list) {\n        System.out.println(list);\n    }"
+  );
+
+  const commentWithMain = "// helper called from main\npublic void show(List<String> list) {\n    System.out.println(list);\n}";
+  assert.strictEqual(
+    postProcessCompletion(commentWithMain, docBlank, posBlank, bCtxBlank, { scopePlan: planBlankForPP() }),
+    "// helper called from main\n    public void show(List<String> list) {\n        System.out.println(list);\n    }"
+  );
+
+  const pureCommentMain = "// main entry notes";
+  assert.strictEqual(
+    postProcessCompletion(pureCommentMain, docBlank, posBlank, bCtxBlank, { scopePlan: planBlankForPP() }),
+    pureCommentMain
+  );
+
+  // 6. transport.requestFIM includes full-file context sentence + scopePlan.promptScopeHint in Chat-FIM system prompt
+  resetHarness({ apiBase: serverBaseUrl + "/v1/chat/completions", multiLineMode: "auto" });
+  enqueueHandlers(makeChatSSE(["public void show(List<String> list) {}"]));
+  const autoPlanBlank = planCompletionScope({ document: docBlank, position: posBlank, mode: "auto" });
+  const fimOut = await transportMod.requestFIM(
+    makeSiblingFile(["    "]).slice(0, docBlank.offsetAt(posBlank)),
+    "\n}\n",
+    makeCancelToken(),
+    "java",
+    bCtxBlank,
+    { scopePlan: autoPlanBlank }
+  );
+  assert(fimOut.includes("show"), `expected completion text, got ${JSON.stringify(fimOut)}`);
+  const sysPrompt = serverRequests[0].jsonBody.messages[0].content;
+  assert(
+    sysPrompt.includes("Respect the full file context (existing classes, methods, fields, and imports); avoid duplicating existing entry-point methods or boilerplate that conflicts with surrounding code."),
+    `missing full-file context sentence in chatFimSystemPrompt: ${sysPrompt}`
+  );
+  assert(
+    sysPrompt.includes(expectedHint),
+    `missing anti-duplicate-main hint in chatFimSystemPrompt: ${sysPrompt}`
+  );
+});
+
+test("PF-20", "Milestone 3 regression: replacePartialWord duplicate-main guard, multi-segment/quote-escape entry-point detection, multi-class Java outline, showStatus timer nulling, and !samePrefixAtCaret coalescing", async () => {
+  const { containsEntryPointMainDecl, planCompletionScope } = scopePlannerMod;
+  const { postProcessCompletion } = postProcessMod;
+
+  const makeSiblingFile = (mod2BodyLines) => [
+    "import java.util.List;",
+    "",
+    "public class EntryHost {",
+    "    public static void main(String[] args) {",
+    "        System.out.println(args.length);",
+    "    }",
+    "}",
+    "",
+    "class Worker {",
+    ...mod2BodyLines,
+    "}",
+    "",
+  ].join("\n");
+
+  // 1. postProcessCompletion: suppressDuplicateMain + replacePartialWord (partial prefixes, split prefix, block comment safety, non-main preserved)
+  resetHarness({ replacePartialWord: false });
+  for (const [lineText, completionText] of [
+    ["    p", "public static void main(String[] args) {\n}"],
+    ["    p", "ublic static void main(String[] args) {\n}"],
+    ["    pub", "public static void main(String[] args) {\n}"],
+    ["    public static void m", "main(String[] args) {}"],
+  ]) {
+    const doc = new FakeDocument(makeSiblingFile([lineText]), "java");
+    const pos = new Position(9, lineText.length);
+    const bCtx = lexerMod.analyzeCursorBraceContext(doc, pos);
+    const plan = planCompletionScope({ document: doc, position: pos, mode: "block" });
+    const forcedPlan = { ...plan, suppressDuplicateMain: true };
+    assert.strictEqual(
+      postProcessCompletion(completionText, doc, pos, bCtx, {
+        scopePlan: forcedPlan,
+        replacePartialWord: true,
+      }),
+      "",
+      `expected duplicate main suppression for prefix=${JSON.stringify(lineText)} completion=${JSON.stringify(completionText)}`
+    );
+  }
+
+  // Non-main partial completion with replacePartialWord: true must be preserved
+  {
+    const docNonMain = new FakeDocument(makeSiblingFile(["    pub"]), "java");
+    const posNonMain = new Position(9, 7);
+    const bCtxNonMain = lexerMod.analyzeCursorBraceContext(docNonMain, posNonMain);
+    const planNonMain = planCompletionScope({ document: docNonMain, position: posNonMain, mode: "block" });
+    assert.strictEqual(planNonMain.suppressDuplicateMain, true);
+    const outNonMain = postProcessCompletion(
+      "public void printSummary() {\n    System.out.println();\n}",
+      docNonMain,
+      posNonMain,
+      bCtxNonMain,
+      { scopePlan: planNonMain, replacePartialWord: true }
+    );
+    assert(outNonMain.includes("printSummary()"), `non-main partial completion should be preserved, got ${JSON.stringify(outNonMain)}`);
+  }
+
+  // Block comment opening '    /* p' must NOT trigger duplicate-main suppression
+  {
+    const docBlk = new FakeDocument(makeSiblingFile(["    /* p"]), "java");
+    const posBlk = new Position(9, 8);
+    const bCtxBlk = lexerMod.analyzeCursorBraceContext(docBlk, posBlk);
+    const planBlk = {
+      ...planCompletionScope({ document: docBlk, position: posBlk, mode: "block" }),
+      suppressDuplicateMain: true,
+    };
+    const outBlk = postProcessCompletion(
+      "ublic static void main(String[] args) {}",
+      docBlk,
+      posBlk,
+      bCtxBlk,
+      { scopePlan: planBlk, replacePartialWord: true }
+    );
+    assert(outBlk.includes("main(String[] args)"), `block comment completion must not be suppressed, got ${JSON.stringify(outBlk)}`);
+  }
+
+  // 2. containsEntryPointMainDecl: same-line multi-segment, modifier/syntax parity, and multiline escaped quote continuation
+  assert.strictEqual(
+    containsEntryPointMainDecl("class A { int x = 1; public static void main(String[] args) {} }", "java"),
+    true
+  );
+  assert.strictEqual(
+    containsEntryPointMainDecl("void helper() {} public static void main(String[] args) {}", "java"),
+    true
+  );
+  assert.strictEqual(
+    containsEntryPointMainDecl("package main; func main() {}", "go"),
+    true
+  );
+  assert.strictEqual(
+    containsEntryPointMainDecl("public final void main() {}", "java"),
+    true
+  );
+  assert.strictEqual(
+    containsEntryPointMainDecl("protected static void Main(string[] args) {}", "csharp"),
+    true
+  );
+  assert.strictEqual(
+    containsEntryPointMainDecl('if (__name__ == "__main__"): pass', "python"),
+    true
+  );
+  assert.strictEqual(
+    containsEntryPointMainDecl('class A { String s = "public static void main(String[] args) {}"; }', "java"),
+    false
+  );
+  // Multiline escaped quote line-continuation: col-0 closing quote must close string before '//' comment
+  assert.strictEqual(
+    containsEntryPointMainDecl('const char* s = "hello \\\n"; // " ; int main() {}', "cpp"),
+    false
+  );
+  assert.strictEqual(
+    containsEntryPointMainDecl('const char* s = "hello \\\n"; int main() {}', "cpp"),
+    true
+  );
+
+  // 3. extractJavaOutline / buildFIM multi-class large-file scenario (>30 methods in class 1, main in class 2)
+  resetHarness({ multiLine: true, multiLineMode: "auto", wholeFileMaxChars: 500, maxPrefixChars: 2000, maxSuffixChars: 200 });
+  const helperMethods = Array.from({ length: 35 }, (_, idx) =>
+    `    public int helperMethod${idx + 1}(int v) {\n        return v + ${idx + 1};\n    }`
+  ).join("\n");
+  const largeJavaSrc = [
+    "package com.acme;",
+    "import java.util.List;",
+    "",
+    "public class BigHelper {",
+    helperMethods,
+    "}",
+    "",
+    "class App {",
+    "    public static void main(String[] args) {",
+    '        System.out.println("ok");',
+    "    }",
+    "}",
+    "",
+  ].join("\n");
+  assert(largeJavaSrc.length > 500, "test fixture must exceed wholeFileMaxChars");
+  const largeDoc = new FakeDocument(largeJavaSrc, "java");
+  const midLine = largeJavaSrc.split("\n").findIndex((l) => l.includes("return v + 20;"));
+  const fimRes = contextMod.buildFIM(largeDoc, new Position(midLine, 8), {
+    wholeFileMaxChars: 500,
+    maxPrefixChars: 2000,
+    maxSuffixChars: 200,
+  });
+  const outlineLine = fimRes.prompt.split("\n").find((l) => l.startsWith("// 符号:")) || "";
+  assert(outlineLine.includes("App"), `expected secondary class App in outline header, got ${JSON.stringify(outlineLine)}`);
+  assert(outlineLine.includes("main("), `expected main() in outline header, got ${JSON.stringify(outlineLine)}`);
+
+  // 4. ui.js showStatus timer nulling + !samePrefixAtCaret post-processing/type-ahead coalescing + activeEditor guard
+  resetHarness({ debounceMs: 5, multiLineMode: "auto" });
+  uiMod.showStatus("working", "$(sync~spin)", 40);
+  assert(state.statusTimer !== null && state.statusTimer !== undefined, "showStatus(ms) should set statusTimer");
+  uiMod.showStatus("idle", "$(check)");
+  assert.strictEqual(state.statusTimer, null, "showStatus without ms must clear and null state.statusTimer");
+
+  uiMod.showStatus("transient", "$(sync~spin)", 30);
+  await sleep(60);
+  assert.strictEqual(state.statusTimer, null, "showStatus timeout callback must null state.statusTimer");
+
+  // !samePrefixAtCaret must post-process against docTextPre before cacheSet & slot.complete
+  resetHarness({ debounceMs: 5, multiLineMode: "auto" });
+  const coalesceUri = "file:///pf20-coalesce.js";
+  const coalesceDoc = new FakeDocument(
+    "function demo(a, b) {\n  const out = \n  return out;\n}\n",
+    "javascript",
+    { uriStr: coalesceUri }
+  );
+  enqueueHandlers(async (req, res) => {
+    await sleep(45);
+    await makeFimSSE([" compute(a, b);\n  const extra = 99;"])(req, res);
+  });
+  const req1Promise = capturedInlineProvider.provideInlineCompletionItems(
+    coalesceDoc,
+    new Position(1, 14),
+    { triggerKind: mockVscode.InlineCompletionTriggerKind.Automatic },
+    makeCancelToken()
+  );
+  await sleep(20);
+  // User types ahead while request 1 is in flight -> samePrefixAtCaret becomes false
+  coalesceDoc._setText("function demo(a, b) {\n  const out = comp\n  return out;\n}\n");
+  const req2Promise = capturedInlineProvider.provideInlineCompletionItems(
+    coalesceDoc,
+    new Position(1, 18),
+    { triggerKind: mockVscode.InlineCompletionTriggerKind.Automatic },
+    makeCancelToken()
+  );
+  const [res1, res2] = await Promise.all([req1Promise, req2Promise]);
+  assert.strictEqual(serverRequests.length, 1, "type-ahead should coalesce onto single in-flight HTTP request");
+  assert(Array.isArray(res1));
+  assert.strictEqual(res2.length, 1, "coalesced type-ahead caller should receive post-processed completion");
+  assert.strictEqual(res2[0].insertText, "ute(a, b);");
+  const cachedAfter = cacheMod.cacheGetFastHit(
+    settings.model,
+    coalesceUri,
+    1,
+    "  const out = ",
+    "\n  return out;\n}\n"
+  );
+  assert.strictEqual(cachedAfter && cachedAfter.text, "compute(a, b);");
+
+  // Empty-paren trigger bails when activeTextEditor is a different editor
+  resetHarness({ enabled: true, triggerOnExplicit: true });
+  const edParen = new FakeEditor(new FakeDocument("fn()", "typescript"), new Selection(new Position(0, 3), new Position(0, 3)));
+  const edOther = new FakeEditor(new FakeDocument("other()", "typescript"), new Selection(new Position(0, 0), new Position(0, 0)));
+  mockVscode.window.activeTextEditor = edOther;
+  for (const fn of selectionListeners) fn({ textEditor: edParen });
+  await sleep(230);
+  assert.strictEqual(executedCommands.length, 0, "mismatched activeTextEditor must suppress empty-paren trigger");
+});
+
+test("PF-21", "Gate 2 Challenger regressions: forward type-ahead coalescing/cache isolation, Allman/lifetime/digit-sep/multiline-closing entry-point parity, and 10+ helper classes before App.main", async () => {
+  const { containsEntryPointMainDecl } = scopePlannerMod;
+
+  // 1. Forward type-ahead coalescing / cache isolation
+  resetHarness({ debounceMs: 5, multiLineMode: "auto" });
+  const coalUri = "file:///pf21-coalesce.java";
+  const coalDoc = new FakeDocument(
+    "class App {\n  int helper() {\n    \n  }\n}",
+    "java",
+    { uriStr: coalUri }
+  );
+  enqueueHandlers(async (req, res) => {
+    await sleep(50);
+    await makeFimSSE(["return 42"])(req, res);
+  });
+  const req1Promise = capturedInlineProvider.provideInlineCompletionItems(
+    coalDoc,
+    new Position(2, 4),
+    { triggerKind: mockVscode.InlineCompletionTriggerKind.Automatic },
+    makeCancelToken()
+  );
+  await sleep(20);
+  // User types "ret" while evaluateFIM is in flight
+  coalDoc._setText("class App {\n  int helper() {\n    ret\n  }\n}");
+  const req2Promise = capturedInlineProvider.provideInlineCompletionItems(
+    coalDoc,
+    new Position(2, 7),
+    { triggerKind: mockVscode.InlineCompletionTriggerKind.Automatic },
+    makeCancelToken()
+  );
+  const [res1, res2] = await Promise.all([req1Promise, req2Promise]);
+  assert.strictEqual(serverRequests.length, 1, "coalescing must keep total HTTP requests at 1");
+  assert(Array.isArray(res1));
+  assert.strictEqual(res2.length, 1, "coalesced req2 must receive remainder");
+  assert.strictEqual(res2[0].insertText, "urn 42");
+
+  const sufHead = "\n  }\n}";
+  const exactPreCache = cacheMod.cacheGetFastHit(settings.model, coalUri, 2, "    ", sufHead);
+  assert(exactPreCache && exactPreCache.isExactLine, "cache must retain exact-line entry under original prefix '    '");
+  assert.strictEqual(exactPreCache.text, "return 42", "cache under '    ' must store 'return 42', not 'urn 42'");
+
+  const slidingPostCache = cacheMod.cacheGetFastHit(settings.model, coalUri, 2, "    ret", sufHead);
+  assert.strictEqual(slidingPostCache && slidingPostCache.text, "urn 42");
+  assert.strictEqual(slidingPostCache && slidingPostCache.isExactLine, false);
+
+  // 2. containsEntryPointMainDecl boundary parity (Allman brace, Rust lifetime, C++ digit sep, multiline closing lines)
+  assert.strictEqual(
+    containsEntryPointMainDecl("} public static void main(String[] args)", "java"),
+    true
+  );
+  assert.strictEqual(
+    containsEntryPointMainDecl("fn foo<'a>() {} fn main() {}", "rust"),
+    true
+  );
+  assert.strictEqual(
+    containsEntryPointMainDecl("int x = 1'000; int main() {}", "cpp"),
+    true
+  );
+  assert.strictEqual(
+    containsEntryPointMainDecl('const char* s = R"(\nhello\n)"; int main() {}', "cpp"),
+    true
+  );
+  assert.strictEqual(
+    containsEntryPointMainDecl('class A {\n  String s = """\nhello\n"""; public static void main(String[] args) {}\n}', "java"),
+    true
+  );
+  assert.strictEqual(
+    containsEntryPointMainDecl('class A { String s = """hello "world"""; public static void main(String[] args) {} }', "java"),
+    true
+  );
+  assert.strictEqual(
+    containsEntryPointMainDecl('let s = r#"\nhello\n"#; fn main() {}', "rust"),
+    true
+  );
+  assert.strictEqual(
+    containsEntryPointMainDecl('let s = r#" " // "#; fn main() {}', "rust"),
+    true
+  );
+  assert.strictEqual(
+    containsEntryPointMainDecl('string s = @"\nhello\n"; static void Main() {}', "csharp"),
+    true
+  );
+
+  // 3. 10+ helper classes before App.main after a 30-method First class
+  resetHarness({ multiLine: true, multiLineMode: "auto", wholeFileMaxChars: 500, maxPrefixChars: 4000, maxSuffixChars: 200 });
+  const firstMethods = Array.from({ length: 30 }, (_, idx) =>
+    `    public int firstMethod${idx + 1}(int x) {\n        return x + ${idx + 1};\n    }`
+  ).join("\n");
+  const helperClasses = Array.from({ length: 10 }, (_, idx) =>
+    `class Helper${idx} {\n    void h${idx}() {}\n}`
+  ).join("\n\n");
+  const multiClassSrc = [
+    "package com.acme;",
+    "import java.util.List;",
+    "",
+    "public class First {",
+    firstMethods,
+    "}",
+    "",
+    helperClasses,
+    "",
+    "class App {",
+    "    public static void main(String[] args) {",
+    '        System.out.println("app");',
+    "    }",
+    "}",
+    "",
+  ].join("\n");
+  assert(multiClassSrc.length > 500);
+  const multiClassDoc = new FakeDocument(multiClassSrc, "java");
+  const cursorLine = multiClassSrc.split("\n").findIndex((l) => l.includes("return x + 15;"));
+  const fimPayload = contextMod.buildFIM(multiClassDoc, new Position(cursorLine, 8), {
+    wholeFileMaxChars: 500,
+    maxPrefixChars: 4000,
+    maxSuffixChars: 200,
+  });
+  const outlineHeader = fimPayload.prompt.split("\n").find((l) => l.startsWith("// 符号:")) || "";
+  assert(outlineHeader.includes("App"), `expected class App in outline header, got ${JSON.stringify(outlineHeader)}`);
+  assert(outlineHeader.includes("void main("), `expected void main( in outline header, got ${JSON.stringify(outlineHeader)}`);
+});
+
 async function main() {
   let exitCode = 0;
   try {

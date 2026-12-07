@@ -48,6 +48,34 @@ object CompletionScopePlanner {
     private val RE_CSHARP_ATTR_LINE = Regex("^\\s*\\[[^\\]\\n]+]\\s*$")
     private val RE_PY_MEMBER_HEAD = Regex("^\\s*(?:(?:async\\s+)?def|class)\\s+[A-Za-z_]\\w*")
     private val RE_LEADING_AT_ANN = Regex("^@[A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)*")
+    private val ENTRY_POINT_MAIN_LANGS = setOf("java", "kotlin", "csharp", "go", "rust", "c", "cpp", "python")
+    private const val DUPLICATE_MAIN_SCOPE_HINT =
+        "Note: this file already defines a main() entry point; do NOT generate another main() method here — suggest a field, constructor, or helper method appropriate for this class instead."
+    private val RE_EXPLICIT_MAIN_INTENT = Regex(
+        "\\bmain\\b|\\bvoid\\s+m\\w*|\\bfun\\s+m\\w*|\\bfunc\\s+m\\w*|\\bfn\\s+m\\w*|\\bMain\\b|(?i:\\bpsvm\\b)|__name__"
+    )
+    private val RE_COMMENT_MAIN_MENTION = Regex("(?i)\\bmain\\b|主方法|入口")
+    private val RE_CPP_RAW_PREFIX = Regex("^R\"([^()\\s\\\\]{0,16})\\(")
+    private val RE_JAVA_STATIC_MAIN = Regex(
+        "^(?:(?:public|protected|private|final|strictfp|synchronized)\\s+)*static\\s+(?:(?:public|protected|private|final|strictfp|synchronized)\\s+)*void\\s+main\\s*\\("
+    )
+    private val RE_JAVA_INSTANCE_MAIN = Regex(
+        "^(?:(?:public|protected|private|final|strictfp|synchronized)\\s+)*void\\s+main\\s*\\(\\s*(?:(?:final\\s+)?String(?:\\s*(?:\\[\\s*\\]|\\.\\.\\.)\\s*[A-Za-z_\$][\\w\$]*|\\s+[A-Za-z_\$][\\w\$]*\\s*\\[\\s*\\]))?\\s*\\)"
+    )
+    private val RE_KOTLIN_MAIN = Regex(
+        "^(?:(?:public|private|internal)\\s+)?(?:suspend\\s+)?fun\\s+main\\s*\\("
+    )
+    private val RE_CSHARP_MAIN = Regex(
+        "^(?:(?:public|private|internal|protected|async)\\s+)*static\\s+(?:(?:public|protected|private|internal|async)\\s+)*(?:void|int|Task(?:\\s*<\\s*int\\s*>)?)\\s+Main\\s*\\("
+    )
+    private val RE_GO_MAIN = Regex("^func\\s+main\\s*\\(\\s*\\)")
+    private val RE_RUST_MAIN = Regex(
+        "^(?:pub(?:\\s*\\([^)]*\\))?\\s+)?(?:async\\s+)?fn\\s+main\\s*\\(\\s*\\)"
+    )
+    private val RE_C_CPP_MAIN = Regex("^(?:int|void)\\s+main\\s*\\(")
+    private val RE_PYTHON_MAIN = Regex(
+        "^if\\s+(?:\\(\\s*)?__name__\\s*==\\s*['\"]__main__['\"](?:\\s*\\))?\\s*:"
+    )
 
     fun plan(
         doc: DocumentSnapshot,
@@ -63,41 +91,63 @@ object CompletionScopePlanner {
             doc.languageId.ifBlank { doc.fileName.substringAfterLast('.', "") }
         )
         val safeUserMax = userMaxTokens.coerceIn(16, 4096)
+        val fullText = doc.normalizedText
 
         if (!multiLineEnabled) {
-            return CompletionScopePlan(
-                granularity = CompletionGranularity.SINGLE_LINE,
-                maxTokens = minOf(safeUserMax, 48).coerceAtLeast(16),
-                multiLine = false,
-                maxStatements = 1,
-                maxNonEmptyLines = 1,
-                stopOnBalancedStatement = true,
-                stopOnBalancedDoubleNewline = true,
-                singleMemberBlock = false,
-                promptScopeHint = "Complete ONLY the current single line without emitting any newline.",
+            val suppressEarly = detectSuppressDuplicateMainForEarlyMode(
+                doc = doc,
+                fullText = fullText,
+                caretOffset = caretOffset,
+                braceCtx = braceCtx,
+                isComment = isComment,
+                normLang = normLang,
+            )
+            return withDuplicateMainGuard(
+                CompletionScopePlan(
+                    granularity = CompletionGranularity.SINGLE_LINE,
+                    maxTokens = minOf(safeUserMax, 48).coerceAtLeast(16),
+                    multiLine = false,
+                    maxStatements = 1,
+                    maxNonEmptyLines = 1,
+                    stopOnBalancedStatement = true,
+                    stopOnBalancedDoubleNewline = true,
+                    singleMemberBlock = false,
+                    promptScopeHint = "Complete ONLY the current single line without emitting any newline.",
+                ),
+                suppressEarly,
             )
         }
 
         if (isDirectCall || mode == CompletionLengthMode.BLOCK) {
+            val suppressEarly = detectSuppressDuplicateMainForEarlyMode(
+                doc = doc,
+                fullText = fullText,
+                caretOffset = caretOffset,
+                braceCtx = braceCtx,
+                isComment = isComment,
+                normLang = normLang,
+            )
             val maxTok = if (normLang == "java" && safeUserMax <= 96) {
                 maxOf(safeUserMax, 180)
             } else {
                 maxOf(safeUserMax, 120)
             }
-            return CompletionScopePlan(
-                granularity = CompletionGranularity.FULL_BLOCK,
-                maxTokens = maxTok,
-                multiLine = true,
-                maxStatements = 0,
-                maxNonEmptyLines = 0,
-                stopOnBalancedStatement = false,
-                stopOnBalancedDoubleNewline = false,
-                singleMemberBlock = false,
-                promptScopeHint = "",
+            return withDuplicateMainGuard(
+                CompletionScopePlan(
+                    granularity = CompletionGranularity.FULL_BLOCK,
+                    maxTokens = maxTok,
+                    multiLine = true,
+                    maxStatements = 0,
+                    maxNonEmptyLines = 0,
+                    stopOnBalancedStatement = false,
+                    stopOnBalancedDoubleNewline = false,
+                    singleMemberBlock = false,
+                    promptScopeHint = "",
+                ),
+                suppressEarly,
             )
         }
 
-        val fullText = doc.normalizedText
         val safeOffset = caretOffset.coerceIn(0, fullText.length)
         val bCtx = braceCtx ?: BraceReconciler.analyzeCursorBraceContext(doc, safeOffset)
         val pos = doc.positionAt(safeOffset)
@@ -109,6 +159,41 @@ object CompletionScopePlanner {
         val afterTrim = afterOnLine.trim()
 
         val scopeInfo = analyzeEnclosingScope(doc, safeOffset, pos.line, normLang, bCtx)
+        val suppressDuplicateMain = if (isInsideNonCommentLiteralOrBlockComment(bCtx, isComment)) {
+            false
+        } else {
+            detectSuppressDuplicateMain(doc, fullText, pos.line, beforeOnLine, normLang, scopeInfo)
+        }
+
+        val basePlan = planLineOrSmart(
+            doc = doc,
+            pos = pos,
+            normLang = normLang,
+            safeUserMax = safeUserMax,
+            mode = mode,
+            bCtx = bCtx,
+            isComment = isComment,
+            beforeOnLine = beforeOnLine,
+            beforeTrim = beforeTrim,
+            afterTrim = afterTrim,
+            scopeInfo = scopeInfo,
+        )
+        return withDuplicateMainGuard(basePlan, suppressDuplicateMain)
+    }
+
+    private fun planLineOrSmart(
+        doc: DocumentSnapshot,
+        pos: DocumentPosition,
+        normLang: String,
+        safeUserMax: Int,
+        mode: CompletionLengthMode,
+        bCtx: BraceContext,
+        isComment: Boolean,
+        beforeOnLine: String,
+        beforeTrim: String,
+        afterTrim: String,
+        scopeInfo: ScopeAnalysis,
+    ): CompletionScopePlan {
 
         if (mode == CompletionLengthMode.LINE) {
             val isParenOrDotContinuation = beforeTrim.endsWith("(") ||
@@ -1628,5 +1713,405 @@ object CompletionScopePlanner {
         if (trim.isEmpty()) return true
         if (PolyglotContextEngine.isCommentLine(line, normLang)) return true
         return BLOCK_COMMENT_SINGLE_LINE.matches(trim) || trim.startsWith("/*") || trim.startsWith("*") || trim.endsWith("*/")
+    }
+
+    private fun hasPotentialMainMarker(text: String): Boolean =
+        text.contains("main") || text.contains("Main") || text.contains("__main__")
+
+    private fun withDuplicateMainGuard(
+        plan: CompletionScopePlan,
+        suppressDuplicateMain: Boolean,
+    ): CompletionScopePlan {
+        if (!suppressDuplicateMain) return plan
+        val updatedHint = if (plan.promptScopeHint.isBlank()) {
+            DUPLICATE_MAIN_SCOPE_HINT
+        } else {
+            "${plan.promptScopeHint} $DUPLICATE_MAIN_SCOPE_HINT"
+        }
+        return plan.copy(
+            suppressDuplicateMain = true,
+            promptScopeHint = updatedHint,
+        )
+    }
+
+    private fun isInsideNonCommentLiteralOrBlockComment(bCtx: BraceContext, isComment: Boolean): Boolean {
+        if (!bCtx.isBraceLang) return false
+        if (!bCtx.inCodeContext && !isComment) return true
+        val st = bCtx.prefixEndState ?: return false
+        return st.inBlockComment ||
+            st.quote != null ||
+            st.inTextBlock ||
+            st.inTripleSingle ||
+            st.inRawStringDelim.isNotEmpty() ||
+            st.inCsharpVerbatim ||
+            st.templateBacktick
+    }
+
+    private fun detectSuppressDuplicateMainForEarlyMode(
+        doc: DocumentSnapshot,
+        fullText: String,
+        caretOffset: Int,
+        braceCtx: BraceContext?,
+        isComment: Boolean,
+        normLang: String,
+    ): Boolean {
+        if (normLang !in ENTRY_POINT_MAIN_LANGS || !hasPotentialMainMarker(fullText)) return false
+        val safeOffset = caretOffset.coerceIn(0, fullText.length)
+        val bCtx = braceCtx ?: BraceReconciler.analyzeCursorBraceContext(doc, safeOffset)
+        if (isInsideNonCommentLiteralOrBlockComment(bCtx, isComment)) return false
+        val pos = doc.positionAt(safeOffset)
+        val curLine = doc.lineAt(pos.line)
+        val charIdx = pos.character.coerceIn(0, curLine.length)
+        val beforeOnLine = curLine.substring(0, charIdx)
+        val scopeInfo = analyzeEnclosingScope(doc, safeOffset, pos.line, normLang, bCtx)
+        return detectSuppressDuplicateMain(doc, fullText, pos.line, beforeOnLine, normLang, scopeInfo)
+    }
+
+    private fun detectSuppressDuplicateMain(
+        doc: DocumentSnapshot,
+        fullText: String,
+        caretLine: Int,
+        beforeOnLine: String,
+        normLang: String,
+        scopeInfo: ScopeAnalysis,
+    ): Boolean {
+        if (normLang !in ENTRY_POINT_MAIN_LANGS) return false
+        if (!hasPotentialMainMarker(fullText)) return false
+        if (!scopeInfo.isMemberOrTopLevel) return false
+        if (RE_EXPLICIT_MAIN_INTENT.containsMatchIn(beforeOnLine)) return false
+        if (isCommentOnlyLine(beforeOnLine, normLang) && RE_COMMENT_MAIN_MENTION.containsMatchIn(beforeOnLine)) {
+            return false
+        }
+        if (hasCommentAboveMentioningMain(doc, caretLine, normLang)) return false
+        return hasEntryPointMainOutsideLine(fullText, normLang, skipLineIndex = caretLine)
+    }
+
+    private fun hasCommentAboveMentioningMain(
+        doc: DocumentSnapshot,
+        caretLine: Int,
+        normLang: String,
+    ): Boolean {
+        if (caretLine <= 0) return false
+        var idx = caretLine - 1
+        var blanks = 0
+        while (idx >= 0 && doc.lineAt(idx).trim().isEmpty() && blanks < 3) {
+            idx--
+            blanks++
+        }
+        while (idx >= 0 && isAttrOrAnnotation(doc.lineAt(idx), normLang)) {
+            idx--
+        }
+        if (idx < 0 || doc.lineAt(idx).trim().isEmpty()) return false
+
+        if (PolyglotContextEngine.isCommentLine(doc.lineAt(idx), normLang)) {
+            var steps = 0
+            while (idx >= 0 && steps < 10 && PolyglotContextEngine.isCommentLine(doc.lineAt(idx), normLang)) {
+                if (RE_COMMENT_MAIN_MENTION.containsMatchIn(doc.lineAt(idx))) return true
+                idx--
+                steps++
+            }
+            return false
+        }
+
+        val blockStart = PolyglotContextEngine.findBlockCommentStart({ k -> doc.lineAt(k) }, idx)
+        if (blockStart >= 0) {
+            for (k in blockStart..idx) {
+                if (RE_COMMENT_MAIN_MENTION.containsMatchIn(doc.lineAt(k))) return true
+            }
+        }
+        return false
+    }
+
+    fun containsEntryPointMainDecl(text: String, normLang: String): Boolean {
+        val lang = DsConstants.normalizeLanguageId(normLang)
+        if (lang !in ENTRY_POINT_MAIN_LANGS || !hasPotentialMainMarker(text)) return false
+        return hasEntryPointMainOutsideLine(text, lang, skipLineIndex = -1)
+    }
+
+    private fun hasEntryPointMainOutsideLine(
+        text: String,
+        normLang: String,
+        skipLineIndex: Int,
+    ): Boolean {
+        val normText = if ('\r' in text) text.replace("\r\n", "\n").replace('\r', '\n') else text
+        val isPython = normLang == "python"
+        val isRust = normLang == "rust"
+        val isCpp = normLang == "c" || normLang == "cpp"
+        val isCsharp = normLang == "csharp"
+        val isGo = normLang == "go"
+        val isTripleRaw = normLang == "kotlin" || isCsharp
+        val isTripleEscaped = normLang == "java" || isPython
+        val isSlashLine = !isPython
+        val isSlashBlock = !isPython
+        val isHashLang = isPython
+
+        var inBlockComment = false
+        var inLineComment = false
+        var inTextBlock = false
+        var inTripleSingle = false
+        var rawCloseDelim = ""
+        var inCsharpVerbatim = false
+        var inQuote: Char? = null
+        var escapeNext = false
+        var lineIdx = 0
+        val lineBuf = StringBuilder()
+
+        fun flushAndCheckLine(): Boolean {
+            val matched = if (lineIdx != skipLineIndex && lineBuf.isNotEmpty()) {
+                lineContainsEntryPointMainDecl(lineBuf.toString(), normLang)
+            } else {
+                false
+            }
+            lineBuf.setLength(0)
+            lineIdx++
+            return matched
+        }
+
+        val n = normText.length
+        var i = 0
+        while (i < n) {
+            val c = normText[i]
+            if (c == '\n') {
+                inLineComment = false
+                escapeNext = false
+                if (!(isGo && inQuote == '`')) {
+                    inQuote = null
+                }
+                if (flushAndCheckLine()) return true
+                i++
+                continue
+            }
+
+            if (inLineComment) {
+                i++
+                continue
+            }
+            if (inBlockComment) {
+                if (c == '*' && i + 1 < n && normText[i + 1] == '/') {
+                    inBlockComment = false
+                    lineBuf.append(' ')
+                    i += 2
+                } else {
+                    i++
+                }
+                continue
+            }
+            if (inTextBlock || inTripleSingle) {
+                val delim = if (inTextBlock) "\"\"\"" else "'''"
+                if (escapeNext) {
+                    escapeNext = false
+                    i++
+                    continue
+                }
+                if (isTripleEscaped && c == '\\') {
+                    escapeNext = true
+                    i++
+                    continue
+                }
+                if (normText.startsWith(delim, i)) {
+                    inTextBlock = false
+                    inTripleSingle = false
+                    lineBuf.append(' ')
+                    i += 3
+                    continue
+                }
+                i++
+                continue
+            }
+            if (rawCloseDelim.isNotEmpty()) {
+                if (normText.startsWith(rawCloseDelim, i)) {
+                    val dLen = rawCloseDelim.length
+                    rawCloseDelim = ""
+                    lineBuf.append(' ')
+                    i += dLen
+                    continue
+                }
+                i++
+                continue
+            }
+            if (inCsharpVerbatim) {
+                if (c == '"') {
+                    if (i + 1 < n && normText[i + 1] == '"') {
+                        i += 2
+                        continue
+                    }
+                    inCsharpVerbatim = false
+                    lineBuf.append(' ')
+                }
+                i++
+                continue
+            }
+            if (inQuote != null) {
+                if (!(isGo && inQuote == '`')) {
+                    lineBuf.append(c)
+                }
+                if (escapeNext) {
+                    escapeNext = false
+                    i++
+                    continue
+                }
+                if (!(isGo && inQuote == '`') && c == '\\') {
+                    escapeNext = true
+                    i++
+                    continue
+                }
+                if (c == inQuote) {
+                    inQuote = null
+                    if (isGo && c == '`') {
+                        lineBuf.append(' ')
+                    }
+                }
+                i++
+                continue
+            }
+
+            if (isSlashLine && c == '/' && i + 1 < n && normText[i + 1] == '/') {
+                inLineComment = true
+                i += 2
+                continue
+            }
+            if (isSlashBlock && c == '/' && i + 1 < n && normText[i + 1] == '*') {
+                inBlockComment = true
+                i += 2
+                continue
+            }
+            if (isHashLang && c == '#') {
+                inLineComment = true
+                i++
+                continue
+            }
+            if ((isTripleEscaped || isTripleRaw) && normText.startsWith("\"\"\"", i)) {
+                inTextBlock = true
+                i += 3
+                continue
+            }
+            if (isPython && normText.startsWith("'''", i)) {
+                inTripleSingle = true
+                i += 3
+                continue
+            }
+            if (isRust && (c == 'r' || ((c == 'b' || c == 'c') && i + 1 < n && normText[i + 1] == 'r')) &&
+                (i == 0 || !(normText[i - 1].isLetterOrDigit() || normText[i - 1] == '_'))
+            ) {
+                var j = if (c == 'r') i + 1 else i + 2
+                var hashes = 0
+                while (j < n && normText[j] == '#') {
+                    hashes++
+                    j++
+                }
+                if (j < n && normText[j] == '"') {
+                    rawCloseDelim = "\"" + "#".repeat(hashes)
+                    i = j + 1
+                    continue
+                }
+            }
+            if (isCpp && c == 'R' && i + 1 < n && normText[i + 1] == '"' &&
+                (i == 0 || !(normText[i - 1].isLetterOrDigit() || normText[i - 1] == '_'))
+            ) {
+                val m = RE_CPP_RAW_PREFIX.find(normText.substring(i, minOf(n, i + 32)))
+                if (m != null) {
+                    rawCloseDelim = ")" + m.groupValues[1] + "\""
+                    i += m.value.length
+                    continue
+                }
+            }
+            if (isCsharp && ((c == '@' && i + 1 < n && normText[i + 1] == '"') ||
+                    ((c == '$' || c == '@') && i + 2 < n && (normText[i + 1] == '@' || normText[i + 1] == '$') && normText[i + 2] == '"'))
+            ) {
+                inCsharpVerbatim = true
+                i += if (c == '@' && normText[i + 1] == '"') 2 else 3
+                continue
+            }
+            if (c == '"' || (isGo && c == '`') ||
+                (c == '\'' && !(isRust && !isRustCharLiteral(normText, i)) && !(isCpp && isCppDigitSeparator(normText, i)))
+            ) {
+                inQuote = c
+                if (!(isGo && c == '`')) {
+                    lineBuf.append(c)
+                }
+                i++
+                continue
+            }
+
+            lineBuf.append(c)
+            i++
+        }
+
+        return flushAndCheckLine()
+    }
+
+    private fun isCppDigitSeparator(s: String, quoteIdx: Int): Boolean {
+        val prev = s.getOrNull(quoteIdx - 1) ?: return false
+        val next = s.getOrNull(quoteIdx + 1) ?: return false
+        if (s.getOrNull(quoteIdx + 2) == '\'') return false
+        val prevHex = prev.isDigit() || prev in 'a'..'f' || prev in 'A'..'F'
+        val nextHex = next.isDigit() || next in 'a'..'f' || next in 'A'..'F'
+        return prevHex && nextHex
+    }
+
+    private fun lineContainsEntryPointMainDecl(line: String, normLang: String): Boolean {
+        val trimmed = line.trim()
+        if (trimmed.isEmpty()) return false
+        if (!hasPotentialMainMarker(trimmed)) return false
+        if (matchesEntryPointMainSegment(trimmed, normLang)) return true
+        if (normLang == "python" || ('{' !in trimmed && '}' !in trimmed && ';' !in trimmed)) return false
+
+        val isRust = normLang == "rust"
+        val isCpp = normLang == "c" || normLang == "cpp"
+        var quote: Char? = null
+        var escape = false
+        var segStart = 0
+        for (i in trimmed.indices) {
+            val c = trimmed[i]
+            if (quote != null) {
+                if (escape) {
+                    escape = false
+                    continue
+                }
+                if (c == '\\') {
+                    escape = true
+                    continue
+                }
+                if (c == quote) {
+                    quote = null
+                }
+                continue
+            }
+            if (c == '"' || (c == '\'' && !(isRust && !isRustCharLiteral(trimmed, i)) && !(isCpp && isCppDigitSeparator(trimmed, i)))) {
+                quote = c
+                continue
+            }
+            if (c == '{' || c == '}' || c == ';') {
+                if (i > segStart) {
+                    val seg = trimmed.substring(segStart, i).trim()
+                    if (seg.isNotEmpty() && matchesEntryPointMainSegment(seg, normLang)) return true
+                }
+                segStart = i + 1
+            }
+        }
+        if (segStart < trimmed.length) {
+            val tail = trimmed.substring(segStart).trim()
+            if (tail.isNotEmpty() && matchesEntryPointMainSegment(tail, normLang)) return true
+        }
+        return false
+    }
+
+    private fun matchesEntryPointMainSegment(seg: String, normLang: String): Boolean {
+        val cleaned = if (seg.startsWith("@") || seg.startsWith("#[") || seg.startsWith("[")) {
+            stripLeadingDecoratorsForHeader(seg, normLang)
+        } else {
+            seg
+        }
+        if (cleaned.isEmpty()) return false
+        return when (normLang) {
+            "java" -> RE_JAVA_STATIC_MAIN.containsMatchIn(cleaned) || RE_JAVA_INSTANCE_MAIN.containsMatchIn(cleaned)
+            "kotlin" -> RE_KOTLIN_MAIN.containsMatchIn(cleaned)
+            "csharp" -> RE_CSHARP_MAIN.containsMatchIn(cleaned)
+            "go" -> RE_GO_MAIN.containsMatchIn(cleaned)
+            "rust" -> RE_RUST_MAIN.containsMatchIn(cleaned)
+            "c", "cpp" -> RE_C_CPP_MAIN.containsMatchIn(cleaned)
+            "python" -> RE_PYTHON_MAIN.containsMatchIn(cleaned)
+            else -> false
+        }
     }
 }

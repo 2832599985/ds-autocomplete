@@ -87,9 +87,15 @@ function showStatus(text, icon, ms) {
   if (!state.statusBar) return;
   state.statusBar.text = `${icon || "$(sync~spin)"} ${text}`;
   state.statusBar.show();
-  if (state.statusTimer) clearTimeout(state.statusTimer);
+  if (state.statusTimer) {
+    clearTimeout(state.statusTimer);
+    state.statusTimer = null;
+  }
   if (ms) {
-    state.statusTimer = setTimeout(() => updateStatusBarModel(), ms);
+    state.statusTimer = setTimeout(() => {
+      state.statusTimer = null;
+      updateStatusBarModel();
+    }, ms);
   }
 }
 

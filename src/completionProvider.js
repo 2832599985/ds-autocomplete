@@ -1061,6 +1061,7 @@ class DeepSeekCompletionProvider {
         if (token && token.isCancellationRequested) { safeResolve([]); return; }
 
         const { prompt, suffix } = buildFIM(document, position);
+        const docTextPre = document.getText();
         const cKey = cacheKey(prompt, suffix, model, multiLineTag, apiBase);
         const curLine = safeLineAt(document, position.line).text;
         const linePrefix = curLine.slice(0, position.character);
@@ -1166,21 +1167,19 @@ class DeepSeekCompletionProvider {
             supersedePrevious: false,
             scopePlan,
           });
-          const samePrefixAtCaret =
-            safeLineAt(document, position.line).text.slice(0, position.character) === linePrefix;
+          const docUnchanged = document.getText() === docTextPre;
+          const postDoc = docUnchanged ? document : createVirtualDocument(document, docTextPre);
           const finalPre =
             result && !slotToken.isCancellationRequested
-              ? samePrefixAtCaret
-                ? formatCompletionText(
-                    result,
-                    document,
-                    position,
-                    braceCtx,
-                    scopePlan,
-                    effectiveMultiLine,
-                    multiLineMode
-                  )
-                : cleanCompletion(result, effectiveMultiLine)
+              ? formatCompletionText(
+                  result,
+                  postDoc,
+                  position,
+                  braceCtx,
+                  scopePlan,
+                  effectiveMultiLine,
+                  multiLineMode
+                )
               : "";
           if (finalPre && !slotToken.isCancellationRequested) {
             cacheSet(cKey, finalPre, {
@@ -1454,9 +1453,15 @@ function registerCompletionFeature(context, selectors) {
       if (closeParen === -1) return;
       const between = before.slice(openParen + 1) + after.slice(0, closeParen);
       if (between.trim().length === 0) {
-        if (state.cursorTriggerTimer) clearTimeout(state.cursorTriggerTimer);
+        if (state.cursorTriggerTimer) {
+          clearTimeout(state.cursorTriggerTimer);
+          state.cursorTriggerTimer = null;
+        }
         state.cursorTriggerTimer = setTimeout(() => {
           state.cursorTriggerTimer = null;
+          if (!state.context) return;
+          if (vscode.window.activeTextEditor && vscode.window.activeTextEditor !== editor) return;
+          if (isEditorReadonly(editor)) return;
           const liveCfg = config();
           if (liveCfg.get("enabled") === false || !liveCfg.get("triggerOnExplicit")) return;
           vscode.commands.executeCommand("editor.action.inlineSuggest.trigger");

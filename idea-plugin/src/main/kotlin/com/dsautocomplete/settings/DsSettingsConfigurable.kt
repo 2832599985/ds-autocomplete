@@ -62,7 +62,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
     private val chatMaxTokensSpinner = JSpinner(SpinnerNumberModel(0, 0, 32000, 500))
     private val maxPrefixCharsSpinner = JSpinner(SpinnerNumberModel(8000, 1000, 32000, 500))
     private val maxSuffixCharsSpinner = JSpinner(SpinnerNumberModel(2500, 500, 16000, 500))
-    private val wholeFileMaxCharsSpinner = JSpinner(SpinnerNumberModel(12000, 4000, 64000, 1000))
+    private val wholeFileMaxCharsSpinner = JSpinner(SpinnerNumberModel(12000, 0, 64000, 1000))
     private val disabledLanguagesField = JBTextField()
 
     private val testConnectionBtn = JButton("测试连接")
@@ -226,7 +226,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
         addLabeledRow("Chat Max Tokens (0=按思考档位):", chatMaxTokensSpinner)
         addLabeledRow("Prefix 上下文上限 (字符):", maxPrefixCharsSpinner)
         addLabeledRow("Suffix 上下文上限 (字符):", maxSuffixCharsSpinner)
-        addLabeledRow("整文件阈值 (字符):", wholeFileMaxCharsSpinner)
+        addLabeledRow("整文件阈值 (字符, 0=关闭):", wholeFileMaxCharsSpinner)
         addLabeledRow("禁用语言 (disabledLanguages):", disabledLanguagesField)
 
         val testRow = JPanel(FlowLayout(FlowLayout.LEFT, 0, 0)).apply {
@@ -308,7 +308,16 @@ class DsSettingsConfigurable : SearchableConfigurable {
         state.chatMaxTokens = (chatMaxTokensSpinner.value as Number).toInt()
         state.maxPrefixChars = (maxPrefixCharsSpinner.value as Number).toInt()
         state.maxSuffixChars = (maxSuffixCharsSpinner.value as Number).toInt()
-        state.wholeFileMaxChars = (wholeFileMaxCharsSpinner.value as Number).toInt()
+        val rawWholeFileMaxChars = (wholeFileMaxCharsSpinner.value as Number).toInt()
+        val normalizedWholeFileMaxChars = if (rawWholeFileMaxChars <= 0) {
+            0
+        } else {
+            rawWholeFileMaxChars.coerceIn(2000, 64000)
+        }
+        state.wholeFileMaxChars = normalizedWholeFileMaxChars
+        if (rawWholeFileMaxChars != normalizedWholeFileMaxChars) {
+            wholeFileMaxCharsSpinner.value = normalizedWholeFileMaxChars
+        }
         state.disabledLanguages = normalizedDisabledLangs
 
         // Normalize blank/untrimmed inputs back into UI controls so isModified() becomes false immediately.
@@ -405,7 +414,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
         chatMaxTokensSpinner.value = state.chatMaxTokens.coerceIn(0, 32000)
         maxPrefixCharsSpinner.value = (if (state.maxPrefixChars > 0) state.maxPrefixChars else 8000).coerceIn(1000, 32000)
         maxSuffixCharsSpinner.value = (if (state.maxSuffixChars > 0) state.maxSuffixChars else 2500).coerceIn(500, 16000)
-        wholeFileMaxCharsSpinner.value = (if (state.wholeFileMaxChars > 0) state.wholeFileMaxChars else 12000).coerceIn(4000, 64000)
+        wholeFileMaxCharsSpinner.value = if (state.wholeFileMaxChars <= 0) 0 else state.wholeFileMaxChars.coerceIn(2000, 64000)
         disabledLanguagesField.text = state.disabledLanguages ?: ""
 
         val cachedKey = DsCredentialStore.getCachedSafeKey()?.takeIf { it.isNotEmpty() }

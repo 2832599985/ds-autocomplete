@@ -81,6 +81,7 @@ object JavaPsiContextExtractor {
 
     private val RE_LEADING_AT_PATH = Regex("^@([A-Za-z_][\\w$]*(?:\\.[A-Za-z_][\\w$]*)*)")
     private val RE_ACCESS_LEVEL_NONE = Regex("\\bNONE\\b")
+    private val RE_SIBLING_MAIN_SIG = Regex("\\bmain\\s*\\(")
 
     private inline fun <T> safePsi(defaultValue: T, block: () -> T): T {
         return try {
@@ -165,13 +166,25 @@ object JavaPsiContextExtractor {
         return parts.joinToString(" > ")
     }
 
+    private fun formatPsiVisibility(owner: PsiModifierListOwner): String = when {
+        owner.hasModifierProperty(PsiModifier.PUBLIC) -> "public"
+        owner.hasModifierProperty(PsiModifier.PROTECTED) -> "protected"
+        owner.hasModifierProperty(PsiModifier.PRIVATE) -> "private"
+        else -> ""
+    }
+
+    private fun formatPsiClassKind(psiClass: PsiClass): String = when {
+        psiClass.isAnnotationType -> "@interface"
+        psiClass.isInterface -> "interface"
+        psiClass.isEnum -> "enum"
+        psiClass.isRecord -> "record"
+        else -> "class"
+    }
+
     private fun formatVisibilityAndClassMods(owner: PsiModifierListOwner): String {
         val mods = mutableListOf<String>()
-        when {
-            owner.hasModifierProperty(PsiModifier.PUBLIC) -> mods.add("public")
-            owner.hasModifierProperty(PsiModifier.PROTECTED) -> mods.add("protected")
-            owner.hasModifierProperty(PsiModifier.PRIVATE) -> mods.add("private")
-        }
+        val vis = formatPsiVisibility(owner)
+        if (vis.isNotEmpty()) mods.add(vis)
         if (owner.hasModifierProperty(PsiModifier.STATIC)) mods.add("static")
         if (owner.hasModifierProperty(PsiModifier.ABSTRACT) && !(owner is PsiClass && owner.isInterface)) {
             mods.add("abstract")
@@ -184,13 +197,7 @@ object JavaPsiContextExtractor {
     }
 
     private fun formatClassScopeHeader(psiClass: PsiClass, name: String): String {
-        val kind = when {
-            psiClass.isAnnotationType -> "@interface"
-            psiClass.isInterface -> "interface"
-            psiClass.isEnum -> "enum"
-            psiClass.isRecord -> "record"
-            else -> "class"
-        }
+        val kind = formatPsiClassKind(psiClass)
         val mods = formatVisibilityAndClassMods(psiClass)
         val base = listOf(mods, kind, name).filter { it.isNotEmpty() }.joinToString(" ")
         val logDecl = detectLombokLogField(psiClass)
@@ -199,11 +206,8 @@ object JavaPsiContextExtractor {
 
     private fun formatMethodScopeHeader(method: PsiMethod): String {
         val mods = mutableListOf<String>()
-        when {
-            method.hasModifierProperty(PsiModifier.PUBLIC) -> mods.add("public")
-            method.hasModifierProperty(PsiModifier.PROTECTED) -> mods.add("protected")
-            method.hasModifierProperty(PsiModifier.PRIVATE) -> mods.add("private")
-        }
+        val vis = formatPsiVisibility(method)
+        if (vis.isNotEmpty()) mods.add(vis)
         if (method.hasModifierProperty(PsiModifier.STATIC)) mods.add("static")
         if (method.hasModifierProperty(PsiModifier.DEFAULT)) mods.add("default")
         val ret = if (method.isConstructor) "" else safeTypeText(method.returnType)
@@ -211,6 +215,66 @@ object JavaPsiContextExtractor {
         val modStr = mods.joinToString(" ")
         val head = if (ret.isNotEmpty()) "$ret ${method.name}($params)" else "${method.name}($params)"
         return if (modStr.isNotEmpty()) "$modStr $head" else head
+    }
+
+    private fun siblingMethodPriority(method: PsiMethod): Int = safePsi(3) {
+        val isMain = method.name == "main"
+        val isStatic = method.hasModifierProperty(PsiModifier.STATIC)
+        val isPublic = method.hasModifierProperty(PsiModifier.PUBLIC)
+        when {
+            isMain && isStatic -> 0
+            isMain -> 1
+            isPublic && isStatic -> 2
+            else -> 3
+        }
+    }
+
+    private fun hasMainMethod(psiClass: PsiClass): Boolean = safePsi(false) {
+        psiClass.methods.any { m ->
+            safePsi(false) { !m.isConstructor && m.name == "main" }
+        }
+    }
+
+    private fun buildSiblingClassSummaries(target: PsiClass, psiFile: PsiJavaFile): List<String> {
+        val fileClasses = safePsi(emptyArray<PsiClass>()) { psiFile.classes }
+        if (fileClasses.isEmpty()) return emptyList()
+        val eligibleSiblings = fileClasses
+            .asSequence()
+            .filter { other ->
+                other !== target &&
+                    other != target &&
+                    other !is PsiAnonymousClass &&
+                    safePsi(false) { other.isValid } &&
+                    safePsi("") { other.name.orEmpty() }.isNotBlank()
+            }
+            .toList()
+        if (eligibleSiblings.isEmpty()) return emptyList()
+
+        val prioritizedSiblings = eligibleSiblings
+            .sortedBy { other -> if (hasMainMethod(other)) 0 else 1 }
+            .take(3)
+
+        val summaries = ArrayList<String>(prioritizedSiblings.size)
+        for (other in prioritizedSiblings) {
+            val sibName = safePsi("") { other.name.orEmpty() }
+            if (sibName.isBlank()) continue
+            val vis = safePsi("") { formatPsiVisibility(other) }
+            val kind = safePsi("class") { formatPsiClassKind(other) }
+            val header = listOf("sibling", vis, kind, sibName)
+                .filter { it.isNotEmpty() }
+                .joinToString(" ")
+            val sibMethods = safePsi(emptyArray<PsiMethod>()) { other.methods }
+                .asSequence()
+                .filter { !safePsi(false) { it.isConstructor } }
+                .sortedBy { siblingMethodPriority(it) }
+                .mapNotNull { m -> safePsi("") { formatMethodCompact(m) }.takeIf { it.isNotEmpty() } }
+                .take(4)
+                .toList()
+            val methodsStr = joinWithinBudget(sibMethods, ", ", 220)
+            val summary = if (methodsStr.isNotEmpty()) "$header ($methodsStr)" else header
+            summaries.add(summary)
+        }
+        return summaries
     }
 
     private fun buildClassOutline(enclosingClass: PsiClass?, psiFile: PsiJavaFile): String {
@@ -221,13 +285,7 @@ object JavaPsiContextExtractor {
                 ?: return ""
         }
         val clsName = target.name ?: return ""
-        val kind = when {
-            target.isAnnotationType -> "@interface"
-            target.isInterface -> "interface"
-            target.isEnum -> "enum"
-            target.isRecord -> "record"
-            else -> "class"
-        }
+        val kind = formatPsiClassKind(target)
         val parts = mutableListOf<String>()
         parts.add("$kind $clsName")
 
@@ -330,7 +388,35 @@ object JavaPsiContextExtractor {
             if (sig.isNotEmpty()) parts.add(sig)
         }
 
-        return joinWithinBudget(parts, " | ", MAX_OUTLINE_CHARS)
+        val siblingSummaries = buildSiblingClassSummaries(target, psiFile)
+        if (siblingSummaries.isEmpty()) {
+            return joinWithinBudget(parts, " | ", MAX_OUTLINE_CHARS)
+        }
+        val mainSiblings = siblingSummaries.filter { RE_SIBLING_MAIN_SIG.containsMatchIn(it) }
+        val otherSiblings = siblingSummaries.filterNot { RE_SIBLING_MAIN_SIG.containsMatchIn(it) }
+        val orderedSiblings = mainSiblings + otherSiblings
+        val rawSiblingReserve = orderedSiblings.sumOf { it.length + 3 }
+        val mainSiblingNeeded = mainSiblings.sumOf { it.length + 3 }
+        val siblingReserve = maxOf(minOf(rawSiblingReserve, 320), mainSiblingNeeded)
+        val minTargetBudget = if (mainSiblings.isEmpty()) {
+            300
+        } else {
+            minOf(300, (MAX_OUTLINE_CHARS - mainSiblingNeeded).coerceAtLeast(80))
+        }
+        val targetBudget = (MAX_OUTLINE_CHARS - siblingReserve).coerceAtLeast(minTargetBudget)
+        var targetOutline = joinWithinBudget(parts, " | ", targetBudget)
+        if (mainSiblings.isNotEmpty() && targetOutline.isNotEmpty() && targetOutline.length + mainSiblingNeeded > MAX_OUTLINE_CHARS) {
+            val remainingForTarget = MAX_OUTLINE_CHARS - mainSiblingNeeded
+            targetOutline = if (remainingForTarget >= 16) {
+                joinWithinBudget(parts, " | ", remainingForTarget)
+            } else {
+                ""
+            }
+        }
+        val combined = ArrayList<String>(1 + orderedSiblings.size)
+        if (targetOutline.isNotEmpty()) combined.add(targetOutline)
+        combined.addAll(orderedSiblings)
+        return joinWithinBudget(combined, " | ", MAX_OUTLINE_CHARS)
     }
 
     private fun prevNonWsSibling(el: PsiElement?): PsiElement? {

@@ -87,7 +87,7 @@ class DsSettingsState : BaseState() {
     fun toContextOptions(): ContextOptions = ContextOptions(
         maxPrefixChars = maxPrefixChars.coerceAtLeast(500),
         maxSuffixChars = maxSuffixChars.coerceAtLeast(200),
-        wholeFileMaxChars = wholeFileMaxChars.coerceAtLeast(2000),
+        wholeFileMaxChars = if (wholeFileMaxChars <= 0) 0 else wholeFileMaxChars.coerceAtLeast(2000),
         multiLine = multiLine,
         commentToCode = commentToCode,
         skipInString = skipInString,

@@ -1,5 +1,6 @@
 package com.dsautocomplete.unit
 
+import com.dsautocomplete.core.context.CompletionScopePlanner
 import com.dsautocomplete.core.lexer.BraceReconciler
 import com.dsautocomplete.core.model.DocumentSnapshot
 import com.dsautocomplete.core.model.DsConstants
@@ -1288,5 +1289,86 @@ class DeepSeekTransportMockTest {
             release3.countDown()
             pool.shutdownNow()
         }
+    }
+
+    @Test
+    fun chatFimSystemPromptIncludesSuppressMainHintOnlyWhenScopePlanSuppressesDuplicateMain() {
+        val suppressMainHint =
+            "Note: this file already defines a main() entry point; do NOT generate another main() method here — suggest a field, constructor, or helper method appropriate for this class instead."
+
+        queue.add { ex, _ -> writeSse(ex, listOf("public void helper() {}"), mode = "chat") }
+        queue.add { ex, _ -> writeSse(ex, listOf("public static void main(String[] args) {}"), mode = "chat") }
+
+        val transport = DeepSeekTransport()
+
+        val withMainText = """
+            public class MainHost {
+                public static void main(String[] args) {
+                    System.out.println("ok");
+                }
+            }
+            class Worker {
+                
+            }
+        """.trimIndent()
+        val withMainCaret = withMainText.indexOf("    \n}") + 4
+        val withMainDoc = DocumentSnapshot("file:///MainHost.java", "MainHost.java", withMainText, "java")
+        val withMainBraceCtx = BraceReconciler.analyzeCursorBraceContext(withMainDoc, withMainCaret)
+        val suppressPlan = CompletionScopePlanner.plan(withMainDoc, withMainCaret, withMainBraceCtx)
+        assertTrue(suppressPlan.suppressDuplicateMain)
+
+        val out1 = transport.requestFIM(
+            prompt = withMainText.substring(0, withMainCaret),
+            suffix = withMainText.substring(withMainCaret),
+            cfg = TransportConfig(
+                apiBase = "$baseUrl/v1/chat/completions",
+                apiKey = "test-key",
+                model = "deepseek-v4.1-flash",
+                maxTokens = suppressPlan.maxTokens,
+                multiLine = suppressPlan.multiLine,
+                scopePlan = suppressPlan,
+            ),
+            languageId = "java",
+            braceCtx = withMainBraceCtx,
+        )
+        assertEquals("public void helper() {}", out1)
+
+        val withoutMainText = """
+            class FreshApp {
+                
+            }
+        """.trimIndent()
+        val withoutMainCaret = withoutMainText.indexOf("    \n}") + 4
+        val withoutMainDoc = DocumentSnapshot("file:///FreshApp.java", "FreshApp.java", withoutMainText, "java")
+        val withoutMainBraceCtx = BraceReconciler.analyzeCursorBraceContext(withoutMainDoc, withoutMainCaret)
+        val allowPlan = CompletionScopePlanner.plan(withoutMainDoc, withoutMainCaret, withoutMainBraceCtx)
+        assertFalse(allowPlan.suppressDuplicateMain)
+
+        val out2 = transport.requestFIM(
+            prompt = withoutMainText.substring(0, withoutMainCaret),
+            suffix = withoutMainText.substring(withoutMainCaret),
+            cfg = TransportConfig(
+                apiBase = "$baseUrl/v1/chat/completions",
+                apiKey = "test-key",
+                model = "deepseek-v4.1-flash",
+                maxTokens = allowPlan.maxTokens,
+                multiLine = allowPlan.multiLine,
+                scopePlan = allowPlan,
+            ),
+            languageId = "java",
+            braceCtx = withoutMainBraceCtx,
+        )
+        assertEquals("public static void main(String[] args) {}", out2)
+
+        assertEquals(2, recorded.size)
+        @Suppress("UNCHECKED_CAST")
+        val msgsWithMain = recorded[0].jsonBody!!["messages"] as List<Map<String, Any?>>
+        val sysWithMain = msgsWithMain[0]["content"] as String
+        assertTrue(sysWithMain.contains(suppressMainHint), "Expected suppressMainHint in system prompt:\n$sysWithMain")
+
+        @Suppress("UNCHECKED_CAST")
+        val msgsWithoutMain = recorded[1].jsonBody!!["messages"] as List<Map<String, Any?>>
+        val sysWithoutMain = msgsWithoutMain[0]["content"] as String
+        assertFalse(sysWithoutMain.contains(suppressMainHint), "Did not expect suppressMainHint in system prompt:\n$sysWithoutMain")
     }
 }

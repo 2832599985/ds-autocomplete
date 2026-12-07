@@ -1242,16 +1242,27 @@ function parseOutlineDeclByLang(text, languageId, topKind) {
 
 function extractJavaOutline(text) {
   const sigs = [];
+  const extraEntries = [];
   const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
   const scanState = { inBlockComment: false, inTextBlock: false };
   const braceStack = []; // "type" | "block"
-  for (let i = 0; i < lines.length && sigs.length < 30; i++) {
+  const MAX_OUTLINE_SIGS = 30;
+  const MAX_EXTRA_SIGS = 10;
+  const isMainMethodDecl = (decl) =>
+    Boolean(decl && decl.kind === "method" && /^void\s+main\s*\(/.test(decl.outline));
+  let activeExtraTopType = null;
+
+  for (let i = 0; i < lines.length; i++) {
     const rawLine = lines[i];
     const wasInCmt = scanState.inBlockComment || scanState.inTextBlock;
     const { code, openBraces, closeBraces } = scanJavaLineBraces(rawLine, scanState);
     const t = code.trim();
     const top = braceStack[braceStack.length - 1];
     let pushedKind = null;
+
+    if (braceStack.length === 0) {
+      activeExtraTopType = null;
+    }
 
     if (!wasInCmt && t && top !== "block") {
       let joined = t;
@@ -1276,7 +1287,18 @@ function extractJavaOutline(text) {
       }
       const decl = parseJavaDeclHeader(joined);
       if (decl) {
-        sigs.push(decl.outline);
+        const isTopLevelType = decl.kind === "type" && braceStack.length === 0;
+        const isMain = isMainMethodDecl(decl);
+        if (sigs.length < MAX_OUTLINE_SIGS) {
+          sigs.push({ text: decl.outline, priority: isTopLevelType || isMain });
+        } else if (isTopLevelType) {
+          const typeEntry = { text: decl.outline, priority: false };
+          extraEntries.push(typeEntry);
+          activeExtraTopType = typeEntry;
+        } else if (isMain) {
+          if (activeExtraTopType) activeExtraTopType.priority = true;
+          extraEntries.push({ text: decl.outline, priority: true });
+        }
         if (lastIdx > i) {
           for (let j = i + 1; j <= lastIdx; j++) {
             const p = scanJavaLineBraces(lines[j], scanState);
@@ -1287,16 +1309,50 @@ function extractJavaOutline(text) {
           continue;
         }
         pushedKind = decl.kind === "type" ? "type" : "block";
-      } else if (top === "type" && t.endsWith(";")) {
+      } else if (sigs.length < MAX_OUTLINE_SIGS && top === "type" && t.endsWith(";")) {
         const fieldSig = parseJavaFieldDecl(t);
-        if (fieldSig) sigs.push(fieldSig);
+        if (fieldSig) sigs.push({ text: fieldSig, priority: false });
       }
     }
 
     for (let k = 0; k < openBraces; k++) braceStack.push(pushedKind || "block");
     for (let k = 0; k < closeBraces; k++) braceStack.pop();
   }
-  return sigs.join(" | ");
+
+  if (extraEntries.length === 0) {
+    return sigs.map((s) => s.text).join(" | ");
+  }
+
+  const chosen = new Array(extraEntries.length).fill(false);
+  let chosenCount = 0;
+  for (let idx = 0; idx < extraEntries.length && chosenCount < MAX_EXTRA_SIGS; idx++) {
+    if (extraEntries[idx].priority) {
+      chosen[idx] = true;
+      chosenCount++;
+    }
+  }
+  for (let idx = 0; idx < extraEntries.length && chosenCount < MAX_EXTRA_SIGS; idx++) {
+    if (!chosen[idx]) {
+      chosen[idx] = true;
+      chosenCount++;
+    }
+  }
+  const extraSigs = [];
+  for (let idx = 0; idx < extraEntries.length; idx++) {
+    if (chosen[idx]) extraSigs.push(extraEntries[idx].text);
+  }
+
+  let toDrop = extraSigs.length;
+  const kept = [];
+  for (let idx = sigs.length - 1; idx >= 0; idx--) {
+    if (toDrop > 0 && !sigs[idx].priority) {
+      toDrop--;
+      continue;
+    }
+    kept.push(sigs[idx].text);
+  }
+  kept.reverse();
+  return kept.concat(extraSigs).join(" | ");
 }
 
 function hasUnclosedParen(s) {

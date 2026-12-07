@@ -58,6 +58,7 @@ data class CompletionScopePlan(
     val stopOnBalancedDoubleNewline: Boolean = true,
     val singleMemberBlock: Boolean = false,
     val promptScopeHint: String = "",
+    val suppressDuplicateMain: Boolean = false,
 )
 
 enum class ThinkingLevel(

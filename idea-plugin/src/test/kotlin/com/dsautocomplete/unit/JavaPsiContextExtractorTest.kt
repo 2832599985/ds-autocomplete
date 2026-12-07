@@ -1100,4 +1100,111 @@ class JavaPsiContextExtractorTest {
         assertTrue(repoOutline.contains("interface OrderRepository"), repoOutline)
         assertTrue(repoOutline.contains("JpaRepository<Order, Long>"), repoOutline)
     }
+
+    @Test
+    fun siblingClassSummariesPreserveMainAcrossMethodCapSiblingCapAndBudgetPressure() {
+        val voidType = simpleType("void", "void")
+        val strArrayType = simpleType("java.lang.String[]", "String[]")
+        val strType = simpleType("java.lang.String", "String")
+
+        fun mockStaticMain(): PsiMethod {
+            val (st, m) = mockMethod(
+                name = "main",
+                retType = voidType,
+                visibility = PsiModifier.PUBLIC,
+                params = listOf("args" to strArrayType),
+            )
+            st.handlers["hasModifierProperty"] = { args ->
+                val mod = args?.getOrNull(0)
+                mod == PsiModifier.PUBLIC || mod == PsiModifier.STATIC
+            }
+            return m
+        }
+
+        // Case 1: Sibling class has >4 preceding helper methods before main(String[] args)
+        val manyHelpers = (1..6).map { i -> mockMethod("helper$i", voidType).second }
+        val (_, sibManyCls) = mockClass(
+            name = "EntryWithHelpers",
+            methods = manyHelpers + mockStaticMain(),
+        )
+        val (target1State, target1Cls) = mockClass(
+            name = "Worker",
+            methods = listOf(mockMethod("work", voidType).second),
+        )
+        val leaf1State = NodeState("Leaf1")
+        val leaf1 = makeProxy<PsiElement>(leaf1State)
+        linkChild(target1State, target1Cls, leaf1State, leaf1)
+        val file1State = NodeState("File(Worker.java)")
+        file1State.handlers["getTextLength"] = { 200 }
+        file1State.handlers["findElementAt"] = { leaf1 }
+        file1State.handlers["getClasses"] = { arrayOf(sibManyCls, target1Cls) }
+        val file1 = makeProxy<PsiJavaFile>(file1State)
+        linkChild(file1State, file1, target1State, target1Cls)
+
+        val outline1 = JavaPsiContextExtractor.extract(file1, 50).classOutline
+        assertTrue(outline1.contains("sibling") && outline1.contains("EntryWithHelpers"), outline1)
+        assertTrue(outline1.contains("main(String[] args)"), "main() must not be crowded out by >4 preceding helpers: $outline1")
+        assertTrue(outline1.length <= 900, "Outline must stay within MAX_OUTLINE_CHARS=900: ${outline1.length}")
+
+        // Case 2: 4th sibling class defines main(String[] args)
+        val (_, sibA) = mockClass(name = "AlphaHelper", methods = listOf(mockMethod("alpha", voidType).second))
+        val (_, sibB) = mockClass(name = "BetaHelper", methods = listOf(mockMethod("beta", voidType).second))
+        val (_, sibC) = mockClass(name = "GammaHelper", methods = listOf(mockMethod("gamma", voidType).second))
+        val (_, sibFourthMain) = mockClass(name = "AppMain", methods = listOf(mockStaticMain()))
+        val (target2State, target2Cls) = mockClass(
+            name = "TargetSvc",
+            methods = listOf(mockMethod("execute", voidType).second),
+        )
+        val leaf2State = NodeState("Leaf2")
+        val leaf2 = makeProxy<PsiElement>(leaf2State)
+        linkChild(target2State, target2Cls, leaf2State, leaf2)
+        val file2State = NodeState("File(TargetSvc.java)")
+        file2State.handlers["getTextLength"] = { 200 }
+        file2State.handlers["findElementAt"] = { leaf2 }
+        file2State.handlers["getClasses"] = { arrayOf(sibA, sibB, sibC, sibFourthMain, target2Cls) }
+        val file2 = makeProxy<PsiJavaFile>(file2State)
+        linkChild(file2State, file2, target2State, target2Cls)
+
+        val outline2 = JavaPsiContextExtractor.extract(file2, 50).classOutline
+        assertTrue(outline2.contains("sibling") && outline2.contains("AppMain"), "4th sibling with main() must be prioritized: $outline2")
+        assertTrue(outline2.contains("main(String[] args)"), outline2)
+        assertTrue(outline2.length <= 900, "Outline must stay within MAX_OUTLINE_CHARS=900: ${outline2.length}")
+
+        // Case 3: targetOutline approaches targetBudget and multiple long sibling summaries exceed 320 chars
+        val longTargetMethods = (1..12).map { i ->
+            mockMethod(
+                name = "computeLongBusinessStep$i",
+                retType = strType,
+                params = listOf("customerAccountId" to strType, "requestPayload" to strType),
+            ).second
+        }
+        val (target3State, target3Cls) = mockClass(
+            name = "LargeOrderProcessor",
+            methods = longTargetMethods,
+        )
+        val longSib1Methods = (1..4).map { i ->
+            mockMethod("longSiblingHelperOne_$i", strType, params = listOf("valueParam$i" to strType)).second
+        }
+        val longSib2Methods = (1..4).map { i ->
+            mockMethod("longSiblingHelperTwo_$i", strType, params = listOf("inputParam$i" to strType)).second
+        }
+        val (_, longSib1) = mockClass(name = "LongSiblingOne", methods = longSib1Methods)
+        val (_, longSib2) = mockClass(name = "LongSiblingTwo", methods = longSib2Methods)
+        val (_, sibMainLate) = mockClass(name = "LateEntryRunner", methods = listOf(mockStaticMain()))
+
+        val leaf3State = NodeState("Leaf3")
+        val leaf3 = makeProxy<PsiElement>(leaf3State)
+        linkChild(target3State, target3Cls, leaf3State, leaf3)
+        val file3State = NodeState("File(LargeOrderProcessor.java)")
+        file3State.handlers["getTextLength"] = { 500 }
+        file3State.handlers["findElementAt"] = { leaf3 }
+        file3State.handlers["getClasses"] = { arrayOf(target3Cls, longSib1, longSib2, sibMainLate) }
+        val file3 = makeProxy<PsiJavaFile>(file3State)
+        linkChild(file3State, file3, target3State, target3Cls)
+
+        val outline3 = JavaPsiContextExtractor.extract(file3, 80).classOutline
+        assertTrue(outline3.length <= 900, "Outline must stay within MAX_OUTLINE_CHARS=900: ${outline3.length}")
+        assertTrue(outline3.contains("sibling") && outline3.contains("LateEntryRunner"), "main-bearing sibling must survive budget pressure: $outline3")
+        assertTrue(outline3.contains("main(String[] args)"), "main() signature must survive budget pressure: $outline3")
+    }
 }

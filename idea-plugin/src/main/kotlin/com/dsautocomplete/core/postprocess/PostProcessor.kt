@@ -56,6 +56,7 @@ object PostProcessor {
     private val RE_TRAILING_EXPECTS_OPERAND = Regex(
         "\\b(?:new|return|throw|yield|else|in|instanceof|is|as|extends|implements|throws|case|default|typeof|sizeof|await|delete|const|final|static|var|val|int|long|double|float|boolean|char|byte|short|void)\\z"
     )
+    private val RE_TRAILING_PARTIAL_WORD = Regex("[A-Za-z0-9_\$]+\\z")
 
     private data class LineMetrics(
         val paren: Int,
@@ -773,6 +774,22 @@ object PostProcessor {
             bCtx = bCtx,
             scopePlan = scopePlan,
         )
+
+        if (scopePlan?.suppressDuplicateMain == true) {
+            var hitsMainDecl = CompletionScopePlanner.containsEntryPointMainDecl(beforeOnLineCur + out, langId)
+            if (!hitsMainDecl &&
+                options.replacePartialWord &&
+                (!bCtx.isBraceLang || bCtx.inCodeContext) &&
+                !CodeLexer.isCommentLine(beforeOnLineCur, langId) &&
+                RE_TRAILING_PARTIAL_WORD.containsMatchIn(beforeOnLineCur)
+            ) {
+                val lineWithoutPartial = beforeOnLineCur.replace(RE_TRAILING_PARTIAL_WORD, "")
+                hitsMainDecl = CompletionScopePlanner.containsEntryPointMainDecl(lineWithoutPartial + out, langId)
+            }
+            if (hitsMainDecl) {
+                return ""
+            }
+        }
 
         return out
     }

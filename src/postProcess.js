@@ -29,6 +29,7 @@ const { config, dbg } = require("./config");
 const { scanCodeBrackets, analyzeCursorBraceContext } = require("./lexer");
 const {
   computeForHeaderParenDepthBeforeCaret,
+  containsEntryPointMainDecl,
   trimCompletionToScope,
 } = require("./scopePlanner");
 
@@ -599,6 +600,10 @@ function postProcessCompletion(cleaned, document, position, braceCtx = null, opt
   }
   const bCtx = resolvedBraceCtx || analyzeCursorBraceContext(document, position);
   const langId = normalizeLanguageId(document.languageId);
+  const replacePartialWord =
+    resolvedOptions && typeof resolvedOptions.replacePartialWord === "boolean"
+      ? resolvedOptions.replacePartialWord
+      : Boolean(config().get("replacePartialWord"));
 
   const curLine = safeLineAt(document, position.line).text;
   const charIdx = position.character;
@@ -664,7 +669,7 @@ function postProcessCompletion(cleaned, document, position, braceCtx = null, opt
       }
     }
     // 0b. 行内重叠: 补全开头与光标前文本尾部重叠
-    if (!config().get("replacePartialWord")) {
+    if (!replacePartialWord) {
       const before = document
         .getText(new vscode.Range(new vscode.Position(0, 0), position))
         .replace(/\r\n?/g, "\n");
@@ -1092,6 +1097,24 @@ function postProcessCompletion(cleaned, document, position, braceCtx = null, opt
     suffix,
     prefixText: prefixToCaret,
   });
+
+  // 6. Anti-duplicate-main guard when the file already defines an entry point elsewhere
+  if (scopePlan && scopePlan.suppressDuplicateMain) {
+    let hitsMainDecl = containsEntryPointMainDecl(beforeOnLineCur + cleaned, langId);
+    if (
+      !hitsMainDecl &&
+      replacePartialWord &&
+      (!bCtx.isBraceLang || bCtx.inCodeContext) &&
+      !isCommentLine(beforeOnLineCur, langId) &&
+      /[A-Za-z0-9_$]+$/.test(beforeOnLineCur)
+    ) {
+      const lineWithoutPartial = beforeOnLineCur.replace(/[A-Za-z0-9_$]+$/, "");
+      hitsMainDecl = containsEntryPointMainDecl(lineWithoutPartial + cleaned, langId);
+    }
+    if (hitsMainDecl) {
+      return "";
+    }
+  }
 
   return cleaned;
 }
