@@ -83,15 +83,15 @@ const RE_MAIN_COMMENT_INTENT = /\bmain\b|主方法|入口/i;
 const RE_JAVA_STATIC_MAIN =
   /^(?:(?:public|protected|private|final|strictfp|synchronized)\s+)*static\s+(?:(?:public|protected|private|final|strictfp|synchronized)\s+)*void\s+main\s*\(/;
 const RE_JAVA_INSTANCE_MAIN =
-  /^(?:(?:public|protected|private|final)\s+)?void\s+main\s*\(\s*(?:(?:final\s+)?String\s*(?:\[\s*\]|\.\.\.)\s*[A-Za-z_]\w*|(?:final\s+)?String\s+[A-Za-z_]\w*\s*\[\s*\])?\s*\)/;
+  /^(?:(?:public|protected|private|final|strictfp|synchronized)\s+)*void\s+main\s*\(\s*(?:(?:final\s+)?String(?:\s*(?:\[\s*\]|\.\.\.)\s*[A-Za-z_$][\w$]*|\s+[A-Za-z_$][\w$]*\s*\[\s*\]))?\s*\)/;
 const RE_KOTLIN_MAIN =
   /^(?:(?:public|private|internal)\s+)?(?:suspend\s+)?fun\s+main\s*\(/;
 const RE_CSHARP_MAIN =
-  /^(?:(?:public|private|internal|async)\s+)*static\s+(?:(?:public|private|internal|async)\s+)*(?:void|int|Task(?:\s*<\s*int\s*>)?)\s+Main\s*\(/;
+  /^(?:(?:public|private|internal|protected|async)\s+)*static\s+(?:(?:public|protected|private|internal|async)\s+)*(?:void|int|Task(?:\s*<\s*int\s*>)?)\s+Main\s*\(/;
 const RE_GO_MAIN = /^func\s+main\s*\(\s*\)/;
 const RE_RUST_MAIN = /^(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?fn\s+main\s*\(\s*\)/;
 const RE_C_MAIN = /^(?:int|void)\s+main\s*\(/;
-const RE_PYTHON_MAIN = /^if\s+__name__\s*==\s*['"]__main__['"]\s*:/;
+const RE_PYTHON_MAIN = /^if\s+(?:\(\s*)?__name__\s*==\s*['"]__main__['"](?:\s*\))?\s*:/;
 
 function leadingWhitespace(line) {
   const m = String(line || "").match(/^[ \t]*/);
@@ -1024,7 +1024,7 @@ function stripCommentsOnLineWithState(line, normLang, prevState) {
   const n = line.length;
   let i = 0;
   let quote = prevState ? prevState.inQuote : null;
-  let escape = Boolean(prevState && prevState.quoteEscape);
+  let escape = Boolean(prevState && prevState.escapeNext);
 
   while (i < n) {
     const c = line[i];
@@ -1528,60 +1528,312 @@ function matchesEntryPointDeclLine(declHead, lang) {
   }
 }
 
+function isCppDigitSeparator(s, quoteIdx) {
+  const prev = s[quoteIdx - 1];
+  const next = s[quoteIdx + 1];
+  if (!prev || !next) return false;
+  if (s[quoteIdx + 2] === "'") return false;
+  return /[0-9a-fA-F]/.test(prev) && /[0-9a-fA-F]/.test(next);
+}
+
+function matchesEntryPointMainSegment(seg, lang) {
+  const cleaned = stripLeadingDecoratorsForHeader(seg, lang);
+  if (!cleaned) return false;
+  return matchesEntryPointDeclLine(cleaned, lang);
+}
+
+function lineContainsEntryPointMainDecl(codeOnly, lang, initialQuote = null) {
+  const trimmed = String(codeOnly || "").trim();
+  if (!trimmed || !hasPossibleMainToken(trimmed) || !RE_MAIN_SUBSTR_WORD.test(trimmed)) {
+    return false;
+  }
+  let quote = initialQuote || "";
+  if (!quote && matchesEntryPointMainSegment(trimmed, lang)) {
+    return true;
+  }
+  if (
+    !quote &&
+    (lang === "python" ||
+      (!trimmed.includes("{") && !trimmed.includes("}") && !trimmed.includes(";")))
+  ) {
+    return false;
+  }
+
+  const isRust = lang === "rust";
+  const isCpp = lang === "c" || lang === "cpp";
+  const isGo = lang === "go";
+  let escape = false;
+  let segStart = 0;
+
+  for (let i = 0; i < trimmed.length; i++) {
+    const c = trimmed[i];
+    if (quote) {
+      if (escape) {
+        escape = false;
+        continue;
+      }
+      if (!(isGo && quote === "`") && c === "\\") {
+        escape = true;
+        continue;
+      }
+      if (c === quote) {
+        quote = "";
+      }
+      continue;
+    }
+    if (
+      c === '"' ||
+      (isGo && c === "`") ||
+      (c === "'" && !(isRust && !isRustCharLiteral(trimmed, i)) && !(isCpp && isCppDigitSeparator(trimmed, i)))
+    ) {
+      quote = c;
+      continue;
+    }
+    if (c === "{" || c === "}" || c === ";") {
+      if (i > segStart) {
+        const seg = trimmed.slice(segStart, i).trim();
+        if (seg && matchesEntryPointMainSegment(seg, lang)) return true;
+      }
+      segStart = i + 1;
+    }
+  }
+  if (!quote && segStart < trimmed.length) {
+    const tail = trimmed.slice(segStart).trim();
+    if (tail && matchesEntryPointMainSegment(tail, lang)) return true;
+  }
+  return false;
+}
+
 /** Checks whether source or completion text declares a language entry-point main method. */
 function containsEntryPointMainDecl(text, normLang, opts = null) {
   const lang = normalizeLanguageId(normLang);
   if (!text || !ENTRY_POINT_MAIN_LANGS.has(lang)) return false;
 
-  const normalized = normalizeTextLF(text);
-  if (!hasPossibleMainToken(normalized) || !RE_MAIN_SUBSTR_WORD.test(normalized)) {
+  const normText = normalizeTextLF(text);
+  if (!hasPossibleMainToken(normText) || !RE_MAIN_SUBSTR_WORD.test(normText)) {
     return false;
   }
 
   const skipLine = opts && typeof opts.skipLine === "number" ? opts.skipLine : -1;
-  const lines = normalized.split("\n");
-  let lexState = null;
+  const isPython = lang === "python";
+  const isRust = lang === "rust";
+  const isCpp = lang === "c" || lang === "cpp";
+  const isCsharp = lang === "csharp";
+  const isGo = lang === "go";
+  const isTripleRaw = lang === "kotlin" || lang === "csharp";
+  const isTripleEscaped = lang === "java" || lang === "python";
+  const isSlashLine = !isPython;
+  const isSlashBlock = !isPython;
+  const isHashLang = isPython;
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const prevState = lexState;
-    lexState = scanCodeBrackets(line, lang, prevState).endState;
+  let inBlockComment = false;
+  let inLineComment = false;
+  let inTextBlock = false;
+  let inTripleSingle = false;
+  let rawCloseDelim = "";
+  let inCsharpVerbatim = false;
+  let inQuote = null;
+  let escapeNext = false;
+  let lineIdx = 0;
+  let lineStartInQuote = null;
+  let lineBuf = "";
 
-    if (i === skipLine) continue;
-    if (
-      prevState &&
-      (prevState.inTextBlock ||
-        prevState.inTripleSingle ||
-        prevState.rawCloseDelim ||
-        prevState.inCsharpVerbatim ||
-        prevState.inTemplate)
-    ) {
+  const flushAndCheckLine = () => {
+    const matched =
+      lineIdx !== skipLine && lineBuf.length > 0
+        ? lineContainsEntryPointMainDecl(lineBuf, lang, lineStartInQuote)
+        : false;
+    lineBuf = "";
+    lineIdx++;
+    lineStartInQuote = inQuote;
+    return matched;
+  };
+
+  const n = normText.length;
+  let i = 0;
+  while (i < n) {
+    const c = normText[i];
+    if (c === "\n") {
+      inLineComment = false;
+      const escapedNl = escapeNext;
+      escapeNext = false;
+      if (!(isGo && inQuote === "`") && !escapedNl) {
+        inQuote = null;
+      }
+      if (flushAndCheckLine()) return true;
+      i++;
       continue;
     }
 
-    const codeOnly = stripCommentsOnLineWithState(line, lang, prevState).trim();
-    if (!codeOnly) continue;
-    const declHead = stripLeadingDecoratorsForHeader(codeOnly, lang);
-    if (!declHead) continue;
-
-    if (matchesEntryPointDeclLine(declHead, lang)) {
-      return true;
+    if (inLineComment) {
+      i++;
+      continue;
     }
-    if (lang !== "python" && TYPE_CONTAINER_DECL.test(declHead)) {
-      const openBrace = declHead.indexOf("{");
-      if (openBrace >= 0) {
-        const afterBrace = stripLeadingDecoratorsForHeader(
-          declHead.slice(openBrace + 1).trim(),
-          lang
-        );
-        if (afterBrace && matchesEntryPointDeclLine(afterBrace, lang)) {
-          return true;
+    if (inBlockComment) {
+      if (c === "*" && i + 1 < n && normText[i + 1] === "/") {
+        inBlockComment = false;
+        lineBuf += " ";
+        i += 2;
+      } else {
+        i++;
+      }
+      continue;
+    }
+    if (inTextBlock || inTripleSingle) {
+      const delim = inTextBlock ? '"""' : "'''";
+      if (escapeNext) {
+        escapeNext = false;
+        i++;
+        continue;
+      }
+      if (isTripleEscaped && c === "\\") {
+        escapeNext = true;
+        i++;
+        continue;
+      }
+      if (normText.startsWith(delim, i)) {
+        inTextBlock = false;
+        inTripleSingle = false;
+        lineBuf += " ";
+        i += 3;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    if (rawCloseDelim) {
+      if (normText.startsWith(rawCloseDelim, i)) {
+        const dLen = rawCloseDelim.length;
+        rawCloseDelim = "";
+        lineBuf += " ";
+        i += dLen;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    if (inCsharpVerbatim) {
+      if (c === '"') {
+        if (i + 1 < n && normText[i + 1] === '"') {
+          i += 2;
+          continue;
+        }
+        inCsharpVerbatim = false;
+        lineBuf += " ";
+      }
+      i++;
+      continue;
+    }
+    if (inQuote !== null) {
+      if (!(isGo && inQuote === "`")) {
+        lineBuf += c;
+      }
+      if (escapeNext) {
+        escapeNext = false;
+        i++;
+        continue;
+      }
+      if (!(isGo && inQuote === "`") && c === "\\") {
+        escapeNext = true;
+        i++;
+        continue;
+      }
+      if (c === inQuote) {
+        inQuote = null;
+        if (isGo && c === "`") {
+          lineBuf += " ";
         }
       }
+      i++;
+      continue;
     }
+
+    if (isSlashLine && c === "/" && i + 1 < n && normText[i + 1] === "/") {
+      inLineComment = true;
+      i += 2;
+      continue;
+    }
+    if (isSlashBlock && c === "/" && i + 1 < n && normText[i + 1] === "*") {
+      inBlockComment = true;
+      i += 2;
+      continue;
+    }
+    if (isHashLang && c === "#") {
+      inLineComment = true;
+      i++;
+      continue;
+    }
+    if ((isTripleEscaped || isTripleRaw) && normText.startsWith('"""', i)) {
+      inTextBlock = true;
+      i += 3;
+      continue;
+    }
+    if (isPython && normText.startsWith("'''", i)) {
+      inTripleSingle = true;
+      i += 3;
+      continue;
+    }
+    if (
+      isRust &&
+      (c === "r" || ((c === "b" || c === "c") && i + 1 < n && normText[i + 1] === "r")) &&
+      (i === 0 || !/[A-Za-z0-9_$]/.test(normText[i - 1]))
+    ) {
+      let j = c === "r" ? i + 1 : i + 2;
+      let hashes = 0;
+      while (j < n && normText[j] === "#") {
+        hashes++;
+        j++;
+      }
+      if (j < n && normText[j] === '"') {
+        rawCloseDelim = '"' + "#".repeat(hashes);
+        i = j + 1;
+        continue;
+      }
+    }
+    if (
+      isCpp &&
+      c === "R" &&
+      i + 1 < n &&
+      normText[i + 1] === '"' &&
+      (i === 0 || !/[A-Za-z0-9_$]/.test(normText[i - 1]))
+    ) {
+      const m = normText.slice(i, Math.min(n, i + 32)).match(/^R"([^()\s\\]{0,16})\(/);
+      if (m) {
+        rawCloseDelim = ")" + m[1] + '"';
+        i += m[0].length;
+        continue;
+      }
+    }
+    if (
+      isCsharp &&
+      ((c === "@" && i + 1 < n && normText[i + 1] === '"') ||
+        ((c === "$" || c === "@") &&
+          i + 2 < n &&
+          (normText[i + 1] === "@" || normText[i + 1] === "$") &&
+          normText[i + 2] === '"'))
+    ) {
+      inCsharpVerbatim = true;
+      i += c === "@" && normText[i + 1] === '"' ? 2 : 3;
+      continue;
+    }
+    if (
+      c === '"' ||
+      (isGo && c === "`") ||
+      (c === "'" && !(isRust && !isRustCharLiteral(normText, i)) && !(isCpp && isCppDigitSeparator(normText, i)))
+    ) {
+      inQuote = c;
+      if (!(isGo && c === "`")) {
+        lineBuf += c;
+      }
+      i++;
+      continue;
+    }
+
+    lineBuf += c;
+    i++;
   }
 
-  return false;
+  return flushAndCheckLine();
 }
 
 function hasDirectMainCommentAbove(snap, caretLine, normLang) {

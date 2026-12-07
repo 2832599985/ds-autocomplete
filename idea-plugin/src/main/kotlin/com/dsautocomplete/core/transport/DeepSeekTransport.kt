@@ -10,6 +10,7 @@ import com.dsautocomplete.core.model.DocumentSnapshot
 import com.dsautocomplete.core.model.DsConstants
 import com.dsautocomplete.core.model.RecentEdit
 import com.dsautocomplete.core.model.ThinkingLevel
+import com.dsautocomplete.core.telemetry.CircuitDiagnosticSnapshot
 import com.dsautocomplete.core.telemetry.DsTelemetry
 import java.io.BufferedReader
 import java.io.IOException
@@ -30,13 +31,16 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutionException
-import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
+import kotlin.math.roundToLong
 
 enum class RequestChannel {
     AUTOCOMPLETE,
@@ -80,11 +84,38 @@ class TransportException(
     message: String,
     val statusCode: Int = 0,
     val retryable: Boolean = false,
+    val retryAfterMs: Long? = null,
 ) : RuntimeException(message)
+
+enum class CircuitState {
+    CLOSED,
+    OPEN,
+    HALF_OPEN,
+}
+
+data class CircuitStatus(
+    val apiBase: String,
+    val state: CircuitState,
+    val consecutiveFailures: Int,
+    val backoffStep: Int,
+    val openUntilMs: Long,
+    val cooldownMs: Long,
+    val remainingCooldownMs: Long,
+    val lastError: String = "",
+    val probeInFlight: Boolean = false,
+)
+
+data class CircuitSummary(
+    val openCount: Int,
+    val halfOpenCount: Int,
+    val endpoints: List<CircuitStatus>,
+)
 
 class DeepSeekTransport(
     val telemetry: DsTelemetry = DsTelemetry(),
-) {
+    private val cancelWatcherScheduler: ScheduledExecutorService? = null,
+    internal val nowProvider: () -> Long = { System.currentTimeMillis() },
+) : AutoCloseable {
     private class InFlightHandle {
         val cancelled = AtomicBoolean(false)
         val superseded = AtomicBoolean(false)
@@ -111,6 +142,293 @@ class DeepSeekTransport(
     private val autocompleteHandles = ConcurrentHashMap.newKeySet<InFlightHandle>()
     private val commandHandles = ConcurrentHashMap.newKeySet<InFlightHandle>()
     private val nesHandles = ConcurrentHashMap.newKeySet<InFlightHandle>()
+
+    private data class BreakerEntry(
+        val apiBase: String,
+        var state: CircuitState = CircuitState.CLOSED,
+        var consecutiveFailures: Int = 0,
+        var backoffStep: Int = 0,
+        var openUntilMs: Long = 0L,
+        var cooldownMs: Long = 0L,
+        var lastError: String = "",
+        var probeInFlight: Boolean = false,
+    )
+
+    private data class RequestGuard(
+        val allowed: Boolean,
+        val isHalfOpenProbe: Boolean,
+        val normBase: String,
+    )
+
+    private val circuitLock = Any()
+    private val circuitBreakers = linkedMapOf<String, BreakerEntry>()
+    private val closed = AtomicBoolean(false)
+    private val schedulerLock = Any()
+    @Volatile
+    private var ownedCancelWatcherScheduler: ScheduledExecutorService? = null
+
+    private fun getOrCreateCancelWatcherScheduler(): ScheduledExecutorService? {
+        if (closed.get()) return null
+        if (cancelWatcherScheduler != null) return cancelWatcherScheduler
+        synchronized(schedulerLock) {
+            if (closed.get()) return null
+            val existing = ownedCancelWatcherScheduler
+            if (existing != null) return existing
+            val created = ScheduledThreadPoolExecutor(1) { r ->
+                Thread(r, "ds-transport-cancel-watcher").apply {
+                    isDaemon = true
+                }
+            }.apply {
+                removeOnCancelPolicy = true
+            }
+            ownedCancelWatcherScheduler = created
+            return created
+        }
+    }
+
+    fun isCircuitOpen(apiBase: String): Boolean {
+        val normBase = normalizeApiBase(apiBase)
+        val now = nowProvider()
+        synchronized(circuitLock) {
+            val entry = circuitBreakers[normBase] ?: return false
+            return entry.state == CircuitState.OPEN && now < entry.openUntilMs
+        }
+    }
+
+    fun getCircuitStatus(apiBase: String): CircuitStatus {
+        val normBase = normalizeApiBase(apiBase)
+        val now = nowProvider()
+        synchronized(circuitLock) {
+            return formatCircuitStatus(circuitBreakers[normBase], normBase, now)
+        }
+    }
+
+    fun getCircuitSummary(): CircuitSummary {
+        val now = nowProvider()
+        synchronized(circuitLock) {
+            var openCount = 0
+            var halfOpenCount = 0
+            val list = ArrayList<CircuitStatus>(circuitBreakers.size)
+            for ((normBase, entry) in circuitBreakers) {
+                val status = formatCircuitStatus(entry, normBase, now)
+                when (status.state) {
+                    CircuitState.OPEN -> openCount++
+                    CircuitState.HALF_OPEN -> halfOpenCount++
+                    CircuitState.CLOSED -> {}
+                }
+                list.add(status)
+            }
+            return CircuitSummary(openCount = openCount, halfOpenCount = halfOpenCount, endpoints = list)
+        }
+    }
+
+    fun circuitStateSummary(): CircuitSummary = getCircuitSummary()
+
+    fun getCircuitDiagnosticSnapshots(): List<CircuitDiagnosticSnapshot> =
+        getCircuitSummary().endpoints.map {
+            CircuitDiagnosticSnapshot(
+                apiBase = it.apiBase,
+                state = it.state.name,
+                consecutiveFailures = it.consecutiveFailures,
+                remainingCooldownMs = it.remainingCooldownMs,
+                lastError = it.lastError,
+            )
+        }
+
+    fun resetCircuitBreaker(apiBase: String? = null) {
+        synchronized(circuitLock) {
+            if (!apiBase.isNullOrBlank()) {
+                circuitBreakers.remove(normalizeApiBase(apiBase))
+            } else {
+                circuitBreakers.clear()
+            }
+        }
+    }
+
+    private fun formatCircuitStatus(entry: BreakerEntry?, normBase: String, now: Long): CircuitStatus {
+        if (entry == null) {
+            return CircuitStatus(
+                apiBase = normBase,
+                state = CircuitState.CLOSED,
+                consecutiveFailures = 0,
+                backoffStep = 0,
+                openUntilMs = 0L,
+                cooldownMs = 0L,
+                remainingCooldownMs = 0L,
+            )
+        }
+        val effState: CircuitState
+        val rem: Long
+        if (entry.state == CircuitState.OPEN) {
+            if (now < entry.openUntilMs) {
+                effState = CircuitState.OPEN
+                rem = entry.openUntilMs - now
+            } else {
+                effState = CircuitState.HALF_OPEN
+                rem = 0L
+            }
+        } else {
+            effState = entry.state
+            rem = 0L
+        }
+        return CircuitStatus(
+            apiBase = entry.apiBase,
+            state = effState,
+            consecutiveFailures = entry.consecutiveFailures,
+            backoffStep = entry.backoffStep,
+            openUntilMs = entry.openUntilMs,
+            cooldownMs = entry.cooldownMs,
+            remainingCooldownMs = rem,
+            lastError = entry.lastError,
+            probeInFlight = entry.probeInFlight,
+        )
+    }
+
+    private fun beforeTransportRequest(apiBase: String, channel: RequestChannel): RequestGuard {
+        val normBase = normalizeApiBase(apiBase)
+        val now = nowProvider()
+        var skippedReason: String? = null
+        var skippedDetail = ""
+        val guard = synchronized(circuitLock) {
+            val entry = circuitBreakers[normBase]
+            if (entry == null) {
+                RequestGuard(allowed = true, isHalfOpenProbe = false, normBase = normBase)
+            } else if (entry.state == CircuitState.OPEN) {
+                if (now < entry.openUntilMs) {
+                    if (channel == RequestChannel.COMMAND) {
+                        RequestGuard(allowed = true, isHalfOpenProbe = false, normBase = normBase)
+                    } else {
+                        skippedReason = "circuit_open"
+                        skippedDetail = "$normBase remaining=${entry.openUntilMs - now}ms"
+                        RequestGuard(allowed = false, isHalfOpenProbe = false, normBase = normBase)
+                    }
+                } else {
+                    entry.state = CircuitState.HALF_OPEN
+                    if (channel != RequestChannel.COMMAND) {
+                        entry.probeInFlight = true
+                        RequestGuard(allowed = true, isHalfOpenProbe = true, normBase = normBase)
+                    } else {
+                        RequestGuard(allowed = true, isHalfOpenProbe = false, normBase = normBase)
+                    }
+                }
+            } else if (entry.state == CircuitState.HALF_OPEN) {
+                if (channel != RequestChannel.COMMAND) {
+                    if (entry.probeInFlight) {
+                        skippedReason = "circuit_half_open_busy"
+                        skippedDetail = normBase
+                        RequestGuard(allowed = false, isHalfOpenProbe = false, normBase = normBase)
+                    } else {
+                        entry.probeInFlight = true
+                        RequestGuard(allowed = true, isHalfOpenProbe = true, normBase = normBase)
+                    }
+                } else {
+                    RequestGuard(allowed = true, isHalfOpenProbe = false, normBase = normBase)
+                }
+            } else {
+                RequestGuard(allowed = true, isHalfOpenProbe = false, normBase = normBase)
+            }
+        }
+        val reason = skippedReason
+        if (!guard.allowed && reason != null) {
+            telemetry.bumpCircuitOpenSkips()
+            telemetry.recordDiagnosticEvent(
+                outcome = "skipped",
+                reason = reason,
+                detail = skippedDetail,
+                ts = now,
+            )
+        }
+        return guard
+    }
+
+    private fun isTransientCircuitError(err: TransportException): Boolean {
+        if (err.statusCode == 401 || err.statusCode == 403) return false
+        if (err.statusCode == 429 || err.statusCode in 500..599) return true
+        return err.retryable
+    }
+
+    private fun recordCircuitOutcome(
+        normBase: String,
+        isHalfOpenProbe: Boolean,
+        succeeded: Boolean,
+        cancelled: Boolean,
+        error: TransportException? = null,
+    ) {
+        if (cancelled) {
+            synchronized(circuitLock) {
+                if (isHalfOpenProbe) {
+                    circuitBreakers[normBase]?.probeInFlight = false
+                }
+            }
+            return
+        }
+        if (succeeded) {
+            synchronized(circuitLock) {
+                circuitBreakers[normBase]?.apply {
+                    state = CircuitState.CLOSED
+                    consecutiveFailures = 0
+                    backoffStep = 0
+                    openUntilMs = 0L
+                    cooldownMs = 0L
+                    lastError = ""
+                    probeInFlight = false
+                }
+            }
+            return
+        }
+        if (error == null || !isTransientCircuitError(error)) {
+            synchronized(circuitLock) {
+                if (isHalfOpenProbe) {
+                    circuitBreakers[normBase]?.probeInFlight = false
+                }
+            }
+            return
+        }
+        val now = nowProvider()
+        var openedCooldownMs: Long? = null
+        var openedReason = ""
+        var openedErr = ""
+        synchronized(circuitLock) {
+            val entry = circuitBreakers.getOrPut(normBase) { BreakerEntry(apiBase = normBase) }
+            entry.probeInFlight = false
+            entry.consecutiveFailures += 1
+            entry.lastError = (error.message ?: "HTTP ${error.statusCode}").take(120)
+
+            val retryAfterMs = error.retryAfterMs
+            val has429RetryAfter = error.statusCode == 429 && retryAfterMs != null && retryAfterMs > 0L
+            val fromHalfOpen = entry.state == CircuitState.HALF_OPEN || isHalfOpenProbe
+            val wasOpen = entry.state == CircuitState.OPEN
+            val shouldOpen = fromHalfOpen ||
+                wasOpen ||
+                has429RetryAfter ||
+                entry.consecutiveFailures >= CIRCUIT_FAILURE_THRESHOLD
+
+            if (shouldOpen) {
+                val stepIdx = entry.backoffStep.coerceAtMost(CIRCUIT_COOLDOWN_STEPS_MS.lastIndex)
+                val stepCooldown = CIRCUIT_COOLDOWN_STEPS_MS[stepIdx]
+                val cooldown = if (!fromHalfOpen && !wasOpen && error.statusCode == 429 && retryAfterMs != null && retryAfterMs > 0L) {
+                    retryAfterMs.coerceAtMost(RETRY_AFTER_OPEN_MAX_MS)
+                } else {
+                    stepCooldown
+                }
+                entry.state = CircuitState.OPEN
+                entry.cooldownMs = cooldown
+                entry.openUntilMs = now + cooldown
+                entry.backoffStep = (entry.backoffStep + 1).coerceAtMost(CIRCUIT_COOLDOWN_STEPS_MS.lastIndex)
+                openedCooldownMs = cooldown
+                openedReason = if (error.statusCode == 429) "http_429" else "transient_failure"
+                openedErr = entry.lastError
+            }
+        }
+        openedCooldownMs?.let { cd ->
+            telemetry.recordDiagnosticEvent(
+                outcome = "circuit_open",
+                reason = openedReason,
+                detail = "$normBase cooldown=${cd}ms err=$openedErr",
+                ts = now,
+            )
+        }
+    }
 
     private val proxySelector: ProxySelector = object : ProxySelector() {
         override fun select(uri: URI?): List<Proxy> {
@@ -167,6 +485,17 @@ class DeepSeekTransport(
         supersedeChannel(RequestChannel.NES)
     }
 
+    override fun close() {
+        closed.set(true)
+        supersedeAll()
+        val toShutdown = synchronized(schedulerLock) {
+            val s = ownedCancelWatcherScheduler
+            ownedCancelWatcherScheduler = null
+            s
+        }
+        toShutdown?.shutdownNow()
+    }
+
     fun isStreamBracketsUnclosed(
         accumulated: String,
         languageId: String,
@@ -210,6 +539,7 @@ class DeepSeekTransport(
             registerCancelHook = registerCancelHook,
             supersedePrevious = supersedePrevious,
             onStreamChunk = onStreamChunk,
+            manageCircuit = true,
         )
     }
 
@@ -224,12 +554,18 @@ class DeepSeekTransport(
         supersedePrevious: Boolean = true,
         onStreamChunk: ((accumulated: String) -> Unit)? = null,
     ): String? {
-        val maxRetry = 1
+        if (isCancelled()) return null
+        val guard = beforeTransportRequest(cfg.apiBase, RequestChannel.AUTOCOMPLETE)
+        if (!guard.allowed) return null
+        val maxRetry = if (guard.isHalfOpenProbe) 0 else 1
         var attempt = 0
         while (true) {
-            if (isCancelled()) return null
+            if (isCancelled()) {
+                recordCircuitOutcome(guard.normBase, guard.isHalfOpenProbe, succeeded = false, cancelled = true)
+                return null
+            }
             try {
-                return executeFIM(
+                val res = executeFIM(
                     prompt = prompt,
                     suffix = suffix,
                     cfg = cfg,
@@ -239,17 +575,33 @@ class DeepSeekTransport(
                     registerCancelHook = registerCancelHook,
                     supersedePrevious = supersedePrevious,
                     onStreamChunk = onStreamChunk,
+                    manageCircuit = false,
                 )
+                val cancelled = res == null || isCancelled()
+                recordCircuitOutcome(guard.normBase, guard.isHalfOpenProbe, succeeded = !cancelled, cancelled = cancelled)
+                return res
             } catch (err: TransportException) {
-                if (isCancelled()) return null
+                if (isCancelled()) {
+                    recordCircuitOutcome(guard.normBase, guard.isHalfOpenProbe, succeeded = false, cancelled = true)
+                    return null
+                }
                 if (attempt < maxRetry && err.retryable) {
                     attempt++
                     telemetry.bumpRetries()
-                    if (!cancellableSleep(800L, isCancelled)) {
+                    val delayMs = computeRetryDelayMs(err)
+                    if (!cancellableSleep(delayMs, isCancelled)) {
+                        recordCircuitOutcome(guard.normBase, guard.isHalfOpenProbe, succeeded = false, cancelled = true)
                         return null
                     }
                     continue
                 }
+                recordCircuitOutcome(
+                    guard.normBase,
+                    guard.isHalfOpenProbe,
+                    succeeded = false,
+                    cancelled = false,
+                    error = err,
+                )
                 throw err
             }
         }
@@ -271,6 +623,9 @@ class DeepSeekTransport(
         if (isCancelled()) return null
         val key = cfg.apiKey.trim()
         if (key.isEmpty()) throw TransportException("No API key", statusCode = 0, retryable = false)
+
+        val guard = beforeTransportRequest(cfg.apiBase, channel)
+        if (!guard.allowed) return null
 
         val thinkCfg = ThinkingLevel.resolve(cfg.chatThinking)
         val chatBudget = if (cfg.chatMaxTokens > 0) cfg.chatMaxTokens else thinkCfg.defaultMaxTokens
@@ -345,12 +700,24 @@ class DeepSeekTransport(
                     false
                 },
                 registerCancelHook = registerCancelHook,
-            ) ?: return null
+            )
+            if (raw == null) {
+                recordCircuitOutcome(guard.normBase, guard.isHalfOpenProbe, succeeded = false, cancelled = true)
+                return null
+            }
 
             val cleaned = raw.replace(DsConstants.RE_DSML_TAIL, "")
             telemetry.recordLatency(System.currentTimeMillis() - reqStart)
+            recordCircuitOutcome(guard.normBase, guard.isHalfOpenProbe, succeeded = true, cancelled = false)
             cleaned
         } catch (t: TransportException) {
+            recordCircuitOutcome(
+                guard.normBase,
+                guard.isHalfOpenProbe,
+                succeeded = false,
+                cancelled = isCancelled(),
+                error = t,
+            )
             throw t
         }
     }
@@ -540,10 +907,19 @@ class DeepSeekTransport(
         registerCancelHook: ((() -> Unit) -> () -> Unit)? = null,
         supersedePrevious: Boolean = true,
         onStreamChunk: ((accumulated: String) -> Unit)? = null,
+        manageCircuit: Boolean = true,
     ): String? {
         if (isCancelled()) return null
         val key = cfg.apiKey.trim()
         if (key.isEmpty()) throw TransportException("No API key", statusCode = 0, retryable = false)
+
+        val guard = if (manageCircuit) {
+            beforeTransportRequest(cfg.apiBase, RequestChannel.AUTOCOMPLETE).also {
+                if (!it.allowed) return null
+            }
+        } else {
+            null
+        }
 
         val normLang = DsConstants.normalizeLanguageId(languageId)
         val plan = cfg.scopePlan
@@ -622,80 +998,102 @@ class DeepSeekTransport(
         val accumulated = StringBuilder()
         var tokenCount = 0
 
-        val result = sendSseStream(
-            url = targetUrl,
-            apiKey = key,
-            bodyJson = bodyJson,
-            timeoutMs = timeoutMs,
-            channel = RequestChannel.AUTOCOMPLETE,
-            isCancelled = isCancelled,
-            getAccumulated = { accumulated.toString() },
-            onJson = { j, earlyStop ->
-                val delta = if (isChatFim) extractChatDelta(j) else extractFimDelta(j)
-                if (delta.isNotEmpty()) {
-                    if (!ttftRecorded) {
-                        ttftRecorded = true
-                        telemetry.recordTtft(System.currentTimeMillis() - reqStart)
-                    }
-                    accumulated.append(delta)
-                    tokenCount++
-                    val accStr = accumulated.toString()
+        return try {
+            val result = sendSseStream(
+                url = targetUrl,
+                apiKey = key,
+                bodyJson = bodyJson,
+                timeoutMs = timeoutMs,
+                channel = RequestChannel.AUTOCOMPLETE,
+                isCancelled = isCancelled,
+                getAccumulated = { accumulated.toString() },
+                onJson = { j, earlyStop ->
+                    val delta = if (isChatFim) extractChatDelta(j) else extractFimDelta(j)
+                    if (delta.isNotEmpty()) {
+                        if (!ttftRecorded) {
+                            ttftRecorded = true
+                            telemetry.recordTtft(System.currentTimeMillis() - reqStart)
+                        }
+                        accumulated.append(delta)
+                        tokenCount++
+                        val accStr = accumulated.toString()
 
-                    if (plan != null) {
-                        if (!multiLine && accStr.contains('\n')) {
-                            earlyStop(accStr.substringBefore('\n'))
-                            return@sendSseStream true
-                        }
-                        val scopedStop = CompletionScopePlanner.checkStreamScopeStop(accStr, normLang, braceCtx, plan)
-                        if (scopedStop != null) {
-                            earlyStop(scopedStop)
-                            return@sendSseStream true
-                        }
-                    } else {
-                        if (normLang != "java") {
-                            val minTokens = if (multiLine) 8 else 5
-                            if (tokenCount >= minTokens && accStr.trim().isNotEmpty()) {
-                                val unclosed = isStreamBracketsUnclosed(accStr, normLang, multiLine, braceCtx)
-                                val trimmed = accStr.trimEnd()
-                                val canEarlyColon = trimmed.endsWith(":") &&
-                                    (normLang !in DsConstants.BRACE_LANGS || DsConstants.RE_EARLY_COLON_CASE.containsMatchIn(trimmed))
-                                val canEarlySpace = accStr.endsWith(" ") &&
-                                    !DsConstants.RE_INCOMPLETE_TAIL.containsMatchIn(trimmed)
-                                if (!unclosed && (DsConstants.RE_EARLY_BOUNDARY.containsMatchIn(trimmed) || canEarlyColon || canEarlySpace)) {
-                                    earlyStop(trimmed)
+                        if (plan != null) {
+                            if (!multiLine && accStr.contains('\n')) {
+                                earlyStop(accStr.substringBefore('\n'))
+                                return@sendSseStream true
+                            }
+                            val scopedStop = CompletionScopePlanner.checkStreamScopeStop(accStr, normLang, braceCtx, plan)
+                            if (scopedStop != null) {
+                                earlyStop(scopedStop)
+                                return@sendSseStream true
+                            }
+                        } else {
+                            if (normLang != "java") {
+                                val minTokens = if (multiLine) 8 else 5
+                                if (tokenCount >= minTokens && accStr.trim().isNotEmpty()) {
+                                    val unclosed = isStreamBracketsUnclosed(accStr, normLang, multiLine, braceCtx)
+                                    val trimmed = accStr.trimEnd()
+                                    val canEarlyColon = trimmed.endsWith(":") &&
+                                        (normLang !in DsConstants.BRACE_LANGS || DsConstants.RE_EARLY_COLON_CASE.containsMatchIn(trimmed))
+                                    val canEarlySpace = accStr.endsWith(" ") &&
+                                        !DsConstants.RE_INCOMPLETE_TAIL.containsMatchIn(trimmed)
+                                    if (!unclosed && (DsConstants.RE_EARLY_BOUNDARY.containsMatchIn(trimmed) || canEarlyColon || canEarlySpace)) {
+                                        earlyStop(trimmed)
+                                        return@sendSseStream true
+                                    }
+                                }
+                            }
+
+                            if (normLang != "java" && multiLine && accStr.endsWith("\n\n") && accStr.trim().isNotEmpty()) {
+                                val unclosed = isStreamBracketsUnclosed(accStr, normLang, true, braceCtx)
+                                if (!unclosed) {
+                                    earlyStop(accStr.replace(DsConstants.RE_DOUBLENEWLINE_END, "\n"))
                                     return@sendSseStream true
                                 }
                             }
-                        }
 
-                        if (normLang != "java" && multiLine && accStr.endsWith("\n\n") && accStr.trim().isNotEmpty()) {
-                            val unclosed = isStreamBracketsUnclosed(accStr, normLang, true, braceCtx)
-                            if (!unclosed) {
-                                earlyStop(accStr.replace(DsConstants.RE_DOUBLENEWLINE_END, "\n"))
+                            if (!multiLine && accStr.contains('\n')) {
+                                earlyStop(accStr.substringBefore('\n'))
                                 return@sendSseStream true
                             }
                         }
-
-                        if (!multiLine && accStr.contains('\n')) {
-                            earlyStop(accStr.substringBefore('\n'))
-                            return@sendSseStream true
+                        if (onStreamChunk != null && !isCancelled()) {
+                            try {
+                                onStreamChunk(accStr)
+                            } catch (_: Throwable) {
+                            }
                         }
                     }
-                    if (onStreamChunk != null && !isCancelled()) {
-                        try {
-                            onStreamChunk(accStr)
-                        } catch (_: Throwable) {
-                        }
-                    }
+                    false
+                },
+                registerCancelHook = registerCancelHook,
+                supersedePrevious = supersedePrevious,
+            )
+            if (result == null) {
+                guard?.let {
+                    recordCircuitOutcome(it.normBase, it.isHalfOpenProbe, succeeded = false, cancelled = true)
                 }
-                false
-            },
-            registerCancelHook = registerCancelHook,
-            supersedePrevious = supersedePrevious,
-        ) ?: return null
+                return null
+            }
 
-        telemetry.recordLatency(System.currentTimeMillis() - reqStart)
-        return result
+            telemetry.recordLatency(System.currentTimeMillis() - reqStart)
+            guard?.let {
+                recordCircuitOutcome(it.normBase, it.isHalfOpenProbe, succeeded = true, cancelled = false)
+            }
+            result
+        } catch (err: TransportException) {
+            guard?.let {
+                recordCircuitOutcome(
+                    it.normBase,
+                    it.isHalfOpenProbe,
+                    succeeded = false,
+                    cancelled = isCancelled(),
+                    error = err,
+                )
+            }
+            throw err
+        }
     }
 
     private fun sendSseStream(
@@ -752,16 +1150,23 @@ class DeepSeekTransport(
                     }
                 }
             } else {
-                watcherFuture = cancelWatcherExecutor.scheduleAtFixedRate(
-                    {
-                        if (isCancelled() && !handle.cancelled.get()) {
-                            handle.cancel(isSupersede = false)
-                        }
-                    },
-                    30L,
-                    50L,
-                    TimeUnit.MILLISECONDS,
-                )
+                val scheduler = getOrCreateCancelWatcherScheduler()
+                if (scheduler != null) {
+                    watcherFuture = try {
+                        scheduler.scheduleAtFixedRate(
+                            {
+                                if (isCancelled() && !handle.cancelled.get()) {
+                                    handle.cancel(isSupersede = false)
+                                }
+                            },
+                            30L,
+                            50L,
+                            TimeUnit.MILLISECONDS,
+                        )
+                    } catch (_: Throwable) {
+                        null
+                    }
+                }
             }
 
             if (isCancelled() || handle.cancelled.get()) {
@@ -808,8 +1213,14 @@ class DeepSeekTransport(
                     "HTTP $status"
                 }
                 val parsedMsg = MiniJson.parseObject(errBody)?.let { extractErrorMessage(it) }
+                val retryAfterMs = parseRetryAfterMs(response.headers().firstValue("retry-after").orElse(null))
                 val retryable = status == 429 || status in 500..599
-                throw TransportException(parsedMsg ?: fallbackMsg, statusCode = status, retryable = retryable)
+                throw TransportException(
+                    parsedMsg ?: fallbackMsg,
+                    statusCode = status,
+                    retryable = retryable,
+                    retryAfterMs = retryAfterMs,
+                )
             }
 
             var earlyResult: String? = null
@@ -1039,6 +1450,15 @@ class DeepSeekTransport(
     }
 
     companion object {
+        const val CIRCUIT_FAILURE_THRESHOLD = 3
+        val CIRCUIT_COOLDOWN_STEPS_MS = longArrayOf(3_000L, 6_000L, 12_000L, 20_000L)
+        const val RETRY_AFTER_OPEN_MAX_MS = 15_000L
+        const val RETRY_DELAY_MIN_MS = 200L
+        const val RETRY_DELAY_MAX_MS = 3_000L
+        const val JITTER_RETRY_MIN_MS = 600L
+        const val JITTER_RETRY_MAX_MS = 900L
+
+        private val RE_NUMERIC_SECONDS = Regex("^\\d+(?:\\.\\d+)?$")
         private val RE_QUERY_OR_HASH = Regex("[?#]")
         private val RE_CHAT_COMP_SUFFIX = Regex("(?:(?:/beta|/v1)?/completions)$")
         private val RE_MODELS_CHAT_SUFFIX = Regex("(?:(?:/v1)?/chat/completions)$")
@@ -1046,6 +1466,43 @@ class DeepSeekTransport(
         private val RE_MODELS_COMP_SUFFIX = Regex("(?:(?:/beta)?/completions)$")
         private val RE_RUST_ATTR_LINE = Regex("^\\s*#!?\\s*\\[[^\\]]*]\\s*$")
         private val RE_CSHARP_ATTR_LINE = Regex("^\\s*\\[[^\\]\\n]+]\\s*$")
+
+        @JvmStatic
+        fun normalizeApiBase(apiBase: String): String {
+            val raw = apiBase.trim().ifEmpty { DsConstants.DEFAULT_FIM_URL }
+            return try {
+                val u = URI.create(raw)
+                val scheme = u.scheme?.lowercase()
+                val authority = u.rawAuthority?.lowercase()
+                if (scheme != null && authority != null) {
+                    val path = (u.rawPath ?: "").trimEnd('/')
+                    val query = u.rawQuery?.let { "?$it" }.orEmpty()
+                    "$scheme://$authority$path$query"
+                } else {
+                    raw.trimEnd('/')
+                }
+            } catch (_: Throwable) {
+                raw.trimEnd('/')
+            }
+        }
+
+        @JvmStatic
+        fun parseRetryAfterMs(headerVal: String?): Long? {
+            val trimmed = headerVal?.trim() ?: return null
+            if (!RE_NUMERIC_SECONDS.matches(trimmed)) return null
+            val sec = trimmed.toDoubleOrNull() ?: return null
+            if (!sec.isFinite() || sec < 0.0) return null
+            return (sec * 1000.0).roundToLong()
+        }
+
+        @JvmStatic
+        fun computeRetryDelayMs(err: TransportException?): Long {
+            val ra = err?.retryAfterMs
+            if (ra != null && ra >= 0L) {
+                return ra.coerceIn(RETRY_DELAY_MIN_MS, RETRY_DELAY_MAX_MS)
+            }
+            return ThreadLocalRandom.current().nextLong(JITTER_RETRY_MIN_MS, JITTER_RETRY_MAX_MS + 1L)
+        }
 
         private fun isAttrOrAnnotationLine(line: String, normLang: String): Boolean {
             if (DsConstants.RE_ANNOTATION_LINE.containsMatchIn(line)) return true
@@ -1084,12 +1541,6 @@ class DeepSeekTransport(
                 }
             }
             return null
-        }
-
-        private val cancelWatcherExecutor = Executors.newSingleThreadScheduledExecutor { r ->
-            Thread(r, "ds-transport-cancel-watcher").apply {
-                isDaemon = true
-            }
         }
 
         private fun isLoopbackHost(host: String): Boolean {

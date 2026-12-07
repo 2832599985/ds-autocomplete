@@ -19,6 +19,9 @@ const {
   getSnoozeRemainingMs,
   setSnooze,
 } = require("./config");
+const { formatDiagnosticsReport } = require("./stats");
+const { negativeCacheSize } = require("./cache");
+const { getCircuitStatus, getCircuitSummary, resetCircuitBreaker } = require("./transport");
 
 const MULTI_LINE_MODES = [
   {
@@ -89,9 +92,16 @@ function updateStatusBarModel() {
   const lang = (editor && editor.document) ? editor.document.languageId : "";
   const disabled = (cfg.get("disabledLanguages") || []).includes(lang);
   const s = state.stats;
-  const ttftTip = s && s.avgTtftMs > 0
-    ? ` · 首字 ${s.lastTtftMs}ms (均值 ${s.avgTtftMs}ms)`
+  const p50Part = s && (s.p50TtftMs > 0 || s.p95TtftMs > 0)
+    ? ` · P50 ${s.p50TtftMs}ms / P95 ${s.p95TtftMs}ms`
     : "";
+  const ttftTip = s && s.avgTtftMs > 0
+    ? ` · 首字 ${s.lastTtftMs}ms (均值 ${s.avgTtftMs}ms)${p50Part}`
+    : "";
+  const circuit = getCircuitStatus(config().get("apiBase"));
+  const circuitTip = circuit.state === "OPEN"
+    ? ` · 熔断冷却 ${Math.max(1, Math.ceil(circuit.remainingMs / 1000))}s`
+    : (circuit.state === "HALF_OPEN" ? " · 熔断探测中" : " · 链路: CLOSED");
   const modeTip = ` · 长度: ${modeEntry.shortLabel}`;
 
   const langToggleLink = lang
@@ -105,12 +115,13 @@ function updateStatusBarModel() {
     `${snoozeLink}${langToggleLink} · ` +
     `[预测下一处编辑](command:dsAutocomplete.nextEdit) · ` +
     `[控制面板](command:dsAutocomplete.switchModel) · ` +
-    `[统计](command:dsAutocomplete.showStats)`;
+    `[统计](command:dsAutocomplete.showStats) · ` +
+    `[诊断](command:dsAutocomplete.showDiagnostics)`;
 
   if (!enabled) {
     state.statusBar.text = `$(circle-slash) DS 已暂停 · ${thinkCfg.shortLabel}`;
     state.statusBar.tooltip = makeClickableTooltip(
-      `DeepSeek: ${label} · 已暂停自动补全 · 思考: ${thinkCfg.label}${modeTip}${lang ? ` (${lang})` : ""}${ttftTip}`,
+      `DeepSeek: ${label} · 已暂停自动补全 · 思考: ${thinkCfg.label}${modeTip}${lang ? ` (${lang})` : ""}${ttftTip}${circuitTip}`,
       quickLinks
     );
     return;
@@ -120,7 +131,7 @@ function updateStatusBarModel() {
     const mins = Math.max(1, Math.ceil(snoozeRemMs / 60000));
     state.statusBar.text = `$(bell-slash) DS 静音 ${mins}m · ${thinkCfg.shortLabel}`;
     state.statusBar.tooltip = makeClickableTooltip(
-      `DeepSeek: ${label} · 限时静音剩余约 ${mins} 分钟 · 思考: ${thinkCfg.label}${modeTip}${lang ? ` (${lang})` : ""}${ttftTip}`,
+      `DeepSeek: ${label} · 限时静音剩余约 ${mins} 分钟 · 思考: ${thinkCfg.label}${modeTip}${lang ? ` (${lang})` : ""}${ttftTip}${circuitTip}`,
       quickLinks
     );
     return;
@@ -129,8 +140,8 @@ function updateStatusBarModel() {
   const langIcon = disabled ? "$(circle-slash)" : "$(symbol-text)";
   state.statusBar.text = `${langIcon} DS ${label} · ${thinkCfg.shortLabel}`;
   const baseSummary = disabled
-    ? `DeepSeek: ${label} · 思考: ${thinkCfg.label}${modeTip} (disabled for ${lang} — check dsAutocomplete.disabledLanguages)${ttftTip}`
-    : `DeepSeek: ${label} · 思考: ${thinkCfg.label}${modeTip}${lang ? ` (${lang})` : ""}${ttftTip}`;
+    ? `DeepSeek: ${label} · 思考: ${thinkCfg.label}${modeTip} (disabled for ${lang} — check dsAutocomplete.disabledLanguages)${ttftTip}${circuitTip}`
+    : `DeepSeek: ${label} · 思考: ${thinkCfg.label}${modeTip}${lang ? ` (${lang})` : ""}${ttftTip}${circuitTip}`;
   state.statusBar.tooltip = makeClickableTooltip(baseSummary, quickLinks);
 }
 
@@ -138,9 +149,15 @@ function showStatus(text, icon, ms) {
   if (!state.statusBar) return;
   state.statusBar.text = `${icon || "$(sync~spin)"} ${text}`;
   state.statusBar.show();
-  if (state.statusTimer) clearTimeout(state.statusTimer);
+  if (state.statusTimer) {
+    clearTimeout(state.statusTimer);
+    state.statusTimer = null;
+  }
   if (ms) {
-    state.statusTimer = setTimeout(() => updateStatusBarModel(), ms);
+    state.statusTimer = setTimeout(() => {
+      state.statusTimer = null;
+      updateStatusBarModel();
+    }, ms);
   }
 }
 
@@ -453,19 +470,48 @@ async function fetchModelsAction() {
 
 function showStatsAction() {
   const s = state.stats;
+  const cfg = config();
   const rate = s.shown > 0 ? Math.round((s.accepted / s.shown) * 100) : 0;
   const cacheRate = s.requests > 0 ? Math.round((s.cacheHits / (s.requests + s.cacheHits)) * 100) : 0;
-  const ttftPart = s.avgTtftMs > 0 ? ` · 首字延迟 ${s.lastTtftMs}ms (均值 ${s.avgTtftMs}ms)` : "";
+  const p50Suffix = (s.p50TtftMs > 0 || s.p95TtftMs > 0)
+    ? ` · P50 ${s.p50TtftMs}ms / P95 ${s.p95TtftMs}ms`
+    : "";
+  const ttftPart = s.avgTtftMs > 0
+    ? ` · 首字延迟 ${s.lastTtftMs}ms (均值 ${s.avgTtftMs}ms)${p50Suffix}`
+    : "";
+  const circuit = getCircuitStatus(cfg.get("apiBase"));
+  const circuitStateText = circuit.state === "OPEN"
+    ? `OPEN (剩余 ${Math.max(1, Math.ceil(circuit.remainingMs / 1000))}s)`
+    : circuit.state;
   const extraParts = [];
   if (s.partialAccepted > 0) extraParts.push(`局部采纳 ${s.partialAccepted}`);
   if (s.rejected > 0) extraParts.push(`拒绝 ${s.rejected}`);
   if (s.nesAccepted > 0 || s.nesShown > 0) extraParts.push(`预测跳转 ${s.nesAccepted || 0}/${s.nesShown || 0}`);
   const extraLine = extraParts.length > 0 ? `\n${extraParts.join(" · ")}` : "";
   vscode.window.showInformationMessage(
-    `DS Autocomplete v${EXTENSION_VERSION} · ${config().get("model")}\n` +
+    `DS Autocomplete v${EXTENSION_VERSION} · ${cfg.get("model")}\n` +
       `补全 ${s.shown} 次 · 接受 ${s.accepted} (${rate}%) · 缓存命中 ${s.cacheHits} (${cacheRate}%)\n` +
-      `API 请求 ${s.requests} 次 · 重试 ${s.retries} 次 · 约 ${s.tokensUsed} tokens${ttftPart}${extraLine}`
+      `API 请求 ${s.requests} 次 · 重试 ${s.retries} 次 · 约 ${s.tokensUsed} tokens${ttftPart}\n` +
+      `合并命中 ${s.coalesceHits || 0} · 负缓存跳过 ${s.negativeCacheHits || 0} · 熔断跳过 ${s.circuitOpenSkips || 0} · 链路状态 ${circuitStateText}${extraLine}`
   );
+}
+
+function showDiagnosticsAction() {
+  const cfg = config();
+  const apiBase = String(cfg.get("apiBase") || "");
+  const thinkCfg = resolveThinkingConfig(cfg.get("chatThinking"));
+  const report = formatDiagnosticsReport({
+    model: String(cfg.get("model") || ""),
+    thinkingLabel: thinkCfg.label,
+    apiBase,
+    circuitStatus: getCircuitStatus(apiBase),
+    circuitSummary: getCircuitSummary(),
+    negativeCacheSize: negativeCacheSize(),
+  });
+  const ch = outputChannel();
+  ch.appendLine(report);
+  ch.show(true);
+  return report;
 }
 
 function registerUiCommands(context, secretInitPromise = null) {
@@ -522,6 +568,8 @@ function registerUiCommands(context, secretInitPromise = null) {
       if (e.affectsConfiguration("dsAutocomplete.apiBase")) {
         state.remoteModels = [];
         state.remoteModelsApiBase = "";
+        resetCircuitBreaker();
+        updateStatusBarModel();
       }
     })
   );
@@ -692,6 +740,12 @@ function registerUiCommands(context, secretInitPromise = null) {
           value: "__showStats",
           kind: "action",
         },
+        {
+          label: "查看实时诊断与跳过原因",
+          description: "查看 P50/P95 延迟、熔断器状态、负缓存与最近 20 条追踪事件",
+          value: "__showDiagnostics",
+          kind: "diagnostics",
+        },
       ];
 
       const items = [];
@@ -737,6 +791,8 @@ function registerUiCommands(context, secretInitPromise = null) {
         } else if (picked.value === "__showStats") {
           showStatsAction();
         }
+      } else if (picked.kind === "diagnostics" || picked.value === "__showDiagnostics") {
+        showDiagnosticsAction();
       } else {
         await applyModelSelection(picked.value, picked.label);
       }
@@ -763,9 +819,12 @@ function registerUiCommands(context, secretInitPromise = null) {
     vscode.commands.registerCommand("dsAutocomplete.setApiKey", setApiKeyAction)
   );
 
-  // Stats
+  // Stats & diagnostics
   context.subscriptions.push(
     vscode.commands.registerCommand("dsAutocomplete.showStats", showStatsAction)
+  );
+  context.subscriptions.push(
+    vscode.commands.registerCommand("dsAutocomplete.showDiagnostics", showDiagnosticsAction)
   );
 
   // No API key? Prompt once (after SecretStorage check when available)
@@ -790,5 +849,7 @@ module.exports = {
   switchMultiLineModeAction,
   snoozeAction,
   toggleCurrentLanguageAction,
+  showStatsAction,
+  showDiagnosticsAction,
   registerUiCommands,
 };

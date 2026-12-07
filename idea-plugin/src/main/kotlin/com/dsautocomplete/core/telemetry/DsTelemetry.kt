@@ -2,7 +2,30 @@ package com.dsautocomplete.core.telemetry
 
 import com.dsautocomplete.core.model.DsConstants
 import com.dsautocomplete.core.model.ThinkingLevel
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import kotlin.math.ceil
 import kotlin.math.roundToLong
+
+data class DiagnosticEvent(
+    val ts: Long,
+    val outcome: String,
+    val reason: String = "",
+    val detail: String = "",
+    val ttftMs: Long? = null,
+    val latencyMs: Long? = null,
+    val fileName: String = "",
+    val line: Int? = null,
+)
+
+data class CircuitDiagnosticSnapshot(
+    val apiBase: String,
+    val state: String,
+    val consecutiveFailures: Int,
+    val remainingCooldownMs: Long,
+    val lastError: String = "",
+)
 
 data class TelemetrySnapshot(
     val requests: Long,
@@ -25,6 +48,13 @@ data class TelemetrySnapshot(
     val nesShown: Long = 0L,
     val nesAccepted: Long = 0L,
     val suppressedByGate: Long = 0L,
+    val coalesceHits: Long = 0L,
+    val negativeCacheHits: Long = 0L,
+    val circuitOpenSkips: Long = 0L,
+    val p50TtftMs: Long = 0L,
+    val p95TtftMs: Long = 0L,
+    val p50LatencyMs: Long = 0L,
+    val p95LatencyMs: Long = 0L,
 )
 
 class DsTelemetry {
@@ -35,6 +65,9 @@ class DsTelemetry {
     private var accepted: Long = 0L
     private var cacheHits: Long = 0L
     private var slidingHits: Long = 0L
+    private var coalesceHits: Long = 0L
+    private var negativeCacheHits: Long = 0L
+    private var circuitOpenSkips: Long = 0L
     private var retries: Long = 0L
     private var errors: Long = 0L
     private var tokensUsed: Long = 0L
@@ -50,6 +83,10 @@ class DsTelemetry {
     private var nesShown: Long = 0L
     private var nesAccepted: Long = 0L
     private var suppressedByGate: Long = 0L
+
+    private val ttftSamples = ArrayDeque<Long>(MAX_LATENCY_SAMPLES)
+    private val latencySamples = ArrayDeque<Long>(MAX_LATENCY_SAMPLES)
+    private val diagnosticEvents = ArrayDeque<DiagnosticEvent>(MAX_DIAGNOSTIC_EVENTS)
 
     fun bumpRequests() {
         synchronized(lock) { requests++ }
@@ -95,6 +132,18 @@ class DsTelemetry {
         synchronized(lock) { slidingHits++ }
     }
 
+    fun bumpCoalesceHits() {
+        synchronized(lock) { coalesceHits++ }
+    }
+
+    fun bumpNegativeCacheHits() {
+        synchronized(lock) { negativeCacheHits++ }
+    }
+
+    fun bumpCircuitOpenSkips() {
+        synchronized(lock) { circuitOpenSkips++ }
+    }
+
     fun bumpRetries() {
         synchronized(lock) { retries++ }
     }
@@ -118,6 +167,7 @@ class DsTelemetry {
                 ms
             }
             hasLatencySample = true
+            pushRingSample(latencySamples, ms)
         }
     }
 
@@ -131,7 +181,47 @@ class DsTelemetry {
                 ms
             }
             hasTtftSample = true
+            pushRingSample(ttftSamples, ms)
         }
+    }
+
+    fun recordDiagnosticEvent(event: DiagnosticEvent) {
+        val cleanedDetail = event.detail.replace('\r', ' ').replace('\n', ' ').trim().take(160)
+        val normalized = event.copy(detail = cleanedDetail)
+        synchronized(lock) {
+            diagnosticEvents.addLast(normalized)
+            while (diagnosticEvents.size > MAX_DIAGNOSTIC_EVENTS) {
+                diagnosticEvents.removeFirst()
+            }
+        }
+    }
+
+    fun recordDiagnosticEvent(
+        outcome: String,
+        reason: String = "",
+        detail: String = "",
+        ttftMs: Long? = null,
+        latencyMs: Long? = null,
+        fileName: String = "",
+        line: Int? = null,
+        ts: Long = System.currentTimeMillis(),
+    ) {
+        recordDiagnosticEvent(
+            DiagnosticEvent(
+                ts = ts,
+                outcome = outcome,
+                reason = reason,
+                detail = detail,
+                ttftMs = ttftMs,
+                latencyMs = latencyMs,
+                fileName = fileName,
+                line = line,
+            ),
+        )
+    }
+
+    fun recentDiagnosticEvents(): List<DiagnosticEvent> = synchronized(lock) {
+        diagnosticEvents.toList()
     }
 
     fun snapshot(): TelemetrySnapshot = synchronized(lock) {
@@ -156,6 +246,13 @@ class DsTelemetry {
             nesShown = nesShown,
             nesAccepted = nesAccepted,
             suppressedByGate = suppressedByGate,
+            coalesceHits = coalesceHits,
+            negativeCacheHits = negativeCacheHits,
+            circuitOpenSkips = circuitOpenSkips,
+            p50TtftMs = computePercentileLocked(ttftSamples, 0.50),
+            p95TtftMs = computePercentileLocked(ttftSamples, 0.95),
+            p50LatencyMs = computePercentileLocked(latencySamples, 0.50),
+            p95LatencyMs = computePercentileLocked(latencySamples, 0.95),
         )
     }
 
@@ -184,22 +281,141 @@ class DsTelemetry {
             .append(" · 拒绝 ").append(s.rejected)
             .append(" · 采纳后撤销 ").append(s.undoneAfterAccept).append('\n')
         sb.append("缓存命中 ").append(totalCacheHits)
-            .append(" (").append(cacheRate).append("%, 滑窗 ").append(s.slidingHits).append(")")
+            .append(" (").append(cacheRate).append("%, 滑窗 ").append(s.slidingHits)
+            .append(", 合并 ").append(s.coalesceHits).append(")")
             .append(" · NES 展示 ").append(s.nesShown).append(" / 采纳 ").append(s.nesAccepted)
             .append(" · 静默门控抑制 ").append(s.suppressedByGate).append('\n')
         sb.append("API 请求 ").append(s.requests).append(" 次 · 重试 ").append(s.retries)
-            .append(" 次 · 错误 ").append(s.errors).append(" 次 · 约 ").append(s.tokensUsed).append(" tokens")
+            .append(" 次 · 错误 ").append(s.errors).append(" 次 · 约 ").append(s.tokensUsed).append(" tokens\n")
+        sb.append("负缓存跳过 ").append(s.negativeCacheHits).append(" 次 · 熔断跳过 ").append(s.circuitOpenSkips).append(" 次")
         if (s.hasTtftSample || s.hasLatencySample) {
             sb.append('\n')
             if (s.hasTtftSample) {
-                sb.append("首字延迟 ").append(s.lastTtftMs).append("ms (均值 ").append(s.avgTtftMs).append("ms)")
+                sb.append("首字延迟 ").append(s.lastTtftMs).append("ms (均值 ").append(s.avgTtftMs)
+                    .append("ms, P50 ").append(s.p50TtftMs).append("ms / P95 ").append(s.p95TtftMs).append("ms)")
             }
             if (s.hasLatencySample) {
                 if (s.hasTtftSample) sb.append(" · ")
-                sb.append("总耗时 ").append(s.lastLatencyMs).append("ms (均值 ").append(s.avgLatencyMs).append("ms)")
+                sb.append("总耗时 ").append(s.lastLatencyMs).append("ms (均值 ").append(s.avgLatencyMs)
+                    .append("ms, P50 ").append(s.p50LatencyMs).append("ms / P95 ").append(s.p95LatencyMs).append("ms)")
             }
         }
         return sb.toString()
+    }
+
+    fun formatDiagnosticsReport(
+        model: String,
+        thinking: ThinkingLevel,
+        apiBase: String = "",
+        circuitEndpoints: List<CircuitDiagnosticSnapshot> = emptyList(),
+        negativeCacheSize: Int = 0,
+    ): String {
+        val s: TelemetrySnapshot
+        val ttftCount: Int
+        val latCount: Int
+        val events: List<DiagnosticEvent>
+        synchronized(lock) {
+            s = TelemetrySnapshot(
+                requests = requests,
+                completions = completions,
+                accepted = accepted,
+                cacheHits = cacheHits,
+                slidingHits = slidingHits,
+                retries = retries,
+                errors = errors,
+                tokensUsed = tokensUsed,
+                lastLatencyMs = lastLatencyMs,
+                avgLatencyMs = avgLatencyMs,
+                lastTtftMs = lastTtftMs,
+                avgTtftMs = avgTtftMs,
+                hasLatencySample = hasLatencySample,
+                hasTtftSample = hasTtftSample,
+                coalesceHits = coalesceHits,
+                negativeCacheHits = negativeCacheHits,
+                circuitOpenSkips = circuitOpenSkips,
+                p50TtftMs = computePercentileLocked(ttftSamples, 0.50),
+                p95TtftMs = computePercentileLocked(ttftSamples, 0.95),
+                p50LatencyMs = computePercentileLocked(latencySamples, 0.50),
+                p95LatencyMs = computePercentileLocked(latencySamples, 0.95),
+            )
+            ttftCount = ttftSamples.size
+            latCount = latencySamples.size
+            events = diagnosticEvents.toList()
+        }
+
+        val acceptRate = if (s.completions > 0L) (s.accepted * 100.0 / s.completions).roundToLong() else 0L
+        val totalCacheHits = s.cacheHits + s.slidingHits
+        val cacheDenom = s.requests + totalCacheHits
+        val cacheRate = if (cacheDenom > 0L) (totalCacheHits * 100.0 / cacheDenom).roundToLong() else 0L
+
+        val sb = StringBuilder()
+        sb.append("=== DS Autocomplete 实时诊断报告 ===\n")
+        sb.append("版本: v").append(DsConstants.EXTENSION_VERSION)
+            .append(" | 模型: ").append(model.ifBlank { DsConstants.DEFAULT_MODEL })
+            .append(" | 思考: ").append(thinking.label)
+            .append(" | 接口: ").append(apiBase.ifBlank { DsConstants.DEFAULT_FIM_URL }).append('\n')
+        sb.append("首字延迟 (TTFT, 样本 ").append(ttftCount).append('/').append(MAX_LATENCY_SAMPLES)
+            .append("): 最近 ").append(s.lastTtftMs).append("ms | 均值 ").append(s.avgTtftMs)
+            .append("ms | P50 ").append(s.p50TtftMs).append("ms | P95 ").append(s.p95TtftMs).append("ms\n")
+        sb.append("请求总耗时 (样本 ").append(latCount).append('/').append(MAX_LATENCY_SAMPLES)
+            .append("): 最近 ").append(s.lastLatencyMs).append("ms | 均值 ").append(s.avgLatencyMs)
+            .append("ms | P50 ").append(s.p50LatencyMs).append("ms | P95 ").append(s.p95LatencyMs).append("ms\n")
+        sb.append("补全与接受: 展示 ").append(s.completions).append(" | 接受 ").append(s.accepted)
+            .append(" (").append(acceptRate).append("%)\n")
+        sb.append("缓存与跳过: 缓存命中 ").append(totalCacheHits).append(" (").append(cacheRate)
+            .append("%, 滑窗 ").append(s.slidingHits).append(") | 请求合并命中 ").append(s.coalesceHits)
+            .append(" | 负缓存跳过 ").append(s.negativeCacheHits).append(" (当前 ").append(negativeCacheSize)
+            .append(" 条) | 熔断跳过 ").append(s.circuitOpenSkips).append('\n')
+        sb.append("网络与报错: API 请求 ").append(s.requests).append(" | 重试 ").append(s.retries)
+            .append(" | 错误 ").append(s.errors).append(" | 约 ").append(s.tokensUsed).append(" tokens\n")
+
+        sb.append("--- 熔断器状态 ---\n")
+        if (circuitEndpoints.isEmpty()) {
+            sb.append("- ").append(apiBase.ifBlank { DsConstants.DEFAULT_FIM_URL })
+                .append(": CLOSED (连续失败 0 次)\n")
+        } else {
+            for (ep in circuitEndpoints) {
+                sb.append("- ").append(ep.apiBase).append(": ").append(ep.state)
+                    .append(" (连续失败 ").append(ep.consecutiveFailures).append(" 次")
+                if (ep.remainingCooldownMs > 0L) {
+                    sb.append(", 剩余冷却 ").append(ep.remainingCooldownMs).append("ms")
+                }
+                if (ep.lastError.isNotBlank()) {
+                    sb.append(", 最近错误: ").append(ep.lastError)
+                }
+                sb.append(")\n")
+            }
+        }
+
+        sb.append("--- 最近事件追踪 (最多 ").append(MAX_DIAGNOSTIC_EVENTS).append(" 条) ---\n")
+        if (events.isEmpty()) {
+            sb.append("(暂无事件记录)\n")
+        } else {
+            for (i in events.lastIndex downTo 0) {
+                val ev = events[i]
+                val idx = events.size - i
+                sb.append(idx).append(". [").append(formatEventTs(ev.ts)).append("] ").append(ev.outcome)
+                if (ev.reason.isNotBlank()) sb.append('/').append(ev.reason)
+                if (ev.fileName.isNotBlank()) {
+                    sb.append(" @ ").append(ev.fileName)
+                    if (ev.line != null) sb.append(':').append(ev.line + 1)
+                } else if (ev.line != null) {
+                    sb.append(" @ line ").append(ev.line + 1)
+                }
+                val timings = buildList {
+                    ev.ttftMs?.let { add("ttft=${it}ms") }
+                    ev.latencyMs?.let { add("lat=${it}ms") }
+                }
+                if (timings.isNotEmpty()) {
+                    sb.append(" (").append(timings.joinToString(", ")).append(')')
+                }
+                if (ev.detail.isNotBlank()) {
+                    sb.append(" - ").append(ev.detail)
+                }
+                sb.append('\n')
+            }
+        }
+        return sb.toString().trimEnd('\n')
     }
 
     fun reset() {
@@ -209,6 +425,9 @@ class DsTelemetry {
             accepted = 0L
             cacheHits = 0L
             slidingHits = 0L
+            coalesceHits = 0L
+            negativeCacheHits = 0L
+            circuitOpenSkips = 0L
             retries = 0L
             errors = 0L
             tokensUsed = 0L
@@ -224,7 +443,42 @@ class DsTelemetry {
             nesShown = 0L
             nesAccepted = 0L
             suppressedByGate = 0L
+            ttftSamples.clear()
+            latencySamples.clear()
+            diagnosticEvents.clear()
         }
+    }
+
+    private fun pushRingSample(ring: ArrayDeque<Long>, value: Long) {
+        ring.addLast(value)
+        while (ring.size > MAX_LATENCY_SAMPLES) {
+            ring.removeFirst()
+        }
+    }
+
+    private fun computePercentileLocked(ring: ArrayDeque<Long>, p: Double): Long {
+        if (ring.isEmpty()) return 0L
+        val sorted = LongArray(ring.size)
+        var i = 0
+        for (v in ring) {
+            sorted[i++] = v
+        }
+        sorted.sort()
+        val idx = (ceil(sorted.size * p).toInt() - 1).coerceIn(0, sorted.lastIndex)
+        return sorted[idx]
+    }
+
+    private fun formatEventTs(ts: Long): String = try {
+        EVENT_TIME_FMT.format(Instant.ofEpochMilli(ts))
+    } catch (_: Throwable) {
+        "--:--:--.---"
+    }
+
+    companion object {
+        const val MAX_LATENCY_SAMPLES = 64
+        const val MAX_DIAGNOSTIC_EVENTS = 20
+        private val EVENT_TIME_FMT: DateTimeFormatter =
+            DateTimeFormatter.ofPattern("HH:mm:ss.SSS").withZone(ZoneOffset.UTC)
     }
 }
 

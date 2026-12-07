@@ -179,6 +179,7 @@ object JavaPsiContextExtractor {
         "List", "ArrayList", "Map", "HashMap", "Set", "HashSet", "Collection", "Collections",
         "Optional", "Stream", "Arrays", "Objects", "Class", "Enum", "Override", "Deprecated", "SuppressWarnings",
     )
+    private val RE_SIBLING_MAIN_SIG = Regex("\\bmain\\s*\\(")
 
     private inline fun <T> safePsi(defaultValue: T, block: () -> T): T {
         return try {
@@ -336,13 +337,45 @@ object JavaPsiContextExtractor {
         return if (modStr.isNotEmpty()) "$modStr $head" else head
     }
 
+    private fun siblingMethodPriority(method: PsiMethod): Int = safePsi(3) {
+        val isMain = method.name == "main"
+        val isStatic = method.hasModifierProperty(PsiModifier.STATIC)
+        val isPublic = method.hasModifierProperty(PsiModifier.PUBLIC)
+        when {
+            isMain && isStatic -> 0
+            isMain -> 1
+            isPublic && isStatic -> 2
+            else -> 3
+        }
+    }
+
+    private fun hasMainMethod(psiClass: PsiClass): Boolean = safePsi(false) {
+        psiClass.methods.any { m ->
+            safePsi(false) { !m.isConstructor && m.name == "main" }
+        }
+    }
+
     private fun buildSiblingClassSummaries(target: PsiClass, psiFile: PsiJavaFile): List<String> {
         val fileClasses = safePsi(emptyArray<PsiClass>()) { psiFile.classes }
         if (fileClasses.isEmpty()) return emptyList()
-        val summaries = ArrayList<String>(3)
-        for (other in fileClasses) {
-            if (other === target || other == target || other is PsiAnonymousClass) continue
-            if (!safePsi(false) { other.isValid }) continue
+        val eligibleSiblings = fileClasses
+            .asSequence()
+            .filter { other ->
+                other !== target &&
+                    other != target &&
+                    other !is PsiAnonymousClass &&
+                    safePsi(false) { other.isValid } &&
+                    safePsi("") { other.name.orEmpty() }.isNotBlank()
+            }
+            .toList()
+        if (eligibleSiblings.isEmpty()) return emptyList()
+
+        val prioritizedSiblings = eligibleSiblings
+            .sortedBy { other -> if (hasMainMethod(other)) 0 else 1 }
+            .take(3)
+
+        val summaries = ArrayList<String>(prioritizedSiblings.size)
+        for (other in prioritizedSiblings) {
             val sibName = safePsi("") { other.name.orEmpty() }
             if (sibName.isBlank()) continue
             val vis = safePsi("") { formatPsiVisibility(other) }
@@ -353,13 +386,13 @@ object JavaPsiContextExtractor {
             val sibMethods = safePsi(emptyArray<PsiMethod>()) { other.methods }
                 .asSequence()
                 .filter { !safePsi(false) { it.isConstructor } }
+                .sortedBy { siblingMethodPriority(it) }
                 .mapNotNull { m -> safePsi("") { formatMethodCompact(m) }.takeIf { it.isNotEmpty() } }
                 .take(4)
                 .toList()
             val methodsStr = joinWithinBudget(sibMethods, ", ", 220)
             val summary = if (methodsStr.isNotEmpty()) "$header ($methodsStr)" else header
             summaries.add(summary)
-            if (summaries.size >= 3) break
         }
         return summaries
     }
@@ -479,12 +512,30 @@ object JavaPsiContextExtractor {
         if (siblingSummaries.isEmpty()) {
             return joinWithinBudget(parts, " | ", MAX_OUTLINE_CHARS)
         }
-        val siblingReserve = minOf(siblingSummaries.sumOf { it.length + 3 }, 320)
-        val targetBudget = (MAX_OUTLINE_CHARS - siblingReserve).coerceAtLeast(300)
-        val targetOutline = joinWithinBudget(parts, " | ", targetBudget)
-        val combined = ArrayList<String>(1 + siblingSummaries.size)
+        val mainSiblings = siblingSummaries.filter { RE_SIBLING_MAIN_SIG.containsMatchIn(it) }
+        val otherSiblings = siblingSummaries.filterNot { RE_SIBLING_MAIN_SIG.containsMatchIn(it) }
+        val orderedSiblings = mainSiblings + otherSiblings
+        val rawSiblingReserve = orderedSiblings.sumOf { it.length + 3 }
+        val mainSiblingNeeded = mainSiblings.sumOf { it.length + 3 }
+        val siblingReserve = maxOf(minOf(rawSiblingReserve, 320), mainSiblingNeeded)
+        val minTargetBudget = if (mainSiblings.isEmpty()) {
+            300
+        } else {
+            minOf(300, (MAX_OUTLINE_CHARS - mainSiblingNeeded).coerceAtLeast(80))
+        }
+        val targetBudget = (MAX_OUTLINE_CHARS - siblingReserve).coerceAtLeast(minTargetBudget)
+        var targetOutline = joinWithinBudget(parts, " | ", targetBudget)
+        if (mainSiblings.isNotEmpty() && targetOutline.isNotEmpty() && targetOutline.length + mainSiblingNeeded > MAX_OUTLINE_CHARS) {
+            val remainingForTarget = MAX_OUTLINE_CHARS - mainSiblingNeeded
+            targetOutline = if (remainingForTarget >= 16) {
+                joinWithinBudget(parts, " | ", remainingForTarget)
+            } else {
+                ""
+            }
+        }
+        val combined = ArrayList<String>(1 + orderedSiblings.size)
         if (targetOutline.isNotEmpty()) combined.add(targetOutline)
-        combined.addAll(siblingSummaries)
+        combined.addAll(orderedSiblings)
         return joinWithinBudget(combined, " | ", MAX_OUTLINE_CHARS)
     }
 

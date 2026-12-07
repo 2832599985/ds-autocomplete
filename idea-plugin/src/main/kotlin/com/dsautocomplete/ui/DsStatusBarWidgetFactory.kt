@@ -1,6 +1,9 @@
 package com.dsautocomplete.ui
 
 import com.dsautocomplete.core.model.CompletionLengthMode
+import com.dsautocomplete.core.telemetry.TelemetrySnapshot
+import com.dsautocomplete.core.transport.CircuitState
+import com.dsautocomplete.core.transport.CircuitStatus
 import com.dsautocomplete.settings.DsEditorSupport
 import com.dsautocomplete.settings.DsRuntimeService
 import com.dsautocomplete.settings.DsSettingsService
@@ -82,50 +85,37 @@ class DsStatusBarWidgetFactory : StatusBarWidgetFactory {
             }
 
             val settings = DsSettingsService.getInstance().state
-            val thinkShort = settings.effectiveThinkingLevel().shortLabel
-            if (!settings.enabled) {
-                return "DS: 已暂停 · $thinkShort"
-            }
-
-            val snoozeRemMs = runtime.snoozeRemainingMs()
-            if (snoozeRemMs > 0L) {
-                val mins = ((snoozeRemMs + 59_999L) / 60_000L).coerceAtLeast(1L)
-                return "DS: 静音 ${mins}m · $thinkShort"
-            }
-
-            val modelLabel = DsControlCenter.formatShortModelLabel(settings.effectiveModel())
             val activeLang = activeEditorLanguageId()
-            if (activeLang.isNotEmpty() && settings.isLanguageDisabled(activeLang)) {
-                return "DS: $modelLabel (已禁用) · $thinkShort"
-            }
-            val lengthMode = settings.effectiveCompletionLengthMode()
-            val modePart = if (lengthMode != CompletionLengthMode.SMART) " · ${lengthMode.shortLabel}" else ""
-            return "DS: $modelLabel$modePart · $thinkShort"
+            val circuit = runtime.transport.getCircuitStatus(settings.effectiveApiBase())
+            return formatStatusBarText(
+                enabled = settings.enabled,
+                modelLabel = DsControlCenter.formatShortModelLabel(settings.effectiveModel()),
+                thinkShort = settings.effectiveThinkingLevel().shortLabel,
+                lengthMode = settings.effectiveCompletionLengthMode(),
+                languageDisabled = activeLang.isNotEmpty() && settings.isLanguageDisabled(activeLang),
+                circuit = circuit,
+                snoozeRemainingMs = runtime.snoozeRemainingMs(),
+            )
         }
 
         override fun getTooltipText(): String {
             val runtime = DsRuntimeService.getInstance()
             val settings = DsSettingsService.getInstance().state
-            val model = settings.effectiveModel()
-            val lengthMode = settings.effectiveCompletionLengthMode()
-            val thinking = settings.effectiveThinkingLevel()
             val activeLang = activeEditorLanguageId()
             val stats = runtime.telemetry.snapshot()
-            val ttftPart = if (stats.hasTtftSample) {
-                " · 首字 ${stats.lastTtftMs}ms (均值 ${stats.avgTtftMs}ms)"
-            } else {
-                ""
-            }
-            val snoozeRemMs = runtime.snoozeRemainingMs()
-            val langPart = if (activeLang.isNotEmpty()) " ($activeLang)" else ""
-            val statusPart = when {
-                !settings.enabled -> " · 已暂停自动补全"
-                snoozeRemMs > 0L -> " · 限时静音剩余约 ${((snoozeRemMs + 59_999L) / 60_000L).coerceAtLeast(1L)} 分钟"
-                activeLang.isNotEmpty() && settings.isLanguageDisabled(activeLang) -> " · 当前语言已禁用"
-                else -> ""
-            }
-            val nesPart = if (settings.cursorPrediction) " · NES: 开启" else " · NES: 关闭"
-            return "DeepSeek: $model$statusPart · 粒度: ${lengthMode.shortLabel} · 思考: ${thinking.label}$nesPart$langPart$ttftPart (点击打开控制中心)"
+            val circuit = runtime.transport.getCircuitStatus(settings.effectiveApiBase())
+            return formatStatusBarTooltip(
+                model = settings.effectiveModel(),
+                enabled = settings.enabled,
+                lengthMode = settings.effectiveCompletionLengthMode(),
+                thinkingLabel = settings.effectiveThinkingLevel().label,
+                activeLang = activeLang,
+                languageDisabled = activeLang.isNotEmpty() && settings.isLanguageDisabled(activeLang),
+                stats = stats,
+                circuit = circuit,
+                snoozeRemainingMs = runtime.snoozeRemainingMs(),
+                nesEnabled = settings.cursorPrediction,
+            )
         }
 
         override fun getAlignment(): Float = Component.CENTER_ALIGNMENT
@@ -163,6 +153,84 @@ class DsStatusBarWidgetFactory : StatusBarWidgetFactory {
             }
             if (vf == null && psiFile == null) return ""
             return DsEditorSupport.resolveLanguageId(psiFile, vf)
+        }
+    }
+
+    companion object {
+        internal fun formatStatusBarText(
+            enabled: Boolean,
+            modelLabel: String,
+            thinkShort: String,
+            lengthMode: CompletionLengthMode,
+            languageDisabled: Boolean,
+            circuit: CircuitStatus?,
+            snoozeRemainingMs: Long = 0L,
+        ): String {
+            if (!enabled) {
+                return "DS: 已暂停 · $thinkShort"
+            }
+            if (snoozeRemainingMs > 0L) {
+                val mins = ((snoozeRemainingMs + 59_999L) / 60_000L).coerceAtLeast(1L)
+                return "DS: 静音 ${mins}m · $thinkShort"
+            }
+            if (languageDisabled) {
+                return "DS: $modelLabel (已禁用) · $thinkShort"
+            }
+            val modePart = if (lengthMode != CompletionLengthMode.SMART) " · ${lengthMode.shortLabel}" else ""
+            val circuitPart = when (circuit?.state) {
+                CircuitState.OPEN -> {
+                    val sec = ((circuit.remainingCooldownMs + 999L) / 1000L).coerceAtLeast(1L)
+                    " [熔断 ${sec}s]"
+                }
+                CircuitState.HALF_OPEN -> " [探测中]"
+                else -> ""
+            }
+            return "DS: $modelLabel$modePart$circuitPart · $thinkShort"
+        }
+
+        internal fun formatStatusBarTooltip(
+            model: String,
+            enabled: Boolean,
+            lengthMode: CompletionLengthMode,
+            thinkingLabel: String,
+            activeLang: String,
+            languageDisabled: Boolean,
+            stats: TelemetrySnapshot,
+            circuit: CircuitStatus?,
+            snoozeRemainingMs: Long = 0L,
+            nesEnabled: Boolean? = null,
+        ): String {
+            val ttftPart = if (stats.hasTtftSample) {
+                val pctPart = if (stats.p50TtftMs > 0L || stats.p95TtftMs > 0L) {
+                    " · P50 ${stats.p50TtftMs}ms / P95 ${stats.p95TtftMs}ms"
+                } else {
+                    ""
+                }
+                " · 首字 ${stats.lastTtftMs}ms (均值 ${stats.avgTtftMs}ms)$pctPart"
+            } else {
+                ""
+            }
+            val circuitPart = when (circuit?.state) {
+                CircuitState.OPEN -> {
+                    val sec = ((circuit.remainingCooldownMs + 999L) / 1000L).coerceAtLeast(1L)
+                    " · 熔断冷却 ${sec}s"
+                }
+                CircuitState.HALF_OPEN -> " · 熔断探测中"
+                else -> " · 链路: CLOSED"
+            }
+            val nesPart = when (nesEnabled) {
+                true -> " · NES: 开启"
+                false -> " · NES: 关闭"
+                null -> ""
+            }
+            val langPart = if (activeLang.isNotEmpty()) " ($activeLang)" else ""
+            val statusPart = when {
+                !enabled -> " · 已暂停自动补全"
+                snoozeRemainingMs > 0L -> " · 限时静音剩余约 ${((snoozeRemainingMs + 59_999L) / 60_000L).coerceAtLeast(1L)} 分钟"
+                languageDisabled -> " · 当前语言已禁用"
+                else -> ""
+            }
+            return "DeepSeek: $model$statusPart · 粒度: ${lengthMode.shortLabel} · 思考: $thinkingLabel$nesPart$langPart$ttftPart$circuitPart (点击打开控制中心)"
         }
     }
 }

@@ -1,6 +1,7 @@
 package com.dsautocomplete.settings
 
 import com.dsautocomplete.core.cache.InFlightCompletionCoalescer
+import com.dsautocomplete.core.cache.NegativeCompletionCache
 import com.dsautocomplete.core.cache.PrefixSlidingCache
 import com.dsautocomplete.core.cache.RecentEditsTracker
 import com.dsautocomplete.core.cache.RecentViewportsTracker
@@ -21,12 +22,17 @@ import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.PsiFile
 import com.intellij.util.concurrency.AppExecutorUtil
+import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Future
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -303,11 +309,26 @@ class DsRuntimeService : Disposable {
         }
     }
 
+    private val sharedAppScheduler: ScheduledExecutorService? = try {
+        if (ApplicationManager.getApplication() != null) {
+            AppExecutorUtil.getAppScheduledExecutorService()
+        } else {
+            null
+        }
+    } catch (e: ProcessCanceledException) {
+        throw e
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Throwable) {
+        null
+    }
+
     val telemetry: DsTelemetry = DsTelemetry()
     val silenceGate: DsSilenceGate = DsSilenceGate(telemetry)
-    val transport: DeepSeekTransport = DeepSeekTransport(telemetry)
+    val transport: DeepSeekTransport = DeepSeekTransport(telemetry, cancelWatcherScheduler = sharedAppScheduler)
     val cache: PrefixSlidingCache = PrefixSlidingCache()
-    val coalescer: InFlightCompletionCoalescer = InFlightCompletionCoalescer()
+    val negativeCache: NegativeCompletionCache = NegativeCompletionCache()
+    val coalescer: InFlightCompletionCoalescer = InFlightCompletionCoalescer(scheduler = sharedAppScheduler)
     val recentEdits: RecentEditsTracker = RecentEditsTracker()
     val recentViewports: RecentViewportsTracker = RecentViewportsTracker()
 
@@ -330,6 +351,31 @@ class DsRuntimeService : Disposable {
     private val clipboardEnv = AtomicReference<TimedEnvSnippet?>(null)
     private val terminalErrorEnv = AtomicReference<TimedEnvSnippet?>(null)
     private val gitDiffEnv = AtomicReference<TimedEnvSnippet?>(null)
+
+    private val documentListenerInstalled = AtomicBoolean(false)
+    private val disposeEpoch = AtomicLong(0L)
+    private val pendingScheduledFutures: MutableSet<ScheduledFuture<*>> = ConcurrentHashMap.newKeySet()
+    private val pendingWarmUpFutures: MutableSet<Future<*>> = ConcurrentHashMap.newKeySet()
+
+    internal var scheduledExecutorProvider: () -> ScheduledExecutorService = {
+        AppExecutorUtil.getAppScheduledExecutorService()
+    }
+    internal var backgroundExecutorProvider: () -> ExecutorService = {
+        AppExecutorUtil.getAppExecutorService()
+    }
+
+    /**
+     * Marks the application-wide editor [com.intellij.openapi.editor.event.DocumentListener] as
+     * installed exactly once per runtime lifecycle (reset on [dispose] for dynamic plugin reload).
+     */
+    fun tryMarkDocumentListenerInstalled(): Boolean =
+        documentListenerInstalled.compareAndSet(false, true)
+
+    internal fun isDocumentListenerInstalled(): Boolean = documentListenerInstalled.get()
+
+    internal fun pendingScheduledFutureCount(): Int = pendingScheduledFutures.size
+
+    internal fun pendingWarmUpFutureCount(): Int = pendingWarmUpFutures.size
 
     // ── Snooze (timed mute with auto-resume) ──────────────────────────────
 
@@ -358,20 +404,13 @@ class DsRuntimeService : Disposable {
         clearActiveSuggestions()
         val targetUntil = nowMs + durationMs
         snoozeUntilAtMs.set(targetUntil)
-        try {
-            val future = AppExecutorUtil.getAppScheduledExecutorService().schedule(
-                {
-                    if (snoozeUntilAtMs.get() <= System.currentTimeMillis() + 50L) {
-                        snoozeUntilAtMs.set(0L)
-                        notifyStatusChanged()
-                    }
-                },
-                durationMs,
-                TimeUnit.MILLISECONDS,
-            )
-            snoozeExpiryFuture.set(future)
-        } catch (_: Throwable) {
+        val future = scheduleTracked(durationMs) {
+            if (snoozeUntilAtMs.get() <= System.currentTimeMillis() + 50L) {
+                snoozeUntilAtMs.set(0L)
+                notifyStatusChanged()
+            }
         }
+        snoozeExpiryFuture.set(future)
         notifyStatusChanged()
     }
 
@@ -551,17 +590,21 @@ class DsRuntimeService : Disposable {
         val state = TransientState(gen, text)
         transientStatus.set(state)
         notifyStatusChanged()
+        val futureRef = AtomicReference<ScheduledFuture<*>?>(null)
         val clearer = {
+            cancelTrackedScheduledFuture(futureRef.getAndSet(null))
             if (transientStatus.compareAndSet(state, null)) {
                 notifyStatusChanged()
             }
         }
         if (autoClearMs > 0L) {
-            AppExecutorUtil.getAppScheduledExecutorService().schedule(
-                clearer,
-                autoClearMs,
-                TimeUnit.MILLISECONDS,
-            )
+            val scheduled = scheduleTracked(autoClearMs) {
+                futureRef.set(null)
+                if (transientStatus.compareAndSet(state, null)) {
+                    notifyStatusChanged()
+                }
+            }
+            futureRef.set(scheduled)
         }
         return clearer
     }
@@ -678,42 +721,39 @@ class DsRuntimeService : Disposable {
         val gen = transientGeneration.incrementAndGet()
         val cleared = AtomicBoolean(false)
         val activeClearer = AtomicReference<(() -> Unit)?>(null)
-        val scheduledFuture = try {
-            AppExecutorUtil.getAppScheduledExecutorService().schedule(
-                {
-                    if (cleared.get() || transientGeneration.get() != gen) return@schedule
-                    val state = TransientState(gen, text)
-                    if (cleared.get() || transientGeneration.get() != gen) return@schedule
-                    transientStatus.set(state)
+        val innerFutureRef = AtomicReference<ScheduledFuture<*>?>(null)
+        val scheduledFuture = scheduleTracked(delayMs) {
+            if (cleared.get() || transientGeneration.get() != gen) return@scheduleTracked
+            val state = TransientState(gen, text)
+            if (cleared.get() || transientGeneration.get() != gen) return@scheduleTracked
+            transientStatus.set(state)
+            notifyStatusChanged()
+            val clearFn: () -> Unit = {
+                cancelTrackedScheduledFuture(innerFutureRef.getAndSet(null))
+                if (transientStatus.compareAndSet(state, null)) {
                     notifyStatusChanged()
-                    val clearFn: () -> Unit = {
-                        if (transientStatus.compareAndSet(state, null)) {
-                            notifyStatusChanged()
-                        }
+                }
+            }
+            activeClearer.set(clearFn)
+            if (cleared.get()) {
+                clearFn()
+            } else if (autoClearMs > 0L) {
+                val inner = scheduleTracked(autoClearMs) {
+                    innerFutureRef.set(null)
+                    if (transientStatus.compareAndSet(state, null)) {
+                        notifyStatusChanged()
                     }
-                    activeClearer.set(clearFn)
-                    if (cleared.get()) {
-                        clearFn()
-                    } else if (autoClearMs > 0L) {
-                        try {
-                            AppExecutorUtil.getAppScheduledExecutorService().schedule(
-                                clearFn,
-                                autoClearMs,
-                                TimeUnit.MILLISECONDS,
-                            )
-                        } catch (_: Throwable) {
-                        }
-                    }
-                },
-                delayMs,
-                TimeUnit.MILLISECONDS,
-            )
-        } catch (_: Throwable) {
-            null
+                }
+                innerFutureRef.set(inner)
+                if (cleared.get()) {
+                    cancelTrackedScheduledFuture(innerFutureRef.getAndSet(null))
+                }
+            }
         }
         return {
             if (cleared.compareAndSet(false, true)) {
-                scheduledFuture?.cancel(false)
+                cancelTrackedScheduledFuture(scheduledFuture)
+                cancelTrackedScheduledFuture(innerFutureRef.getAndSet(null))
                 activeClearer.get()?.invoke()
             }
         }
@@ -723,15 +763,48 @@ class DsRuntimeService : Disposable {
         val trimmedKey = apiKey.trim()
         if (trimmedKey.isEmpty()) return
         val normBase = apiBase.trim().ifEmpty { DsConstants.DEFAULT_FIM_URL }
-        try {
-            AppExecutorUtil.getAppExecutorService().execute {
-                val models = transport.warmUpConnection(normBase, trimmedKey, timeoutMs = 3000)
-                if (models.isNotEmpty() && getRemoteModelsForBase(normBase).isEmpty()) {
-                    setRemoteModels(normBase, models)
-                    notifyStatusChanged()
+        val epoch = disposeEpoch.get()
+        val futureRef = AtomicReference<Future<*>?>(null)
+        val completed = AtomicBoolean(false)
+        val submitted = try {
+            backgroundExecutorProvider().submit {
+                try {
+                    if (disposeEpoch.get() != epoch) return@submit
+                    val models = transport.warmUpConnection(normBase, trimmedKey, timeoutMs = 3000)
+                    if (disposeEpoch.get() == epoch &&
+                        models.isNotEmpty() &&
+                        getRemoteModelsForBase(normBase).isEmpty()
+                    ) {
+                        setRemoteModels(normBase, models)
+                        notifyStatusChanged()
+                    }
+                } finally {
+                    completed.set(true)
+                    futureRef.get()?.let { pendingWarmUpFutures.remove(it) }
                 }
             }
+        } catch (e: ProcessCanceledException) {
+            throw e
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Throwable) {
+            null
+        } ?: return
+
+        trimAndTrackFuture(pendingWarmUpFutures, submitted, epoch, mayInterruptOnCancel = true)
+        futureRef.set(submitted)
+        if (completed.get() || submitted.isDone || disposeEpoch.get() != epoch) {
+            pendingWarmUpFutures.remove(submitted)
+            if (disposeEpoch.get() != epoch && !submitted.isDone) {
+                try {
+                    submitted.cancel(true)
+                } catch (e: ProcessCanceledException) {
+                    throw e
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                }
+            }
         }
     }
 
@@ -751,32 +824,171 @@ class DsRuntimeService : Disposable {
         for (listener in statusListeners) {
             try {
                 listener()
+            } catch (e: ProcessCanceledException) {
+                throw e
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Throwable) {
             }
         }
     }
 
     override fun dispose() {
+        disposeEpoch.incrementAndGet()
         snoozeExpiryFuture.getAndSet(null)?.cancel(false)
-        coalescer.cancelAll()
-        transport.supersedeAll()
+        snoozeUntilAtMs.set(0L)
+        cancelAndClearPendingFutures(pendingScheduledFutures, mayInterrupt = false)
+        cancelAndClearPendingFutures(pendingWarmUpFutures, mayInterrupt = true)
+        coalescer.close()
+        transport.close()
         cache.clear()
+        negativeCache.clear()
         silenceGate.clear()
         recentViewports.clear()
+        clipboardEnv.set(null)
+        terminalErrorEnv.set(null)
+        gitDiffEnv.set(null)
         neighborDocCache.clear()
         projectScanCache.clear()
         javaPsiContextCache.clear()
+        recentEdits.clear()
         lastSpeculativePrefetchAtMs.set(0L)
+        lastKeystrokeAtMs.set(0L)
+        lastSuggestion.set(null)
+        transientGeneration.incrementAndGet()
+        transientStatus.set(null)
         remoteModelsState.set(null)
         statusListeners.clear()
         suggestionClearListeners.clear()
         activeTransformingUris.clear()
+        documentListenerInstalled.set(false)
+        DsCredentialStore.shutdownForDispose()
+    }
+
+    private fun scheduleTracked(delayMs: Long, task: () -> Unit): ScheduledFuture<*>? {
+        val epoch = disposeEpoch.get()
+        val futureRef = AtomicReference<ScheduledFuture<*>?>(null)
+        val completed = AtomicBoolean(false)
+        val scheduled = try {
+            scheduledExecutorProvider().schedule(
+                {
+                    try {
+                        if (disposeEpoch.get() == epoch) {
+                            task()
+                        }
+                    } finally {
+                        completed.set(true)
+                        futureRef.get()?.let { pendingScheduledFutures.remove(it) }
+                    }
+                },
+                delayMs,
+                TimeUnit.MILLISECONDS,
+            )
+        } catch (e: ProcessCanceledException) {
+            throw e
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+
+        trimAndTrackFuture(pendingScheduledFutures, scheduled, epoch, mayInterruptOnCancel = false)
+        futureRef.set(scheduled)
+        if (completed.get() || scheduled.isDone || disposeEpoch.get() != epoch) {
+            pendingScheduledFutures.remove(scheduled)
+            if (disposeEpoch.get() != epoch && !scheduled.isDone) {
+                try {
+                    scheduled.cancel(false)
+                } catch (e: ProcessCanceledException) {
+                    throw e
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        return scheduled
+    }
+
+    private fun <F : Future<*>> trimAndTrackFuture(
+        set: MutableSet<F>,
+        future: F,
+        epoch: Long,
+        mayInterruptOnCancel: Boolean,
+    ) {
+        set.add(future)
+        if (future.isDone || disposeEpoch.get() != epoch) {
+            set.remove(future)
+            if (disposeEpoch.get() != epoch && !future.isDone) {
+                try {
+                    future.cancel(mayInterruptOnCancel)
+                } catch (e: ProcessCanceledException) {
+                    throw e
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                }
+            }
+            return
+        }
+        if (set.size > MAX_TRACKED_FUTURES) {
+            set.removeIf { it.isDone || it.isCancelled }
+            if (set.size > MAX_TRACKED_FUTURES) {
+                val iterator = set.iterator()
+                while (set.size > MAX_TRACKED_FUTURES && iterator.hasNext()) {
+                    val oldest = iterator.next()
+                    if (oldest !== future) {
+                        iterator.remove()
+                        try {
+                            oldest.cancel(mayInterruptOnCancel)
+                        } catch (e: ProcessCanceledException) {
+                            throw e
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun cancelTrackedScheduledFuture(future: ScheduledFuture<*>?) {
+        if (future == null) return
+        pendingScheduledFutures.remove(future)
+        try {
+            future.cancel(false)
+        } catch (e: ProcessCanceledException) {
+            throw e
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun <F : Future<*>> cancelAndClearPendingFutures(
+        set: MutableSet<F>,
+        mayInterrupt: Boolean,
+    ) {
+        val snapshot = set.toList()
+        set.clear()
+        for (future in snapshot) {
+            try {
+                future.cancel(mayInterrupt)
+            } catch (e: ProcessCanceledException) {
+                throw e
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     companion object {
         const val STATUS_BAR_WIDGET_ID = "DsAutocompleteStatusWidget"
         const val NOTIFICATION_GROUP_ID = "DS Autocomplete"
         const val DEFAULT_SPECULATIVE_PREFETCH_COOLDOWN_MS = 1500L
+        const val MAX_TRACKED_FUTURES = 128
 
         fun getInstance(): DsRuntimeService =
             ApplicationManager.getApplication().getService(DsRuntimeService::class.java)
@@ -840,6 +1052,10 @@ object DsEditorSupport {
                     .getNotificationGroup(DsRuntimeService.NOTIFICATION_GROUP_ID)
                     .createNotification(title, message, type)
                     .notify(project)
+            } catch (e: ProcessCanceledException) {
+                throw e
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Throwable) {
             }
         }

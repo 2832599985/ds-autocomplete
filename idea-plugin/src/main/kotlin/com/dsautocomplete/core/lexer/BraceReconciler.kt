@@ -246,6 +246,7 @@ object BraceReconciler {
             it.sufLeadingCloses = sufLeadingCloses
             it.insideForHeaderBeforeCaret = forHeaderParenDepth > 0
             it.forHeaderParenDepthBeforeCaret = forHeaderParenDepth
+            it.openBraceCountBeforeCaret = scanPrefix.openBraceStack.size
         }
     }
 

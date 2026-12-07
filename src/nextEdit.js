@@ -1048,6 +1048,7 @@ async function runAutoNes(editor, triggerSource) {
   if (!nesCfg.apiKey) return;
 
   const uri = document.uri.toString();
+  if (state.inlinePreviewActive) return;
   if (state.activeTransformEditors && state.activeTransformEditors.has(uri)) return;
   // Do not interrupt an active inline ghost suggestion
   if (state.lastSuggestion && state.lastSuggestion.uri === uri) return;
@@ -1176,6 +1177,8 @@ async function runAutoNes(editor, triggerSource) {
     const targetFileName = targetDoc.uri.fsPath
       ? path.basename(targetDoc.uri.fsPath)
       : (targetUri.split("/").pop() || fileName);
+
+    if (state.inlinePreviewActive) return;
 
     activateNesSession(
       {

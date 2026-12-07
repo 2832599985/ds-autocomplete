@@ -732,4 +732,161 @@ class CompletionScopePlannerTest {
         assertFalse(CompletionScopePlanner.containsEntryPointMainDecl("# if __name__ == '__main__':", "python"))
         assertFalse(CompletionScopePlanner.containsEntryPointMainDecl("\"\"\"\nif __name__ == '__main__':\n\"\"\"", "python"))
     }
+
+    @Test
+    fun polyglotContainsEntryPointMainDeclAcrossAllEightLanguagesAndMultiSegmentLines() {
+        // 8 ENTRY_POINT_MAIN_LANGS positive + negative cases
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("public static void main(String[] args) {}", "java"))
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("public final void main() {}", "java"))
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("class A { int x = 1; public static void main(String[] args) {} }", "java"))
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("void helper() {} public static void main(String[] args) {}", "java"))
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("} public static void main(String[] args)", "java"))
+        assertFalse(CompletionScopePlanner.containsEntryPointMainDecl("void main(int count) {}", "java"))
+        assertFalse(CompletionScopePlanner.containsEntryPointMainDecl("/* public static void main(String[] args) {} */", "java"))
+
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("fun main(args: Array<String>) {}", "kotlin"))
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("suspend fun main() {}", "kotlin"))
+        assertFalse(CompletionScopePlanner.containsEntryPointMainDecl("\"\"\"\nfun main() {}\n\"\"\"", "kotlin"))
+
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("public static async Task<int> Main(string[] args) {}", "csharp"))
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("protected static void Main(string[] args) {}", "csharp"))
+        assertFalse(CompletionScopePlanner.containsEntryPointMainDecl("public void Main() {}", "csharp"))
+
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("func main() {}", "go"))
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("package main; func main() {}", "go"))
+        assertFalse(CompletionScopePlanner.containsEntryPointMainDecl("func (s *Srv) main() {}", "go"))
+
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("pub async fn main() {}", "rust"))
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("fn foo<'a>() {} fn main() {}", "rust"))
+        assertFalse(CompletionScopePlanner.containsEntryPointMainDecl("let s = r#\"fn main() {}\"#;", "rust"))
+
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("int main(void) { return 0; }", "c"))
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("int main(int argc, char** argv) { return 0; }", "cpp"))
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("int x = 1'000; int main() {}", "cpp"))
+        assertFalse(CompletionScopePlanner.containsEntryPointMainDecl("const char* s = R\"(int main() {})\";", "cpp"))
+
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("if __name__ == \"__main__\":\n    pass", "python"))
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("if (__name__ == '__main__'):\n    pass", "python"))
+        assertFalse(CompletionScopePlanner.containsEntryPointMainDecl("\"\"\"\nif __name__ == \"__main__\":\n\"\"\"", "python"))
+    }
+
+    @Test
+    fun detectSuppressDuplicateMainHandlesWholeFileLargeFileInsideMainAndBlankLineCommentEscapes() {
+        val siblingTemplate: (List<String>) -> String = { modLines ->
+            (listOf(
+                "import java.util.List;",
+                "",
+                "public class EntryHost {",
+                "    public static void main(String[] args) {",
+                "        System.out.println(args.length);",
+                "    }",
+                "}",
+                "",
+                "class SiblingWorker {",
+            ) + modLines + listOf("}", "")).joinToString("\n")
+        }
+
+        // 1. Whole-file sibling class triggers suppressDuplicateMain across SMART / LINE / BLOCK / single-line
+        val (sibDoc, sibCaret) = docWithCursor(siblingTemplate(listOf("    §")), "EntryHost.java", "java")
+        for (mode in listOf(CompletionLengthMode.SMART, CompletionLengthMode.LINE, CompletionLengthMode.BLOCK)) {
+            val plan = CompletionScopePlanner.plan(sibDoc, sibCaret, mode = mode)
+            assertTrue(plan.suppressDuplicateMain, "Expected suppressDuplicateMain=true in mode=$mode")
+            assertTrue(plan.promptScopeHint.contains("already defines a main() entry point"), plan.promptScopeHint)
+        }
+        val singlePlan = CompletionScopePlanner.plan(sibDoc, sibCaret, multiLineEnabled = false)
+        assertTrue(singlePlan.suppressDuplicateMain)
+        assertTrue(singlePlan.promptScopeHint.contains("already defines a main() entry point"))
+
+        // 2. Large-file (>12k chars) still scans full text and suppresses duplicate main
+        val padding = (1..450).joinToString("\n") { i -> "    private int field$i = $i;" }
+        val (largeDoc, largeCaret) = docWithCursor(
+            """
+            public class LargeEntry {
+                public static void main(String[] args) {
+                    System.out.println("ok");
+                }
+            }
+            class LargeSibling {
+            $padding
+                §
+            }
+            """.trimIndent(),
+            "LargeEntry.java",
+            "java",
+        )
+        assertTrue(largeDoc.text.length > 12000)
+        assertTrue(CompletionScopePlanner.plan(largeDoc, largeCaret).suppressDuplicateMain)
+
+        // 3. Inside existing main() scope -> false
+        val (insideMainDoc, insideMainCaret) = docWithCursor(
+            """
+            public class EntryHost {
+                public static void main(String[] args) {
+                    System.out.println("start");
+                    §
+                }
+            }
+            """.trimIndent(),
+            "EntryHost.java",
+            "java",
+        )
+        assertFalse(CompletionScopePlanner.plan(insideMainDoc, insideMainCaret).suppressDuplicateMain)
+
+        // 4. 0..3 blank lines between comment mentioning main and cursor allow main; 4+ blank lines suppress
+        val (zeroBlankDoc, zeroBlankCaret) = docWithCursor(
+            siblingTemplate(listOf("    // 添加 main 方法", "    §")),
+            "EntryHost.java",
+            "java",
+        )
+        assertFalse(CompletionScopePlanner.plan(zeroBlankDoc, zeroBlankCaret).suppressDuplicateMain)
+
+        val (threeBlankDoc, threeBlankCaret) = docWithCursor(
+            siblingTemplate(listOf("    // 添加 main 方法", "", "", "", "    §")),
+            "EntryHost.java",
+            "java",
+        )
+        assertFalse(
+            CompletionScopePlanner.plan(threeBlankDoc, threeBlankCaret).suppressDuplicateMain,
+            "3 blank lines between comment and cursor must still allow main",
+        )
+
+        val (fourBlankDoc, fourBlankCaret) = docWithCursor(
+            siblingTemplate(listOf("    // 添加 main 方法", "", "", "", "", "    §")),
+            "EntryHost.java",
+            "java",
+        )
+        assertTrue(
+            CompletionScopePlanner.plan(fourBlankDoc, fourBlankCaret).suppressDuplicateMain,
+            "4+ blank lines between comment and cursor must disconnect and suppress duplicate main",
+        )
+
+        // 5. >3-line Javadoc mentioning main above @JvmStatic in Kotlin still escapes suppression
+        val (ktDoc, ktCaret) = docWithCursor(
+            """
+            object PrimaryApp {
+                @JvmStatic
+                fun main(args: Array<String>) {
+                    println("primary")
+                }
+            }
+
+            object SecondaryApp {
+                /**
+                 * Creates a dedicated main entry point for SecondaryApp.
+                 * Line 2 of doc comment.
+                 * Line 3 of doc comment.
+                 * Line 4 of doc comment.
+                 */
+                @JvmStatic
+                §
+            }
+            """.trimIndent(),
+            "Apps.kt",
+            "kotlin",
+        )
+        assertFalse(
+            CompletionScopePlanner.plan(ktDoc, ktCaret).suppressDuplicateMain,
+            ">3-line Javadoc mentioning main above @JvmStatic must allow main",
+        )
+    }
 }

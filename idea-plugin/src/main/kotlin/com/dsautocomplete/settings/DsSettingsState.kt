@@ -38,6 +38,8 @@ class DsSettingsState : BaseState() {
     var enableBackspaceTrigger by property(true)
     var chainedTab by property(true)
     var adaptiveSilenceGate by property(true)
+    var previewBeforeApply by property(true)
+    var negativeCacheEnabled by property(true)
     var replacePartialWord by property(false)
     var skipInString by property(false)
     var enableJavaPsiContext by property(true)
@@ -161,7 +163,7 @@ class DsSettingsState : BaseState() {
     fun toContextOptions(): ContextOptions = ContextOptions(
         maxPrefixChars = maxPrefixChars.coerceAtLeast(500),
         maxSuffixChars = maxSuffixChars.coerceAtLeast(200),
-        wholeFileMaxChars = wholeFileMaxChars.coerceAtLeast(2000),
+        wholeFileMaxChars = if (wholeFileMaxChars <= 0) 0 else wholeFileMaxChars.coerceAtLeast(2000),
         multiLine = multiLine,
         commentToCode = commentToCode,
         skipInString = skipInString,

@@ -40,6 +40,7 @@
   "scripts": {
     "check": "node scripts/check-project.js",
     "test": "node scripts/run-all-tests.js",
+    "bench": "node bench/run-replay-benchmark.js",
     "test:live": "node test/brace-live-benchmark.js",
     "package": "npx @vscode/vsce package --no-dependencies"
   },
@@ -317,6 +318,16 @@
           "type": "boolean",
           "default": false,
           "description": "可选隐私上下文：附带当前工作区 Git 变更文件与符号摘要（默认关闭）"
+        },
+        "dsAutocomplete.inlineEditPreview": {
+          "type": "boolean",
+          "default": true,
+          "description": "AI 修改选中代码与生成注释前显示行内 Diff 预览确认条"
+        },
+        "dsAutocomplete.negativeCacheEnabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "对空结果或刚被拒绝的位置启用短时负缓存，减少重复无效请求"
         }
       }
     },
@@ -336,6 +347,30 @@
       {
         "command": "dsAutocomplete.showStats",
         "title": "DS Autocomplete: Show Info"
+      },
+      {
+        "command": "dsAutocomplete.showDiagnostics",
+        "title": "DS Autocomplete: 查看实时诊断与跳过原因"
+      },
+      {
+        "command": "dsAutocomplete.acceptInlinePreview",
+        "title": "DS: 采纳当前行内 Diff 预览"
+      },
+      {
+        "command": "dsAutocomplete.rejectInlinePreview",
+        "title": "DS: 拒绝当前行内 Diff 预览"
+      },
+      {
+        "command": "dsAutocomplete.retryInlinePreview",
+        "title": "DS: 重试当前行内 Diff 预览"
+      },
+      {
+        "command": "dsAutocomplete.selectHunksInlinePreview",
+        "title": "DS: 按块采纳行内 Diff 预览"
+      },
+      {
+        "command": "dsAutocomplete.openInlinePreviewDiff",
+        "title": "DS: 并排对比当前行内 Diff 预览"
       },
       {
         "command": "dsAutocomplete.nextEdit",
@@ -437,6 +472,11 @@
         "key": "ctrl+alt+k",
         "mac": "cmd+alt+k",
         "when": "editorTextFocus && editorHasSelection && !editorReadonly"
+      },
+      {
+        "command": "dsAutocomplete.rejectInlinePreview",
+        "key": "escape",
+        "when": "editorTextFocus && dsAutocomplete.inlinePreviewActive"
       }
     ],
     "menus": {

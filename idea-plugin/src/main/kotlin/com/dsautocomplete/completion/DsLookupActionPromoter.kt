@@ -3,6 +3,8 @@ package com.dsautocomplete.completion
 import com.dsautocomplete.actions.DsAcceptNesTabAction
 import com.dsautocomplete.actions.DsDismissNesEscapeAction
 import com.dsautocomplete.settings.DsSettingsService
+import com.intellij.codeInsight.hint.ParameterInfoControllerBase
+import com.intellij.codeInsight.hint.actions.NextParameterAction
 import com.intellij.codeInsight.inline.completion.InlineCompletionEvent
 import com.intellij.codeInsight.inline.completion.InlineCompletionRequest
 import com.intellij.codeInsight.inline.completion.InsertInlineCompletionAction
@@ -55,8 +57,8 @@ class DsPostLookupInlineEvent(
 }
 
 /**
- * Detects whether IntelliJ IDEA's own code-completion Lookup popup or Live Template session is
- * currently active in [editor] (or its top-level host editor).
+ * Detects whether IntelliJ IDEA's own code-completion Lookup popup, Live Template session, or
+ * Parameter Info hint is currently active in [editor] (or its top-level host editor).
  */
 object DsIdeCompletionConflictDetector {
     fun hasActiveLookupSelection(editor: Editor): Boolean {
@@ -76,13 +78,36 @@ object DsIdeCompletionConflictDetector {
             (topEditor !== editor && !topEditor.isDisposed && tm.getActiveTemplate(topEditor) != null)
     }
 
+    /**
+     * Checks whether IDEA currently displays a visible Parameter Info popup for [editor] (or its
+     * top-level host editor), rethrowing cancellation exceptions and failing closed on unavailability.
+     */
+    fun hasActiveParameterInfo(editor: Editor): Boolean {
+        if (editor.isDisposed) return false
+        return try {
+            if (ParameterInfoControllerBase.existsWithVisibleHintForEditor(editor, true)) {
+                return true
+            }
+            val topEditor = InjectedLanguageEditorUtil.getTopLevelEditor(editor)
+            topEditor !== editor &&
+                !topEditor.isDisposed &&
+                ParameterInfoControllerBase.existsWithVisibleHintForEditor(topEditor, true)
+        } catch (e: ProcessCanceledException) {
+            throw e
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     fun isIdeLookupOrTemplateActive(editor: Editor): Boolean =
         hasActiveLookupSelection(editor) || hasActiveTemplate(editor)
 }
 
 /**
  * Coordinates `Tab` and `Esc` priority cleanly across:
- * 1. IntelliJ's native Lookup popup & Live Templates (`sout`, `psvm`, `fori`, parameter hints)
+ * 1. IntelliJ's native Lookup popup, Live Templates (`sout`, `psvm`, `fori`), `FinishTemplateAction`, and visible Parameter Info (`NextParameterAction`)
  * 2. Active in-place [DsNesService] Red/Green Diff / Tab-to-Jump / Cross-File Portal (`DsAcceptNesTabAction` / `DsDismissNesEscapeAction`)
  * 3. Native [InsertInlineCompletionAction] ghost-text acceptance
  */
@@ -99,6 +124,12 @@ class DsLookupActionPromoter : ActionPromoter {
             if (editor.isDisposed) return@runReadActionBlocking -1
             if (editor.caretModel.caretCount > 1) return@runReadActionBlocking -1
             if (DsIdeCompletionConflictDetector.isIdeLookupOrTemplateActive(editor)) return@runReadActionBlocking -1
+            if (nesTab.isNotEmpty() &&
+                actions.any { it is NextParameterAction } &&
+                DsIdeCompletionConflictDetector.hasActiveParameterInfo(editor)
+            ) {
+                return@runReadActionBlocking -1
+            }
             val sel = editor.selectionModel
             val isMultiLineSel = if (sel.hasSelection()) {
                 val doc = editor.document
@@ -142,7 +173,16 @@ class DsLookupActionPromoter : ActionPromoter {
         val chooseItemActions = actions.filterIsInstance<ChooseItemAction>()
         val nextVarActions = actions.filterIsInstance<NextVariableAction>()
         val expandTemplateActions = actions.filterIsInstance<ExpandLiveTemplateByTabAction>()
-        if (chooseItemActions.isEmpty() && nextVarActions.isEmpty() && expandTemplateActions.isEmpty()) {
+        val nextParameterActions = actions.filterIsInstance<NextParameterAction>()
+        val finishTemplateActions = actions.filterIsInstance<EditorAction>().filter {
+            it.javaClass.simpleName == FINISH_TEMPLATE_ACTION_SIMPLE_NAME
+        }
+        if (chooseItemActions.isEmpty() &&
+            nextVarActions.isEmpty() &&
+            expandTemplateActions.isEmpty() &&
+            nextParameterActions.isEmpty() &&
+            finishTemplateActions.isEmpty()
+        ) {
             return emptyList()
         }
 
@@ -164,21 +204,53 @@ class DsLookupActionPromoter : ActionPromoter {
 
         val shouldSuppress = runReadActionBlocking {
             if (editor.isDisposed) return@runReadActionBlocking false
-            if (chooseItemActions.isNotEmpty() &&
-                DsIdeCompletionConflictDetector.hasActiveLookupSelection(editor) &&
-                chooseItemActions.any { isActionHandlerEnabled(it) }
-            ) {
-                return@runReadActionBlocking true
-            }
-            if (nextVarActions.isNotEmpty() &&
-                DsIdeCompletionConflictDetector.hasActiveTemplate(editor) &&
-                nextVarActions.any { isActionHandlerEnabled(it) }
-            ) {
-                return@runReadActionBlocking true
-            }
-            expandTemplateActions.any { isActionHandlerEnabled(it) }
+            val hasActiveLookup = chooseItemActions.isNotEmpty() &&
+                DsIdeCompletionConflictDetector.hasActiveLookupSelection(editor)
+            val hasEnabledChooseItem = hasActiveLookup && chooseItemActions.any { isActionHandlerEnabled(it) }
+            val hasActiveTemplate = (nextVarActions.isNotEmpty() || finishTemplateActions.isNotEmpty()) &&
+                DsIdeCompletionConflictDetector.hasActiveTemplate(editor)
+            val hasEnabledNextVar = hasActiveTemplate && nextVarActions.any { isActionHandlerEnabled(it) }
+            val hasEnabledExpandTemplate = expandTemplateActions.any { isActionHandlerEnabled(it) }
+            val hasEnabledFinishTemplate = hasActiveTemplate && finishTemplateActions.any { isActionHandlerEnabled(it) }
+            val hasEnabledNextParameter = nextParameterActions.isNotEmpty() &&
+                DsIdeCompletionConflictDetector.hasActiveParameterInfo(editor) &&
+                nextParameterActions.any { isActionHandlerEnabled(it) }
+
+            shouldSuppressInlineInsert(
+                preferIdeLookupOnTab = settings.preferIdeLookupOnTab,
+                hasInsertAction = true,
+                hasActiveLookup = hasActiveLookup,
+                hasEnabledChooseItem = hasEnabledChooseItem,
+                hasActiveTemplate = hasActiveTemplate,
+                hasEnabledNextVar = hasEnabledNextVar,
+                hasEnabledExpandTemplate = hasEnabledExpandTemplate,
+                hasEnabledFinishTemplate = hasEnabledFinishTemplate,
+                hasEnabledNextParameter = hasEnabledNextParameter,
+            )
         }
 
         return if (shouldSuppress) (insertActions + nesTabActions) else emptyList()
+    }
+
+    companion object {
+        private const val FINISH_TEMPLATE_ACTION_SIMPLE_NAME = "FinishTemplateAction"
+
+        @JvmStatic
+        fun shouldSuppressInlineInsert(
+            preferIdeLookupOnTab: Boolean,
+            hasInsertAction: Boolean,
+            hasActiveLookup: Boolean,
+            hasEnabledChooseItem: Boolean,
+            hasActiveTemplate: Boolean,
+            hasEnabledNextVar: Boolean,
+            hasEnabledExpandTemplate: Boolean,
+            hasEnabledFinishTemplate: Boolean,
+            hasEnabledNextParameter: Boolean = false,
+        ): Boolean {
+            if (!preferIdeLookupOnTab || !hasInsertAction) return false
+            if (hasActiveLookup && hasEnabledChooseItem) return true
+            if (hasActiveTemplate && hasEnabledNextVar) return true
+            return hasEnabledExpandTemplate || hasEnabledFinishTemplate || hasEnabledNextParameter
+        }
     }
 }

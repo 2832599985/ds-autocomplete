@@ -7,6 +7,7 @@ import com.dsautocomplete.settings.DsEditorSupport
 import com.dsautocomplete.settings.DsProjectLifecycleService
 import com.dsautocomplete.settings.DsRuntimeService
 import com.dsautocomplete.settings.DsSettingsService
+import com.dsautocomplete.settings.PendingSuggestion
 import com.intellij.codeInsight.daemon.DaemonCodeAnalyzer
 import com.intellij.codeInsight.inline.completion.InlineCompletion
 import com.intellij.codeInsight.inline.completion.InlineCompletionEventAdapter
@@ -27,6 +28,7 @@ import com.intellij.execution.process.ProcessListener
 import com.intellij.execution.process.ProcessOutputTypes
 import com.intellij.execution.runners.ExecutionEnvironment
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.util.Key
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.command.undo.UndoManager
@@ -46,16 +48,105 @@ import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.FileEditorManagerEvent
 import com.intellij.openapi.fileEditor.FileEditorManagerListener
 import com.intellij.openapi.fileEditor.TextEditor
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.startup.ProjectActivity
+import com.intellij.openapi.util.Condition
 import com.intellij.openapi.util.TextRange
 import com.intellij.psi.impl.source.tree.injected.InjectedLanguageEditorUtil
 import com.intellij.util.concurrency.AppExecutorUtil
+import java.util.concurrent.CancellationException
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Pure EDT-friendly document edit fast-path planner.
+ *
+ * Avoids converting large pasted [CharSequence] fragments (> 4096 / > 8192 chars) to [String] or
+ * running line-ending normalization when unnecessary, and slices at most 240 chars for recent edits.
+ */
+object DsDocumentEditFastPath {
+    const val MAX_RECENT_EDIT_CHARS = 240
+    const val MAX_NORMALIZE_FRAGMENT_CHARS = 4096
+    const val MAX_ACCEPTANCE_CHECK_CHARS = 8192
+
+    data class EditDecision(
+        val isNoOp: Boolean,
+        val recentEditSnippet: String?,
+        val acceptanceCandidate: String?,
+    )
+
+    fun evaluate(
+        uri: String,
+        isTransforming: Boolean,
+        isWholeTextReplaced: Boolean,
+        eventOffset: Int,
+        newFragment: CharSequence,
+        pendingSuggestion: PendingSuggestion?,
+    ): EditDecision {
+        val insertedLength = newFragment.length
+        if (insertedLength <= 0 || isTransforming || uri.isEmpty()) {
+            return EditDecision(
+                isNoOp = true,
+                recentEditSnippet = null,
+                acceptanceCandidate = null,
+            )
+        }
+
+        val recentEditSnippet = if (!isWholeTextReplaced) {
+            val sliceLen = minOf(insertedLength, MAX_RECENT_EDIT_CHARS)
+            newFragment.subSequence(0, sliceLen).toString()
+        } else {
+            null
+        }
+
+        val acceptanceCandidate = if (shouldCheckAcceptance(uri, eventOffset, insertedLength, pendingSuggestion)) {
+            val rawFragment = if (recentEditSnippet != null && insertedLength <= MAX_RECENT_EDIT_CHARS) {
+                recentEditSnippet
+            } else {
+                newFragment.toString()
+            }
+            if (containsCarriageReturn(rawFragment)) {
+                PostProcessor.normalizeForIdeaDocument(rawFragment)
+            } else {
+                rawFragment
+            }
+        } else {
+            null
+        }
+
+        return EditDecision(
+            isNoOp = false,
+            recentEditSnippet = recentEditSnippet,
+            acceptanceCandidate = acceptanceCandidate,
+        )
+    }
+
+    private fun shouldCheckAcceptance(
+        uri: String,
+        eventOffset: Int,
+        insertedLength: Int,
+        pendingSuggestion: PendingSuggestion?,
+    ): Boolean {
+        if (pendingSuggestion == null) return false
+        if (insertedLength > MAX_ACCEPTANCE_CHECK_CHARS) return false
+        if (pendingSuggestion.uri != uri || pendingSuggestion.anchorOffset != eventOffset) return false
+        if (insertedLength > MAX_NORMALIZE_FRAGMENT_CHARS) {
+            val expectedLen = pendingSuggestion.text.length
+            return insertedLength in (expectedLen / 2)..(expectedLen * 2)
+        }
+        return true
+    }
+
+    private fun containsCarriageReturn(text: CharSequence): Boolean {
+        for (i in 0 until text.length) {
+            if (text[i] == '\r') return true
+        }
+        return false
+    }
+}
 
 /**
  * Registers application-wide document/undo/escape/viewport listeners, warms up credentials,
@@ -63,8 +154,10 @@ import java.util.concurrent.atomic.AtomicReference
  */
 class DsEditorActivityStartup : ProjectActivity {
     override suspend fun execute(project: Project) {
+        if (project.isDisposed) return
         val runtime = DsRuntimeService.getInstance()
         DsCredentialStore.warmUpAsync {
+            if (project.isDisposed) return@warmUpAsync
             runtime.notifyStatusChanged()
             val settings = DsSettingsService.getInstanceOrNull()?.state
             if (settings != null && settings.enabled) {
@@ -75,7 +168,8 @@ class DsEditorActivityStartup : ProjectActivity {
             }
         }
 
-        if (listenerInstalled.compareAndSet(false, true)) {
+        if (project.isDisposed) return
+        if (runtime.tryMarkDocumentListenerInstalled()) {
             val factory = EditorFactory.getInstance()
             factory.eventMulticaster.addDocumentListener(
                 DsDocumentTrackingListener(runtime),
@@ -115,6 +209,7 @@ class DsEditorActivityStartup : ProjectActivity {
             FileEditorManagerListener.FILE_EDITOR_MANAGER,
             object : FileEditorManagerListener {
                 override fun selectionChanged(event: FileEditorManagerEvent) {
+                    if (project.isDisposed || event.manager.project.isDisposed) return
                     runtime.notifyStatusChanged()
                     FileEditorManager.getInstance(project).selectedTextEditor?.let { ed ->
                         recordEditorViewport(ed, runtime)
@@ -182,46 +277,69 @@ class DsEditorActivityStartup : ProjectActivity {
             LookupManagerListener.TOPIC,
             object : LookupManagerListener {
                 override fun activeLookupChanged(oldLookup: Lookup?, newLookup: Lookup?) {
+                    if (project.isDisposed) return
                     val lookup = newLookup ?: return
+                    val lookupProject = lookup.project
+                    if (lookupProject.isDisposed || lookup.editor.isDisposed) return
                     lookup.addLookupListener(
                         object : LookupListener {
+                            override fun lookupCanceled(event: LookupEvent) {
+                                lookup.removeLookupListener(this)
+                            }
+
                             override fun itemSelected(event: LookupEvent) {
+                                lookup.removeLookupListener(this)
+                                if (project.isDisposed || lookupProject.isDisposed) return
                                 val settings = DsSettingsService.getInstanceOrNull()?.state ?: return
                                 if (!settings.enabled || runtime.isSnoozed() || !settings.preferIdeLookupOnTab) return
                                 val editor = event.lookup.editor
-                                val lookupProject = event.lookup.project
-                                ApplicationManager.getApplication()?.invokeLater {
-                                    if (lookupProject.isDisposed || editor.isDisposed) return@invokeLater
-                                    val skipPostLookup = runReadActionBlocking {
-                                        if (editor.isDisposed || editor.isViewer || !editor.document.isWritable || editor.isOneLineMode) {
-                                            return@runReadActionBlocking true
+                                if (editor.isDisposed) return
+                                val app = ApplicationManager.getApplication() ?: return
+                                app.invokeLater(
+                                    {
+                                        if (project.isDisposed || lookupProject.isDisposed || editor.isDisposed) {
+                                            return@invokeLater
                                         }
-                                        if (DsIdeCompletionConflictDetector.isIdeLookupOrTemplateActive(editor)) {
-                                            return@runReadActionBlocking true
+                                        val skipPostLookup = runReadActionBlocking {
+                                            if (project.isDisposed ||
+                                                lookupProject.isDisposed ||
+                                                editor.isDisposed ||
+                                                editor.isViewer ||
+                                                !editor.document.isWritable ||
+                                                editor.isOneLineMode
+                                            ) {
+                                                return@runReadActionBlocking true
+                                            }
+                                            if (DsIdeCompletionConflictDetector.isIdeLookupOrTemplateActive(editor)) {
+                                                return@runReadActionBlocking true
+                                            }
+                                            val doc = editor.document
+                                            val chars = doc.charsSequence
+                                            val offset = editor.caretModel.offset.coerceIn(0, chars.length)
+                                            val line = if (doc.lineCount > 0) doc.getLineNumber(offset) else 0
+                                            val lineStart = if (doc.lineCount > 0) doc.getLineStartOffset(line) else 0
+                                            val lineEnd = if (doc.lineCount > 0) doc.getLineEndOffset(line) else chars.length
+                                            val afterCaretBlank = chars.subSequence(offset, lineEnd).isBlank()
+                                            val beforeCaret = chars.subSequence(lineStart, offset).toString().trimEnd()
+                                            afterCaretBlank && (beforeCaret.endsWith(";") || beforeCaret.endsWith("}"))
                                         }
-                                        val doc = editor.document
-                                        val chars = doc.charsSequence
-                                        val offset = editor.caretModel.offset.coerceIn(0, chars.length)
-                                        val line = if (doc.lineCount > 0) doc.getLineNumber(offset) else 0
-                                        val lineStart = if (doc.lineCount > 0) doc.getLineStartOffset(line) else 0
-                                        val lineEnd = if (doc.lineCount > 0) doc.getLineEndOffset(line) else chars.length
-                                        val afterCaretBlank = chars.subSequence(offset, lineEnd).isBlank()
-                                        val beforeCaret = chars.subSequence(lineStart, offset).toString().trimEnd()
-                                        afterCaretBlank && (beforeCaret.endsWith(";") || beforeCaret.endsWith("}"))
-                                    }
-                                    if (skipPostLookup) {
-                                        return@invokeLater
-                                    }
-                                    val topEditor = InjectedLanguageEditorUtil.getTopLevelEditor(editor)
-                                    if (topEditor.isDisposed) return@invokeLater
-                                    val targetEditor = if (InlineCompletion.getHandlerOrNull(topEditor) != null) {
-                                        topEditor
-                                    } else {
-                                        editor
-                                    }
-                                    InlineCompletion.getHandlerOrNull(targetEditor)
-                                        ?.invokeEvent(DsPostLookupInlineEvent(targetEditor))
-                                }
+                                        if (skipPostLookup || project.isDisposed || lookupProject.isDisposed || editor.isDisposed) {
+                                            return@invokeLater
+                                        }
+                                        val topEditor = InjectedLanguageEditorUtil.getTopLevelEditor(editor)
+                                        if (topEditor.isDisposed) return@invokeLater
+                                        val targetEditor = if (InlineCompletion.getHandlerOrNull(topEditor) != null) {
+                                            topEditor
+                                        } else {
+                                            editor
+                                        }
+                                        if (targetEditor.isDisposed) return@invokeLater
+                                        InlineCompletion.getHandlerOrNull(targetEditor)
+                                            ?.invokeEvent(DsPostLookupInlineEvent(targetEditor))
+                                    },
+                                    ModalityState.defaultModalityState(),
+                                    Condition<Any?> { project.isDisposed || lookupProject.isDisposed || editor.isDisposed },
+                                )
                             }
                         },
                     )
@@ -334,7 +452,8 @@ class DsEditorActivityStartup : ProjectActivity {
             val virtualFile = FileDocumentManager.getInstance().getFile(document)
             val uri = virtualFile?.url.orEmpty()
             val fileName = virtualFile?.name.orEmpty()
-            if (uri.isEmpty() || runtime.isTransforming(uri)) {
+            val isTransforming = runtime.isTransforming(uri)
+            if (uri.isEmpty() || isTransforming) {
                 return
             }
             if (DsIgnoreFilter.isBuiltinSensitiveOrNoise(uri, fileName)) {
@@ -344,15 +463,21 @@ class DsEditorActivityStartup : ProjectActivity {
             val safeOffset = event.offset.coerceIn(0, document.textLength)
             val line = if (document.lineCount > 0) document.getLineNumber(safeOffset) else 0
             val lineStart = if (document.lineCount > 0) document.getLineStartOffset(line) else 0
-            val lineEnd = if (document.lineCount > 0) document.getLineEndOffset(line) else document.textLength
+            val lineEnd = (if (document.lineCount > 0) document.getLineEndOffset(line) else document.textLength)
+                .coerceAtMost(lineStart + DsDocumentEditFastPath.MAX_RECENT_EDIT_CHARS)
+            val prefixEnd = safeOffset.coerceAtMost(lineStart + DsDocumentEditFastPath.MAX_RECENT_EDIT_CHARS)
             val currentLineText = document.getText(TextRange(lineStart, lineEnd))
-            val linePrefix = document.getText(TextRange(lineStart, safeOffset))
+            val linePrefix = document.getText(TextRange(lineStart, prefixEnd))
 
             // Detect Ctrl+Z Undo -> 12s blacklist & 3s undoneAfterAccept counter!
             val isUndo = try {
                 ProjectManager.getInstanceIfCreated()?.openProjects?.any { p ->
                     !p.isDisposed && UndoManager.getInstance(p).isUndoInProgress
                 } == true
+            } catch (e: ProcessCanceledException) {
+                throw e
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Throwable) {
                 false
             }
@@ -363,38 +488,57 @@ class DsEditorActivityStartup : ProjectActivity {
                 return
             }
 
-            val oldRaw = event.oldFragment.toString()
-            val insertedRaw = event.newFragment.toString()
-            if (oldRaw.isEmpty() && insertedRaw.isEmpty()) {
+            val oldLen = event.oldFragment.length
+            val insertedLen = event.newFragment.length
+            if (oldLen == 0 && insertedLen == 0) {
                 return
             }
+
+            val decision = DsDocumentEditFastPath.evaluate(
+                uri = uri,
+                isTransforming = false,
+                isWholeTextReplaced = event.isWholeTextReplaced,
+                eventOffset = event.offset,
+                newFragment = event.newFragment,
+                pendingSuggestion = runtime.getLastSuggestion(),
+            )
+            val oldSnippet = if (oldLen > 0) {
+                event.oldFragment.subSequence(0, minOf(oldLen, DsDocumentEditFastPath.MAX_RECENT_EDIT_CHARS)).toString()
+            } else {
+                ""
+            }
+            val insertedSnippet = decision.recentEditSnippet.orEmpty()
 
             // Direct user edit immediately dismisses stale NES / Portal inlays so Tab is never hijacked
             if (DsNesService.getActiveSession() != null) {
                 DsNesService.clearActiveNes()
             }
 
-            val isPureDelete = insertedRaw.isBlank() && oldRaw.isNotBlank()
-            val newForRecord = if (isPureDelete) "" else currentLineText.ifBlank { insertedRaw }
+            val isPureDelete = insertedSnippet.isBlank() && oldSnippet.isNotBlank()
+            val newForRecord = if (isPureDelete) "" else currentLineText.ifBlank { insertedSnippet }
             runtime.recentEdits.recordStructuredEdit(
                 uri = uri,
                 fileName = fileName,
                 line = line,
-                oldText = oldRaw,
+                oldText = oldSnippet,
                 newText = newForRecord,
                 isDelete = isPureDelete,
                 source = "user",
             )
 
-            if (insertedRaw.isNotEmpty()) {
-                val normalized = PostProcessor.normalizeForIdeaDocument(insertedRaw)
-                if (runtime.markPendingAccepted(uri, expectedText = normalized, expectedOffset = event.offset)) {
-                    runtime.silenceGate.recordAccepted(uri, line, linePrefix, normalized, isPartial = false)
-                }
+            if (decision.acceptanceCandidate != null &&
+                runtime.markPendingAccepted(
+                    uri,
+                    expectedText = decision.acceptanceCandidate,
+                    expectedOffset = event.offset,
+                )
+            ) {
+                runtime.silenceGate.recordAccepted(uri, line, linePrefix, decision.acceptanceCandidate, isPartial = false)
             }
 
             // Schedule low-frequency Auto-NES after meaningful structural edits (deletion, replacement, or newline)
-            if (isPureDelete || oldRaw.isNotBlank() || '\n' in insertedRaw) {
+            val hasNewlineInInsert = '\n' in insertedSnippet
+            if (isPureDelete || oldSnippet.isNotBlank() || hasNewlineInInsert) {
                 val activeEditor = resolveActiveEditorForDocument(document)
                 if (activeEditor != null && !DsNesService.hasActiveNesForEditor(activeEditor)) {
                     DsNesService.scheduleAutoNes(activeEditor, triggerSource = "edit_pause", delayMs = 460L)
@@ -501,7 +645,6 @@ class DsEditorActivityStartup : ProjectActivity {
     }
 
     companion object {
-        private val listenerInstalled = AtomicBoolean(false)
         private val lastCaretDiagProbeRef = AtomicReference<Pair<String, Long>?>(null)
 
         internal fun <P> isProjectOvershadowedByFocusedProject(

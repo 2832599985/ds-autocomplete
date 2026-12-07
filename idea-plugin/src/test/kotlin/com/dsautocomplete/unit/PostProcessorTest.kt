@@ -883,4 +883,108 @@ class PostProcessorTest {
             ),
         )
     }
+
+    @Test
+    fun postProcessCompletionAntiDuplicateMainGuardWithReplacePartialWordAndCommentSafety() {
+        fun siblingDoc(memberLine: String): Pair<DocumentSnapshot, Int> = docWithCaret(
+            """
+            public class EntryHost {
+                public static void main(String[] args) {
+                    System.out.println("host");
+                }
+            }
+
+            class Worker {
+            $memberLine§
+            }
+            """.trimIndent(),
+            "java",
+            "EntryHost.java",
+        )
+
+        // 1. Blank member line: suppressDuplicateMain == true suppresses main(), preserves helper methods
+        val (blankDoc, blankCaret) = siblingDoc("    ")
+        val blankPlan = CompletionScopePlanner.plan(blankDoc, blankCaret)
+        assertTrue(blankPlan.suppressDuplicateMain)
+        assertEquals(
+            "",
+            PostProcessor.postProcessCompletion(
+                "public static void main(String[] args) {\n}",
+                blankDoc,
+                blankCaret,
+                PostProcessOptions(multiLine = true, replacePartialWord = false, scopePlan = blankPlan),
+            ),
+        )
+        assertEquals(
+            "",
+            PostProcessor.postProcessCompletion(
+                "static void main(String[] args) {\n    System.out.println();\n}",
+                blankDoc,
+                blankCaret,
+                PostProcessOptions(multiLine = true, replacePartialWord = false, scopePlan = blankPlan),
+            ),
+        )
+        val helperOut = PostProcessor.postProcessCompletion(
+            "public void printReport() {\n    System.out.println();\n}",
+            blankDoc,
+            blankCaret,
+            PostProcessOptions(multiLine = true, replacePartialWord = false, scopePlan = blankPlan),
+        )
+        assertTrue(helperOut.contains("printReport()"), helperOut)
+
+        // 2. replacePartialWord = true with partial prefixes ("    p", "    pub", and split "    public static void m" + "main(String[] args) {}")
+        val partialCases = listOf(
+            "    p" to "public static void main(String[] args) {\n}",
+            "    p" to "ublic static void main(String[] args) {\n}",
+            "    pub" to "public static void main(String[] args) {\n}",
+            "    public static void m" to "main(String[] args) {}",
+        )
+        for ((linePrefix, rawComp) in partialCases) {
+            val (pDoc, pCaret) = siblingDoc(linePrefix)
+            val pPlan = CompletionScopePlanner.plan(pDoc, pCaret).copy(suppressDuplicateMain = true)
+            assertEquals(
+                "",
+                PostProcessor.postProcessCompletion(
+                    rawComp,
+                    pDoc,
+                    pCaret,
+                    PostProcessOptions(multiLine = true, replacePartialWord = true, scopePlan = pPlan),
+                ),
+                "Expected duplicate main suppression for prefix='$linePrefix' raw='$rawComp'",
+            )
+        }
+
+        // Normal helper method with replacePartialWord = true on "    pub" must remain intact
+        val (pubDoc, pubCaret) = siblingDoc("    pub")
+        val pubPlan = CompletionScopePlanner.plan(pubDoc, pubCaret)
+        assertTrue(pubPlan.suppressDuplicateMain)
+        val partialHelperOut = PostProcessor.postProcessCompletion(
+            "public void publishMetrics() {\n    System.out.println();\n}",
+            pubDoc,
+            pubCaret,
+            PostProcessOptions(multiLine = true, replacePartialWord = true, scopePlan = pubPlan),
+        )
+        assertTrue(partialHelperOut.contains("publishMetrics()"), partialHelperOut)
+
+        // 3. Block-comment opening "    /* p" must NOT suppress even with replacePartialWord = true
+        val (blkDoc, blkCaret) = siblingDoc("    /* p")
+        val blkPlan = CompletionScopePlanner.plan(blkDoc, blkCaret).copy(suppressDuplicateMain = true)
+        val blkOut = PostProcessor.postProcessCompletion(
+            "ublic static void main(String[] args) {}",
+            blkDoc,
+            blkCaret,
+            PostProcessOptions(multiLine = true, replacePartialWord = true, scopePlan = blkPlan),
+        )
+        assertTrue(blkOut.contains("main(String[] args)"), "Block-comment text must not be suppressed: $blkOut")
+
+        // 4. suppressDuplicateMain == false leaves main() intact
+        val noSuppressPlan = blankPlan.copy(suppressDuplicateMain = false)
+        val allowedMainOut = PostProcessor.postProcessCompletion(
+            "public static void main(String[] args) {\n    System.out.println();\n}",
+            blankDoc,
+            blankCaret,
+            PostProcessOptions(multiLine = true, replacePartialWord = false, scopePlan = noSuppressPlan),
+        )
+        assertTrue(allowedMainOut.contains("public static void main(String[] args)"), allowedMainOut)
+    }
 }

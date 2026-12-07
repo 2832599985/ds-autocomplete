@@ -1,5 +1,6 @@
 package com.dsautocomplete.completion
 
+import com.dsautocomplete.actions.DsInlineDiffPreview
 import com.dsautocomplete.core.context.AutoImportSpec
 import com.dsautocomplete.core.context.DsAutoImportResolver
 import com.dsautocomplete.core.model.DocumentSnapshot
@@ -724,6 +725,7 @@ object DsNesService {
             if (project.isDisposed) return@runReadAction
             // Do not compete with actively displayed inline ghost text or IDE lookup/template
             if (isInlineGhostDisplaying(editor)) return@runReadAction
+            if (DsInlineDiffPreview.hasActivePreview(editor)) return@runReadAction
             if (DsIdeCompletionConflictDetector.isIdeLookupOrTemplateActive(editor)) return@runReadAction
 
             val vf = DsEditorSupport.resolveFile(editor)
@@ -903,7 +905,7 @@ object DsNesService {
             if (!isCrossFile && editor.document.modificationStamp != captured.modStamp) {
                 return@invokeLater
             }
-            if (isInlineGhostDisplaying(editor)) {
+            if (isInlineGhostDisplaying(editor) || DsInlineDiffPreview.hasActivePreview(editor)) {
                 return@invokeLater
             }
             val liveCaretLine = if (editor.document.lineCount > 0) {

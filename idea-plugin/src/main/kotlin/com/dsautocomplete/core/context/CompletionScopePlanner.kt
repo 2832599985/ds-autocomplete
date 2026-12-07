@@ -1792,46 +1792,32 @@ object CompletionScopePlanner {
         normLang: String,
     ): Boolean {
         if (caretLine <= 0) return false
-        var checkedNonBlank = 0
-        var ln = caretLine - 1
-        var blockStartLine = -1
-        while (ln >= 0 && checkedNonBlank < 3) {
-            val line = doc.lineAt(ln)
-            val trim = line.trim()
-            if (trim.isEmpty()) {
-                ln--
-                continue
+        var idx = caretLine - 1
+        var blanks = 0
+        while (idx >= 0 && doc.lineAt(idx).trim().isEmpty() && blanks < 3) {
+            idx--
+            blanks++
+        }
+        while (idx >= 0 && isAttrOrAnnotation(doc.lineAt(idx), normLang)) {
+            idx--
+        }
+        if (idx < 0 || doc.lineAt(idx).trim().isEmpty()) return false
+
+        if (PolyglotContextEngine.isCommentLine(doc.lineAt(idx), normLang)) {
+            var steps = 0
+            while (idx >= 0 && steps < 10 && PolyglotContextEngine.isCommentLine(doc.lineAt(idx), normLang)) {
+                if (RE_COMMENT_MAIN_MENTION.containsMatchIn(doc.lineAt(idx))) return true
+                idx--
+                steps++
             }
-            if (blockStartLine >= 0) {
-                checkedNonBlank++
-                if (RE_COMMENT_MAIN_MENTION.containsMatchIn(line)) return true
-                if (ln <= blockStartLine) blockStartLine = -1
-                ln--
-                continue
+            return false
+        }
+
+        val blockStart = PolyglotContextEngine.findBlockCommentStart({ k -> doc.lineAt(k) }, idx)
+        if (blockStart >= 0) {
+            for (k in blockStart..idx) {
+                if (RE_COMMENT_MAIN_MENTION.containsMatchIn(doc.lineAt(k))) return true
             }
-            if (trim.endsWith("*/")) {
-                val foundStart = PolyglotContextEngine.findBlockCommentStart({ k -> doc.lineAt(k) }, ln)
-                if (foundStart >= 0) {
-                    checkedNonBlank++
-                    if (RE_COMMENT_MAIN_MENTION.containsMatchIn(line)) return true
-                    if (foundStart < ln) {
-                        blockStartLine = foundStart
-                    }
-                    ln--
-                    continue
-                }
-            }
-            if (isCommentOnlyLine(line, normLang) && !trim.endsWith("*/")) {
-                checkedNonBlank++
-                if (RE_COMMENT_MAIN_MENTION.containsMatchIn(line)) return true
-                ln--
-                continue
-            }
-            if (isAttrOrAnnotation(line, normLang)) {
-                ln--
-                continue
-            }
-            break
         }
         return false
     }
@@ -2068,8 +2054,10 @@ object CompletionScopePlanner {
         if (trimmed.isEmpty()) return false
         if (!hasPotentialMainMarker(trimmed)) return false
         if (matchesEntryPointMainSegment(trimmed, normLang)) return true
-        if (normLang == "python" || ('{' !in trimmed && ';' !in trimmed)) return false
+        if (normLang == "python" || ('{' !in trimmed && '}' !in trimmed && ';' !in trimmed)) return false
 
+        val isRust = normLang == "rust"
+        val isCpp = normLang == "c" || normLang == "cpp"
         var quote: Char? = null
         var escape = false
         var segStart = 0
@@ -2089,11 +2077,11 @@ object CompletionScopePlanner {
                 }
                 continue
             }
-            if (c == '"' || c == '\'') {
+            if (c == '"' || (c == '\'' && !(isRust && !isRustCharLiteral(trimmed, i)) && !(isCpp && isCppDigitSeparator(trimmed, i)))) {
                 quote = c
                 continue
             }
-            if (c == '{' || c == ';') {
+            if (c == '{' || c == '}' || c == ';') {
                 if (i > segStart) {
                     val seg = trimmed.substring(segStart, i).trim()
                     if (seg.isNotEmpty() && matchesEntryPointMainSegment(seg, normLang)) return true

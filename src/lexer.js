@@ -689,6 +689,21 @@ function scanCodeBrackets(src, languageId, initialState = null) {
   };
 }
 
+function isInsideStringOrCommentState(st) {
+  return !!(
+    st &&
+    (st.inBlockComment ||
+      st.inLineComment ||
+      st.inTextBlock ||
+      st.inTripleSingle ||
+      st.inQuote ||
+      st.rawCloseDelim ||
+      st.inCsharpVerbatim ||
+      st.inTemplate ||
+      st.inRegex)
+  );
+}
+
 function analyzeCursorBraceContext(document, position) {
   const langId = String((document && document.languageId) || "").toLowerCase();
   if (!BRACE_LANGS.has(langId)) {
@@ -716,17 +731,7 @@ function analyzeCursorBraceContext(document, position) {
   const suffixFull = document.getText(new vscode.Range(position, endPos));
   const scanPrefix = scanCodeBrackets(prefixFull, langId);
   const st = scanPrefix.endState;
-  const inCodeContext = !(
-    st.inBlockComment ||
-    st.inLineComment ||
-    st.inTextBlock ||
-    st.inTripleSingle ||
-    st.inQuote ||
-    st.rawCloseDelim ||
-    st.inCsharpVerbatim ||
-    st.inTemplate ||
-    st.inRegex
-  );
+  const inCodeContext = !isInsideStringOrCommentState(st);
   const scanSuffix = scanCodeBrackets(suffixFull, langId, st);
   const docPreDelta = scanPrefix.braceDelta;
   const docSufDelta = scanSuffix.braceDelta;
@@ -1335,6 +1340,7 @@ function stripDocCommentTags(code, languageId) {
 module.exports = {
   canStartJsRegex,
   scanJsRegexLiteral,
+  isInsideStringOrCommentState,
   scanCodeBrackets,
   analyzeCursorBraceContext,
   scanCodeLexemes,

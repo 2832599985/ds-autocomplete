@@ -671,9 +671,9 @@ test(S1, "S1-05", ".vscodeignore excludes scripts/ & test/ while keeping src/ an
   assert(!lines.some((l) => /^src(?:\/|\*\*?)?$/.test(l) || l === "extension.js"), ".vscodeignore must include src/ & extension.js");
 });
 
-test(S1, "S1-06", "16 src/*.js modules + compact extension.js preserving __internal probe bindings", () => {
+test(S1, "S1-06", "17 src/*.js modules + compact extension.js preserving __internal probe bindings", () => {
   const srcFiles = fs.readdirSync(path.join(ROOT, "src")).filter((f) => f.endsWith(".js")).sort();
-  assert.strictEqual(srcFiles.length, 16, `expected 16 src modules, got ${srcFiles.length}`);
+  assert.strictEqual(srcFiles.length, 17, `expected 17 src modules, got ${srcFiles.length}`);
   const extRaw = fs.readFileSync(path.join(ROOT, "extension.js"), "utf8");
   const extLines = extRaw.split(/\r?\n/).length;
   assert(extLines <= 100, `extension.js too large: ${extLines} lines`);
@@ -684,7 +684,7 @@ test(S1, "S1-06", "16 src/*.js modules + compact extension.js preserving __inter
   }
 });
 
-test(S1, "S1-07", "zero circular dependencies across extension.js + all 16 src/*.js modules", () => {
+test(S1, "S1-07", "zero circular dependencies across extension.js + all 17 src/*.js modules", () => {
   const srcFiles = fs.readdirSync(path.join(ROOT, "src")).filter((f) => f.endsWith(".js")).sort();
   const moduleFiles = ["extension.js", ...srcFiles.map((f) => `src/${f}`)];
   const graph = new Map();
