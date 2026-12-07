@@ -1,4 +1,4 @@
-// Comprehensive Live Production Benchmark for ds-autocomplete v1.12.0
+// Comprehensive Live Production Benchmark for ds-autocomplete v1.13.0
 // Exercises real extension.js + src/*.js modules against a configured API endpoint:
 //   DS_API_BASE (default: https://api.deepseek.com/beta/completions)
 //   DS_API_KEY  (required for live runs)
@@ -3173,7 +3173,7 @@ addCase("V5", "V5-07", "javascript", "dsAutocomplete.showStats displays requests
   await commandHandlers["dsAutocomplete.showStats"]();
   assert.strictEqual(infoMessages.length, infoBefore + 1);
   const msg = infoMessages[infoMessages.length - 1].msg;
-  assert(msg.includes("v1.12.0"), `expected v1.12.0 in showStats: ${msg}`);
+  assert(msg.includes("v1.13.0"), `expected v1.13.0 in showStats: ${msg}`);
   assert(msg.includes(`API 请求 ${state.stats.requests} 次`), `missing requests count in showStats: ${msg}`);
   assert(msg.includes(`缓存命中 ${state.stats.cacheHits}`), `missing cacheHits in showStats: ${msg}`);
   assert(msg.includes(`首字延迟 ${state.stats.lastTtftMs}ms (均值 ${state.stats.avgTtftMs}ms)`), `missing TTFT in showStats: ${msg}`);
@@ -3288,7 +3288,7 @@ async function main() {
   }
 
   console.log(
-    `=== DS Autocomplete v1.12.0 Comprehensive Live Benchmark ===\n` +
+    `=== DS Autocomplete v1.13.0 Comprehensive Live Benchmark ===\n` +
       `Endpoint : ${DEFAULT_SETTINGS.apiBase}\n` +
       `Model    : ${DEFAULT_SETTINGS.model}\n` +
       `Cases    : ${selected.length}/${CASES.length}\n` +

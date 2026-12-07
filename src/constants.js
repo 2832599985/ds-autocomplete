@@ -5,7 +5,7 @@
 // and pure position/text helpers.
 // ══════════════════════════════════════════════════════════════════════
 
-const EXTENSION_VERSION = "1.12.0";
+const EXTENSION_VERSION = "1.13.0";
 
 const DEFAULT_MODEL = "deepseek-v4.1-flash";
 const DEFAULT_FIM_URL = "https://api.deepseek.com/beta/completions";

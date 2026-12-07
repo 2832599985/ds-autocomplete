@@ -14,7 +14,7 @@ const { pickVisibleHintLine, registerInlineTransformFeatures } = require("./src/
 const { registerNextEditCommand, clearActiveNes } = require("./src/nextEdit");
 
 // ══════════════════════════════════════════════════════════════════════
-// dsAutocomplete v1.12.0 — DeepSeek 代码自动补全
+// dsAutocomplete v1.13.0 — DeepSeek 代码自动补全
 // 扩展激活入口 — VSCode 启动时调用，初始化所有模块并注册功能
 // ══════════════════════════════════════════════════════════════════════
 

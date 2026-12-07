@@ -7,7 +7,7 @@
 
 ---
 
-## 核心特性 (v1.12.0)
+## 核心特性 (v1.13.0)
 
 | 能力 | 说明 |
 |------|------|
@@ -29,7 +29,7 @@
 
 ```bash
 npm run package
-code --install-extension ds-autocomplete-1.12.0.vsix
+code --install-extension ds-autocomplete-1.13.0.vsix
 ```
 
 ### 2. 配置 API Key（推荐安全加密存储）
@@ -122,7 +122,7 @@ code --install-extension ds-autocomplete-1.12.0.vsix
 
 ## 模块化架构
 
-v1.12.0 保持严格的零环依赖 CommonJS DAG 分层架构（`extension.js` + `src/` 下 15 个职责单一的模块）：
+v1.13.0 保持严格的零环依赖 CommonJS DAG 分层架构（`extension.js` + `src/` 下 17 个职责单一的模块，含 `workspaceNeighbors` 与 `inlineDiffPreview`）：
 
 ```
 extension.js

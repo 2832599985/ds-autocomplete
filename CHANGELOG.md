@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.13.0
+
+- **Cursor Tab 全量能力对齐（VS Code + IntelliJ IDEA 双端 Phase 0–4）**:
+  - **自动事件驱动 Next-Edit 与 4 态 Tab-to-Jump / 跨文件 Portal**：支持 `Tab` 采纳后下一跳预计算、结构性编辑/删除/粘贴停顿、实时编译/LSP 报错以及光标点击停驻报错行免敲字触发（`caret_diagnostic`）；提供 `READY_TO_APPLY`（原地零排版抖动红绿 Diff）、`READY_TO_JUMP`（同文件跳转与平滑居中滚动）、`READY_TO_CROSS_FILE`（底部跨文件 Portal 卡片）完整心流，支持单行选区直接 `Tab` 采纳。
+  - **确定性 Tab-to-Import 原子导包**：结合工作区符号与 IDEA `PsiShortNamesCache` 确定性解析未导入符号（支持合并至已有 `import { ... }` 与重叠范围拼接），单事务原子落盘、一次 `Ctrl+Z` 整体回退。
+  - **零闪烁微交互与防打扰闭环**：双槽在途合并器（彻底消除 `chainedTab` 与投机预取互杀）、`Esc`/`Ctrl+Z` 12s 冷却黑名单与 3s 内 `undoneAfterAccept` 自适应沉默门控、自动闭合括号/引号/反引号免疫、注释行内打字（`suggestInComments`）与注释后空行（`commentToCode`）解耦、camelCase/标点逐词局部采纳与原生 IntelliSense/Lookup 前瞻续写。
+  - **IDEA 语法高亮幽灵文与渐进流式首行渲染**：基于 `InlineCompletionTextElement` + 词法着色渲染半透明彩色幽灵文；多行流式补全支持首行到达即 `emit`（`progressiveStreamEmit`），进一步压缩体感首显延迟。
+  - **安全隐私基线与零阻力状态栏控制**：双端内置敏感/噪声文件黑名单并递归支持嵌套 `.gitignore` / `.dsignore` / `.cursorignore`（覆盖主文件、邻接文件与最近编辑）；状态栏新增多档 Snooze 限时静音（1m–3h）、一键禁/启当前语言及 VS Code 悬浮可点面板；支持可选脱敏剪贴板/终端报错/Git 摘要上下文与 FIM / NES 双轨独立模型及 Zeta 协议路由。
+- **未打开跨文件/跨模块符号补全与重复 `main()` 抑制**:
+  - VS Code 新增 `src/workspaceNeighbors.js`（导入路径索引、LRU 缓存与工作区边界保护），IDEA 新增 `CrossFileDiscovery.kt` 与跨模块静态调用/通配符导入 Java PSI 提取；双端保留同级顶层类上下文并抑制重复 `main()` 生成。
+- **5 轨品质增强集成（Inline Diff 预览 / 韧性诊断 / 后处理自愈 / IDEA 原生生命周期 / 离线回放基准）**:
+  - 新增 Inline Edit 交互式逐块 Diff 预览（`src/inlineDiffPreview.js`、`DsInlineDiffPreview.kt`）并与自动 NES 建立双向互斥与局部 hunk Diff 轨迹打通；
+  - 传输层新增熔断器、负缓存与 P50/P95 延迟诊断，强化后处理自愈与词法边界；
+  - 完善 IDEA 原生弹窗共存（含 Parameter Info）、动态卸载清理、EDT 粘贴净化与可滚动设置页；新增 30 场景双端离线回放质量基准套件（`bench/run-replay-benchmark.js`、`ReplayQualityBenchmarkTest`）。
+
 ## 1.12.0
 
 - **IDEA Lombok 与父接口 PSI 语义增强**: `JavaPsiContextExtractor` 新增对 Lombok `@Data`、`@Getter`、`@Setter`、`@Value`、`@Builder`、`@AllArgsConstructor`、`@RequiredArgsConstructor`、`@NoArgsConstructor` 及 `@Slf4j` / `@Log4j2` / `@Log` / `@Log4j` / `@CommonsLog` 的合成成员识别，并在类大纲中展开非 JDK 父类与接口方法签名，提升 Spring Boot 服务与 DTO 补全准确率。

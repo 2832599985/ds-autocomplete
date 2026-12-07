@@ -1,4 +1,4 @@
-# DS Autocomplete for IntelliJ IDEA (v1.12.0)
+# DS Autocomplete for IntelliJ IDEA (v1.13.0)
 
 面向 IntelliJ IDEA（兼容 2025.3+ / 2026.3，Java 25）的纯原生 Kotlin/JVM DeepSeek V4 / V4.1 代码补全与内联重构插件。
 
@@ -14,10 +14,10 @@
 
 ## 磁盘安装方法
 
-1. 构建或获取分发包：`idea-plugin/build/distributions/ds-autocomplete-idea-1.12.0.zip`
+1. 构建或获取分发包：`idea-plugin/build/distributions/ds-autocomplete-idea-1.13.0.zip`
 2. 在 IntelliJ IDEA 中打开 `Settings -> Plugins`
 3. 点击右上角齿轮图标 -> `Install Plugin from Disk...`
-4. 选择 `ds-autocomplete-idea-1.12.0.zip` 并点击 `OK / Apply`（如需重启 IDE 按提示确认即可）。
+4. 选择 `ds-autocomplete-idea-1.13.0.zip` 并点击 `OK / Apply`（如需重启 IDE 按提示确认即可）。
 
 ## 配置说明
 

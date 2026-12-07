@@ -37,7 +37,7 @@ class ChaosConcurrencyAndPerfTest {
 
     @Test
     fun versionAndEmpiricalHybridTtftWindowDefaultsMatchSpec() {
-        assertEquals("1.12.0", DsConstants.EXTENSION_VERSION)
+        assertEquals("1.13.0", DsConstants.EXTENSION_VERSION)
 
         val defaultOpts = ContextOptions()
         assertEquals(8000, defaultOpts.maxPrefixChars)

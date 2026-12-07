@@ -623,14 +623,14 @@ function test(suite, id, name, fn) {
 // ============================================================================
 const S1 = "1. Modular Architecture & Engineering Gates";
 
-test(S1, "S1-01", "package.json v1.12.0 matches EXTENSION_VERSION and main ./extension.js", () => {
+test(S1, "S1-01", "package.json v1.13.0 matches EXTENSION_VERSION and main ./extension.js", () => {
   const pkg = JSON.parse(fs.readFileSync(PKG_PATH, "utf8"));
-  assert.strictEqual(pkg.version, "1.12.0");
-  assert.strictEqual(constantsMod.EXTENSION_VERSION, "1.12.0");
+  assert.strictEqual(pkg.version, "1.13.0");
+  assert.strictEqual(constantsMod.EXTENSION_VERSION, "1.13.0");
   assert.strictEqual(pkg.main, "./extension.js");
 });
 
-test(S1, "S1-02", "package.json contributes dsAutocomplete.enabled boolean default true, 5 thinking tiers, and v1.12.0 context defaults", () => {
+test(S1, "S1-02", "package.json contributes dsAutocomplete.enabled boolean default true, 5 thinking tiers, and v1.13.0 context defaults", () => {
   const pkg = JSON.parse(fs.readFileSync(PKG_PATH, "utf8"));
   const props = pkg.contributes.configuration.properties;
   assert(props["dsAutocomplete.enabled"], "missing dsAutocomplete.enabled");
@@ -1362,14 +1362,14 @@ test(S3, "S3-08", "status bar tooltip shows TTFT telemetry after completion and 
   assert(statusBarTooltip.includes(expectedTip), `expected "${expectedTip}" in tooltip: ${statusBarTooltip}`);
 });
 
-test(S3, "S3-09", "showStats displays v1.12.0 and TTFT telemetry without emojis", async () => {
+test(S3, "S3-09", "showStats displays v1.13.0 and TTFT telemetry without emojis", async () => {
   resetHarness();
   statsMod.recordTtft(48);
   statsMod.recordTtft(58);
   await commandHandlers["dsAutocomplete.showStats"]();
   assert(infoMessages.length >= 1);
   const msg = infoMessages[infoMessages.length - 1].msg;
-  assert(msg.includes("v1.12.0"), `expected v1.12.0 in showStats: ${msg}`);
+  assert(msg.includes("v1.13.0"), `expected v1.13.0 in showStats: ${msg}`);
   assert(msg.includes(`首字延迟 ${state.stats.lastTtftMs}ms (均值 ${state.stats.avgTtftMs}ms)`), `missing TTFT in showStats: ${msg}`);
   assert(!UI_EMOJI_RE.test(msg), `emoji in showStats: ${msg}`);
 });
@@ -2340,7 +2340,7 @@ test(S7, "S7-10", "switchModel keeps 2 Separators, 5 thinking, 4 models, plus 5 
   showQuickPickHandler = (items) => items.find((i) => i.value === "__showStats");
   await commandHandlers["dsAutocomplete.switchModel"]();
   assert.strictEqual(infoMessages.length, infoBefore + 1);
-  assert(infoMessages[infoMessages.length - 1].msg.includes("v1.12.0"));
+  assert(infoMessages[infoMessages.length - 1].msg.includes("v1.13.0"));
 });
 
 // ============================================================================
