@@ -4,6 +4,7 @@ import com.dsautocomplete.actions.DsInlineDiffPreview
 import com.dsautocomplete.completion.DsNesService
 import com.dsautocomplete.core.cache.InFlightCompletionCoalescer
 import com.dsautocomplete.core.cache.NegativeCompletionCache
+import com.dsautocomplete.core.cache.NudgeRegenTracker
 import com.dsautocomplete.core.cache.PrefixSlidingCache
 import com.dsautocomplete.core.cache.RecentEditsTracker
 import com.dsautocomplete.core.cache.RecentViewportsTracker
@@ -330,6 +331,7 @@ class DsRuntimeService : Disposable {
     val transport: DeepSeekTransport = DeepSeekTransport(telemetry, cancelWatcherScheduler = sharedAppScheduler)
     val cache: PrefixSlidingCache = PrefixSlidingCache()
     val negativeCache: NegativeCompletionCache = NegativeCompletionCache()
+    val nudgeTracker: NudgeRegenTracker = NudgeRegenTracker()
     val coalescer: InFlightCompletionCoalescer = InFlightCompletionCoalescer(scheduler = sharedAppScheduler)
     val recentEdits: RecentEditsTracker = RecentEditsTracker()
     val recentViewports: RecentViewportsTracker = RecentViewportsTracker()
@@ -845,6 +847,7 @@ class DsRuntimeService : Disposable {
         transport.close()
         cache.clear()
         negativeCache.clear()
+        nudgeTracker.clear()
         silenceGate.clear()
         recentViewports.clear()
         clipboardEnv.set(null)

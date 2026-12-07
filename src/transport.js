@@ -893,6 +893,12 @@ function requestFIM(prompt, suffix, cancelToken, languageId = "", braceCtx = nul
     }
   }
 
+  const rawTemperature = cfg.get("temperature");
+  const effectiveTemperature =
+    opts && typeof opts.temperature === "number" && Number.isFinite(opts.temperature)
+      ? opts.temperature
+      : rawTemperature;
+
   const body = JSON.stringify(
     isChatFim
       ? {
@@ -902,7 +908,7 @@ function requestFIM(prompt, suffix, cancelToken, languageId = "", braceCtx = nul
             { role: "user", content: prompt + "<CURSOR>" + suffix },
           ],
           max_tokens: effectiveMaxTokens,
-          temperature: cfg.get("temperature"),
+          temperature: effectiveTemperature,
           stream: true,
           stop: [...stops, ...extraStops],
           thinking: { type: "disabled" },
@@ -913,7 +919,7 @@ function requestFIM(prompt, suffix, cancelToken, languageId = "", braceCtx = nul
           prompt,
           suffix,
           max_tokens: effectiveMaxTokens,
-          temperature: cfg.get("temperature"),
+          temperature: effectiveTemperature,
           stream: true,
           stop: [...stops, ...extraStops],
         }

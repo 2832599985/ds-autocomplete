@@ -3,6 +3,7 @@ package com.dsautocomplete.completion
 import com.dsautocomplete.actions.DsInlineDiffPreview
 import com.dsautocomplete.core.cache.AdaptiveDebounce
 import com.dsautocomplete.core.cache.InFlightCompletionCoalescer
+import com.dsautocomplete.core.cache.NudgeRegenTracker
 import com.dsautocomplete.core.context.AutoImportSpec
 import com.dsautocomplete.core.context.CommentContextKind
 import com.dsautocomplete.core.context.CompletionScopePlanner
@@ -462,14 +463,17 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
         if (probe.skipImmediate) return Duration.ZERO
         val gapMs = if (isPostLookupOrChain) 200L else runtime.recordKeystrokeAndGetGapMs()
 
-        val isFastHit = runtime.cache.getFastHit(
-            model = cacheModelKey,
-            uri = probe.uri,
-            line = probe.line,
-            linePrefix = probe.linePrefix,
-            suffixHead = probe.suffixHead,
-        ) != null
-        val isCoalesceHit = runtime.coalescer.hasCompatibleInFlight(
+        val isNudge = runtime.nudgeTracker.hasActiveNudge(probe.uri, probe.line, probe.linePrefix)
+        val isFastHit = settings.cacheEnabled &&
+            !isNudge &&
+            runtime.cache.getFastHit(
+                model = cacheModelKey,
+                uri = probe.uri,
+                line = probe.line,
+                linePrefix = probe.linePrefix,
+                suffixHead = probe.suffixHead,
+            ) != null
+        val isCoalesceHit = !isNudge && runtime.coalescer.hasCompatibleInFlight(
             model = cacheModelKey,
             uri = probe.uri,
             line = probe.line,
@@ -612,6 +616,7 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
 
         // 0ms cached LookupChange lookahead splicing when Lookup item is highlighted (`!preferIdeLookupOnTab`)
         if (request.event is InlineCompletionEvent.LookupChange) {
+            if (!settings.cacheEnabled) return InlineCompletionSuggestion.Empty
             val lookupText = initial.lookupItemString.orEmpty()
             if (lookupText.isEmpty()) return InlineCompletionSuggestion.Empty
             val wordTail = Regex("[A-Za-z0-9_\$]*\\z").find(initial.linePrefix)?.value.orEmpty()
@@ -642,9 +647,17 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
             )
         }
 
+        val isNudgePeek = runtime.nudgeTracker.hasActiveNudge(
+            uri = initial.snapshot.uri,
+            line = initial.lineNumber,
+            linePrefix = initial.linePrefix,
+        )
+        val bypassLocalCache = !settings.cacheEnabled || isDirectManualCall || isNudgePeek
+        val effectiveExplicit = isDirectManualCall || isNudgePeek
+
         // Serve immediate partial-accept remainder if present at exact caret anchor
         val existingPending = runtime.getLastSuggestion()
-        if (!isDirectManualCall &&
+        if (!effectiveExplicit &&
             existingPending != null &&
             existingPending.uri == initial.snapshot.uri &&
             existingPending.anchorOffset == initial.caretOffset &&
@@ -743,7 +756,7 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
         )
 
         fun passesBlacklistAndGate(candidateText: String): Boolean {
-            if (!isDirectManualCall &&
+            if (!effectiveExplicit &&
                 runtime.silenceGate.isBlacklisted(
                     uri = initial.snapshot.uri,
                     line = initial.lineNumber,
@@ -757,53 +770,55 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                 suggestionText = candidateText,
                 lineBeforeCaret = initial.beforeOnLine,
                 lineAfterCaret = initial.afterOnLine,
-                isExplicit = isDirectManualCall,
+                isExplicit = effectiveExplicit,
                 filterWhitespaceOnly = settings.filterWhitespaceOnly,
                 adaptiveGateEnabled = settings.adaptiveSilenceGate,
             )
         }
 
-        if (!isComment && !isDirectManualCall) {
-            val fastHit = runtime.cache.getFastHit(
-                model = cacheModelKey,
-                uri = initial.snapshot.uri,
-                line = initial.lineNumber,
-                linePrefix = initial.linePrefix,
-                suffixHead = initial.suffixHead,
-            )
-            if (fastHit != null) {
-                val finalText = formatFimSuggestion(
-                    rawText = fastHit.text,
-                    snapshot = initial.snapshot,
-                    caretOffset = initial.caretOffset,
-                    braceCtx = braceCtx,
-                    postProcessOpts = postProcessOpts,
+        if (!isComment && !effectiveExplicit) {
+            if (!bypassLocalCache) {
+                val fastHit = runtime.cache.getFastHit(
+                    model = cacheModelKey,
+                    uri = initial.snapshot.uri,
+                    line = initial.lineNumber,
+                    linePrefix = initial.linePrefix,
+                    suffixHead = initial.suffixHead,
                 )
-                if (finalText.isNotEmpty() && passesBlacklistAndGate(finalText)) {
-                    runtime.coalescer.supersedeIfIncompatible(
-                        model = cacheModelKey,
-                        uri = initial.snapshot.uri,
-                        line = initial.lineNumber,
-                        linePrefix = initial.linePrefix,
-                        suffixHead = initial.suffixHead,
+                if (fastHit != null) {
+                    val finalText = formatFimSuggestion(
+                        rawText = fastHit.text,
+                        snapshot = initial.snapshot,
+                        caretOffset = initial.caretOffset,
+                        braceCtx = braceCtx,
+                        postProcessOpts = postProcessOpts,
                     )
-                    if (fastHit.isExactLine) {
-                        runtime.telemetry.bumpCacheHits()
-                    } else {
-                        runtime.telemetry.bumpSlidingHits()
+                    if (finalText.isNotEmpty() && passesBlacklistAndGate(finalText)) {
+                        runtime.coalescer.supersedeIfIncompatible(
+                            model = cacheModelKey,
+                            uri = initial.snapshot.uri,
+                            line = initial.lineNumber,
+                            linePrefix = initial.linePrefix,
+                            suffixHead = initial.suffixHead,
+                        )
+                        if (fastHit.isExactLine) {
+                            runtime.telemetry.bumpCacheHits()
+                        } else {
+                            runtime.telemetry.bumpSlidingHits()
+                        }
+                        runtime.telemetry.recordDiagnosticEvent(
+                            outcome = "shown",
+                            reason = if (fastHit.isExactLine) "fast_cache" else "sliding_cache",
+                            fileName = initial.snapshot.fileName,
+                            line = initial.lineNumber,
+                        )
+                        return emitSuggestion(
+                            runtime = runtime,
+                            initial = initial,
+                            finalText = finalText,
+                            syntaxHighlight = settings.syntaxHighlightGhostText,
+                        )
                     }
-                    runtime.telemetry.recordDiagnosticEvent(
-                        outcome = "shown",
-                        reason = if (fastHit.isExactLine) "fast_cache" else "sliding_cache",
-                        fileName = initial.snapshot.fileName,
-                        line = initial.lineNumber,
-                    )
-                    return emitSuggestion(
-                        runtime = runtime,
-                        initial = initial,
-                        finalText = finalText,
-                        syntaxHighlight = settings.syntaxHighlightGhostText,
-                    )
                 }
             }
 
@@ -862,7 +877,7 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                 }
             }
 
-            if (settings.negativeCacheEnabled) {
+            if (settings.cacheEnabled && settings.negativeCacheEnabled) {
                 val negReason = runtime.negativeCache.getReason(
                     model = cacheModelKey,
                     uri = initial.snapshot.uri,
@@ -979,7 +994,7 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
             cacheModelKey,
         )
 
-        if (!isComment && !isDirectManualCall) {
+        if (!isComment && !bypassLocalCache) {
             val exact = runtime.cache.getExact(cacheKey)
             if (!exact.isNullOrEmpty()) {
                 val finalText = formatFimSuggestion(
@@ -1037,6 +1052,25 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
             }
             if (isCancelled()) return InlineCompletionSuggestion.Empty
 
+            val consumedNudge = runtime.nudgeTracker.consumeNudge(
+                uri = initial.snapshot.uri,
+                line = initial.lineNumber,
+                linePrefix = initial.linePrefix,
+            )
+            val isExplicitRegen = isDirectManualCall && runtime.nudgeTracker.matchesLastShown(
+                uri = initial.snapshot.uri,
+                line = initial.lineNumber,
+                linePrefix = initial.linePrefix,
+            )
+            val effectiveTemperature = if (consumedNudge || isExplicitRegen) {
+                maxOf(settings.temperature.toDouble(), NudgeRegenTracker.NUDGE_REGEN_MIN_TEMPERATURE)
+            } else {
+                settings.temperature.toDouble()
+            }
+            if (consumedNudge || isDirectManualCall) {
+                runtime.coalescer.cancelAll()
+            }
+
             val clearStatus = runtime.showDelayedTransientStatus(
                 text = "DS: 补全生成中...",
                 delayMs = if (isDirectManualCall) 0L else 280L,
@@ -1078,6 +1112,7 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                 val transportCfg = settings.toTransportConfig(apiKey).copy(
                     maxTokens = snap.scopePlan.maxTokens,
                     multiLine = snap.scopePlan.multiLine,
+                    temperature = effectiveTemperature,
                     scopePlan = snap.scopePlan,
                 )
 
@@ -1137,15 +1172,17 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                                 firstLineFuture.complete(null)
                             }
                             if (!processed.isNullOrBlank() && !cancelRequested.get()) {
-                                runtime.cache.put(
-                                    key = cacheKey,
-                                    text = processed,
-                                    model = cacheModelKey,
-                                    uri = snap.snapshot.uri,
-                                    line = snap.lineNumber,
-                                    linePrefix = initial.linePrefix,
-                                    suffixHead = initial.suffixHead,
-                                )
+                                if (settings.cacheEnabled) {
+                                    runtime.cache.put(
+                                        key = cacheKey,
+                                        text = processed,
+                                        model = cacheModelKey,
+                                        uri = snap.snapshot.uri,
+                                        line = snap.lineNumber,
+                                        linePrefix = initial.linePrefix,
+                                        suffixHead = initial.suffixHead,
+                                    )
+                                }
                                 runtime.telemetry.addTokensUsed(((processed.length + 3) / 4).toLong())
                             }
                             val slotResult = if (cancelRequested.get()) null else processed
@@ -1182,6 +1219,12 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                             replacePartialWordReplacesPrefix = false,
                         ),
                     )
+                    runtime.nudgeTracker.recordShown(
+                        uri = initial.snapshot.uri,
+                        line = initial.lineNumber,
+                        linePrefix = initial.linePrefix,
+                        text = earlyFirst,
+                    )
                     val firstElements = DsSyntaxHighlighter.buildElements(
                         text = earlyFirst,
                         language = initial.language,
@@ -1206,15 +1249,17 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
 
                             val reconciled = ProgressiveStreamHelper.reconcileAfterFullStream(earlyFirst, fullProcessed)
                             if (fullProcessed.isNullOrBlank() && reconciled.textToCache.isNotEmpty() && !cancelRequested.get()) {
-                                runtime.cache.put(
-                                    key = cacheKey,
-                                    text = reconciled.textToCache,
-                                    model = cacheModelKey,
-                                    uri = snap.snapshot.uri,
-                                    line = snap.lineNumber,
-                                    linePrefix = initial.linePrefix,
-                                    suffixHead = initial.suffixHead,
-                                )
+                                if (settings.cacheEnabled) {
+                                    runtime.cache.put(
+                                        key = cacheKey,
+                                        text = reconciled.textToCache,
+                                        model = cacheModelKey,
+                                        uri = snap.snapshot.uri,
+                                        line = snap.lineNumber,
+                                        linePrefix = initial.linePrefix,
+                                        suffixHead = initial.suffixHead,
+                                    )
+                                }
                             }
                             val tail = reconciled.tailToEmit
                             if (!tail.isNullOrEmpty() &&
@@ -1324,6 +1369,7 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                 val transportCfg = settings.toTransportConfig(apiKey).copy(
                     maxTokens = snap.scopePlan.maxTokens,
                     multiLine = if (forceSingleLineCommentProse) false else snap.scopePlan.multiLine,
+                    temperature = effectiveTemperature,
                     scopePlan = snap.scopePlan,
                 )
 
@@ -1391,7 +1437,7 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                                 postProcessOpts = postProcessOpts,
                             )
                             if (completedText.isNotEmpty()) {
-                                if (!isDirectManualCall) {
+                                if (!isDirectManualCall && settings.cacheEnabled) {
                                     runtime.cache.put(
                                         key = cacheKey,
                                         text = completedText,
@@ -1472,15 +1518,17 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                                     }
                                 }
                                 if (!processed.isNullOrBlank() && !cancelRequested.get()) {
-                                    runtime.cache.put(
-                                        key = cacheKey,
-                                        text = processed,
-                                        model = cacheModelKey,
-                                        uri = snap.snapshot.uri,
-                                        line = snap.lineNumber,
-                                        linePrefix = initial.linePrefix,
-                                        suffixHead = initial.suffixHead,
-                                    )
+                                    if (settings.cacheEnabled) {
+                                        runtime.cache.put(
+                                            key = cacheKey,
+                                            text = processed,
+                                            model = cacheModelKey,
+                                            uri = snap.snapshot.uri,
+                                            line = snap.lineNumber,
+                                            linePrefix = initial.linePrefix,
+                                            suffixHead = initial.suffixHead,
+                                        )
+                                    }
                                     runtime.telemetry.addTokensUsed(((processed.length + 3) / 4).toLong())
                                 }
                                 val slotResult = if (cancelRequested.get()) null else processed
@@ -1500,7 +1548,7 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                     if (isCancelled() || fimProcessed.isNullOrBlank()) {
                         if (!isCancelled()) {
                             if (rawWasBlank.get()) {
-                                if (!isDirectManualCall && !snap.isComment && settings.negativeCacheEnabled) {
+                                if (settings.cacheEnabled && !isDirectManualCall && !consumedNudge && !snap.isComment && settings.negativeCacheEnabled) {
                                     runtime.negativeCache.record(
                                         model = cacheModelKey,
                                         uri = snap.snapshot.uri,
@@ -1517,7 +1565,7 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                                     line = snap.lineNumber,
                                 )
                             } else if (postProcessDropped.get()) {
-                                if (!isDirectManualCall && !snap.isComment && settings.negativeCacheEnabled) {
+                                if (settings.cacheEnabled && !isDirectManualCall && !consumedNudge && !snap.isComment && settings.negativeCacheEnabled) {
                                     runtime.negativeCache.record(
                                         model = cacheModelKey,
                                         uri = snap.snapshot.uri,
@@ -1830,6 +1878,12 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                 replacePartialWordReplacesPrefix = rawBeforePrefixCheck,
             ),
         )
+        runtime.nudgeTracker.recordShown(
+            uri = initial.snapshot.uri,
+            line = initial.lineNumber,
+            linePrefix = initial.linePrefix,
+            text = normalized,
+        )
         val elements = DsSyntaxHighlighter.buildElements(
             text = normalized,
             language = initial.language,
@@ -1854,7 +1908,7 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
         runtime: DsRuntimeService,
     ) {
         val settings = DsSettingsService.getInstanceOrNull()?.state ?: return
-        if (!settings.enabled || runtime.isSnoozed()) return
+        if (!settings.enabled || !settings.cacheEnabled || runtime.isSnoozed()) return
 
         val editor = environment.editor
         if (editor.isDisposed || editor.isViewer || !editor.document.isWritable || editor.selectionModel.hasSelection()) {

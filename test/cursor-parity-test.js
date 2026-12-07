@@ -55,6 +55,8 @@ const defaultSettings = {
   chainedTab: false,
   wholeFileMaxChars: 24000,
   selectionHint: true,
+  cacheEnabled: true,
+  negativeCacheEnabled: true,
 };
 
 let settings = { ...defaultSettings };
@@ -635,7 +637,8 @@ addCase("CP-02", "Esc (escapeInline) and Ctrl+Z (Undo) blacklist identical sugge
   );
   assert.strictEqual(resAfterEsc.length, 0, "Esc-rejected suggestion must not bounce back in 0ms");
 
-  // Explicit trigger (Alt+\) overrides cooldown blacklist
+  // Explicit trigger (Alt+\) overrides cooldown blacklist, bypasses stale cache, and boosts repeat temperature
+  mainQueue.push(makeFimSSE(["a * b;"]));
   const resExplicit = await capturedInlineProvider.provideInlineCompletionItems(
     doc,
     pos,
@@ -643,6 +646,11 @@ addCase("CP-02", "Esc (escapeInline) and Ctrl+Z (Undo) blacklist identical sugge
     makeCancelToken()
   );
   assert.strictEqual(resExplicit.length, 1, "Explicit trigger must bypass rejection blacklist");
+  assert.strictEqual(resExplicit[0].insertText, "a * b;");
+  assert(
+    mainRequests[mainRequests.length - 1].jsonBody.temperature >= 0.4,
+    `Explicit trigger at shown site must boost temperature >= 0.4, got ${mainRequests[mainRequests.length - 1].jsonBody.temperature}`
+  );
 
   // Simulate accepted suggestion followed immediately by Ctrl+Z Undo (< 3s)
   const doc2 = new FakeDocument("const x = ", "javascript");
@@ -2163,6 +2171,251 @@ addCase("CP-27", "applyPartialAccept top-of-file (0,0) unranged import ordering,
   normalEd.selections = [normalEd.selection];
   for (const fn of selectionChangeListeners) fn({ textEditor: normalEd, selections: normalEd.selections });
   assert.strictEqual(state.nesTimer, null, "horizontal caret nudge on unchanged line must not spam duplicate Auto-NES");
+});
+
+addCase("CP-28", "cacheEnabled=false bypasses static/sliding/history/negative/prefetch caches while keeping instant-remainder and clearing cache on toggle", async () => {
+  resetHarness({ cacheEnabled: false, temperature: 0 });
+  const doc = new FakeDocument("export function f() {\n  return \n}\n", "typescript");
+  const pos = new Position(1, 9);
+
+  mainQueue.push(makeFimSSE(["computeA();"]));
+  const r1 = await capturedInlineProvider.provideInlineCompletionItems(
+    doc,
+    pos,
+    { triggerKind: mockVscode.InlineCompletionTriggerKind.Automatic },
+    makeCancelToken()
+  );
+  assert.strictEqual(r1.length, 1);
+  assert.strictEqual(r1[0].insertText, "computeA();");
+  assert.strictEqual(mainRequests.length, 1);
+  assert.strictEqual(state.cache.size, 0, "cacheEnabled=false must not write local cache entries");
+
+  // Active typing along current ghost text still uses instant-remainder without hitting API
+  doc._setText("export function f() {\n  return c\n}\n");
+  doc.version++;
+  const rTyped = await capturedInlineProvider.provideInlineCompletionItems(
+    doc,
+    new Position(1, 10),
+    { triggerKind: mockVscode.InlineCompletionTriggerKind.Automatic },
+    makeCancelToken()
+  );
+  assert.strictEqual(rTyped.length, 1);
+  assert.strictEqual(rTyped[0].insertText, "omputeA();", "instant-remainder must keep shrinking while typing");
+  assert.strictEqual(mainRequests.length, 1);
+
+  // Revert text directly without cache; next trigger hits API again and never uses history/static/negative cache
+  doc._setText("export function f() {\n  return \n}\n");
+  doc.version++;
+  state.lastSuggestion = null;
+  mainQueue.push(makeFimSSE(["computeB();"]));
+  const r2 = await capturedInlineProvider.provideInlineCompletionItems(
+    doc,
+    pos,
+    { triggerKind: mockVscode.InlineCompletionTriggerKind.Automatic },
+    makeCancelToken()
+  );
+  assert.strictEqual(r2.length, 1);
+  assert.strictEqual(r2[0].insertText, "computeB();");
+  assert.strictEqual(mainRequests.length, 2, "cacheEnabled=false must go straight to API");
+  assert.strictEqual(state.stats.cacheHits, 0);
+
+  // Empty API response when cacheEnabled=false must not populate negative cache
+  state.lastSuggestion = null;
+  mainQueue.push(makeFimSSE(["   "]));
+  const rEmpty = await capturedInlineProvider.provideInlineCompletionItems(
+    doc,
+    pos,
+    { triggerKind: mockVscode.InlineCompletionTriggerKind.Automatic },
+    makeCancelToken()
+  );
+  assert.strictEqual(rEmpty.length, 0);
+  assert.strictEqual(cacheMod.negativeCacheSize(), 0, "cacheEnabled=false must not populate negative cache");
+
+  // Toggle cacheEnabled ON, populate cache, then toggle OFF via Control Center QuickPick and verify cache cleared
+  resetHarness({ cacheEnabled: true });
+  const doc2 = new FakeDocument("const val = ", "typescript");
+  const pos2 = new Position(0, 12);
+  mainQueue.push(makeFimSSE(["42;"]));
+  await capturedInlineProvider.provideInlineCompletionItems(
+    doc2,
+    pos2,
+    { triggerKind: mockVscode.InlineCompletionTriggerKind.Automatic },
+    makeCancelToken()
+  );
+  assert(state.cache.size > 0, "cacheEnabled=true must populate cache");
+
+  showQuickPickHandler = (items) => items.find((it) => it.value === "__toggleCacheEnabled");
+  await commandHandlers["dsAutocomplete.switchModel"]();
+  assert.strictEqual(settings.cacheEnabled, false);
+  assert.strictEqual(state.cache.size, 0, "toggling cacheEnabled off must clear cache");
+  assert.strictEqual(state.cacheFastIndex.size, 0, "toggling cacheEnabled off must clear fast index");
+});
+
+addCase("CP-29", "Cursor-style Backspace cache invalidation, Space->Backspace Nudge temperature boost & repeat nudge, non-whitespace guard", async () => {
+  // 1) Pure Backspace invalidates exact & sliding-ancestor cache at (uri, line, linePrefix) while keeping unrelated lines
+  resetHarness({ cacheEnabled: true, temperature: 0 });
+  const doc = new FakeDocument("const keep = \nfunction calc() {\n  return foo\n}\n", "typescript");
+  const keepPos = new Position(0, 13);
+  mainQueue.push(makeFimSSE(["100;"]));
+  await capturedInlineProvider.provideInlineCompletionItems(
+    doc,
+    keepPos,
+    { triggerKind: mockVscode.InlineCompletionTriggerKind.Automatic },
+    makeCancelToken()
+  );
+
+  // Populate sliding ancestor at col 9 (`  return `) + exact entry at col 12 (`  return foo`)
+  cacheMod.cacheSet(
+    cacheMod.cacheKey("function calc() {\n  return ", "\n}\n", settings.model, "always", settings.apiBase),
+    "fooOld();",
+    {
+      uri: doc.uri.toString(),
+      line: 2,
+      linePrefix: "  return ",
+      suffixHead: "\n}\n",
+      model: settings.model,
+      multiLineTag: "always",
+      apiBase: settings.apiBase,
+    }
+  );
+  cacheMod.cacheSet(
+    cacheMod.cacheKey("function calc() {\n  return fo", "\n}\n", settings.model, "always", settings.apiBase),
+    "oExact();",
+    {
+      uri: doc.uri.toString(),
+      line: 2,
+      linePrefix: "  return fo",
+      suffixHead: "\n}\n",
+      model: settings.model,
+      multiLineTag: "always",
+      apiBase: settings.apiBase,
+    }
+  );
+  // Capture line 0 suffixHead before editing line 2
+  const keepSuffixHead = doc.getText().slice(doc.offsetAt(keepPos), doc.offsetAt(keepPos) + 200);
+  // Simulate Backspace deleting 'o' -> postPrefix is '  return fo'
+  doc._setText("const keep = \nfunction calc() {\n  return fo\n}\n");
+  doc.version++;
+  for (const fn of docChangeListeners) {
+    fn({
+      document: doc,
+      contentChanges: [{ range: new Range(new Position(2, 11), new Position(2, 12)), rangeLength: 1, text: "" }],
+    });
+  }
+  // Line 0 cache remains, while line 2 sliding ancestor & exact entry for '  return fo' were invalidated
+  assert(
+    cacheMod.cacheGetFastHit(settings.model, doc.uri.toString(), 0, "const keep = ", keepSuffixHead) !== null,
+    "unrelated line cache must remain intact"
+  );
+  assert.strictEqual(
+    cacheMod.cacheGetFastHit(settings.model, doc.uri.toString(), 2, "  return fo", "\n}\n"),
+    null,
+    "backspaced line cache & sliding ancestor must be invalidated"
+  );
+  // Non-nudge Backspace -> fresh API request runs with user's configured temperature (0), NOT 0.4
+  mainQueue.push(makeFimSSE(["oBar();"]));
+  const resAfterNormalBs = await capturedInlineProvider.provideInlineCompletionItems(
+    doc,
+    new Position(2, 11),
+    { triggerKind: mockVscode.InlineCompletionTriggerKind.Automatic },
+    makeCancelToken()
+  );
+  assert.strictEqual(resAfterNormalBs.length, 1);
+  assert.strictEqual(resAfterNormalBs[0].insertText, "oBar();");
+  assert.strictEqual(mainRequests[mainRequests.length - 1].jsonBody.temperature, 0, "plain backspace without Space must keep temperature=0");
+
+  // 2) Space -> Backspace Nudge after a shown suggestion triggers fresh API call with temperature >= 0.4
+  doc._setText("const keep = \nfunction calc() {\n  return fo \n}\n");
+  doc.version++;
+  for (const fn of docChangeListeners) {
+    fn({
+      document: doc,
+      contentChanges: [{ range: new Range(new Position(2, 11), new Position(2, 11)), rangeLength: 0, text: " " }],
+    });
+  }
+  doc._setText("const keep = \nfunction calc() {\n  return fo\n}\n");
+  doc.version++;
+  for (const fn of docChangeListeners) {
+    fn({
+      document: doc,
+      contentChanges: [{ range: new Range(new Position(2, 11), new Position(2, 12)), rangeLength: 1, text: "" }],
+    });
+  }
+  mainQueue.push(makeFimSSE(["oBaz();"]));
+  const resNudge1 = await capturedInlineProvider.provideInlineCompletionItems(
+    doc,
+    new Position(2, 11),
+    { triggerKind: mockVscode.InlineCompletionTriggerKind.Automatic },
+    makeCancelToken()
+  );
+  assert.strictEqual(resNudge1.length, 1);
+  assert.strictEqual(resNudge1[0].insertText, "oBaz();");
+  assert(
+    mainRequests[mainRequests.length - 1].jsonBody.temperature >= 0.4,
+    `Space->Backspace Nudge must boost temperature >= 0.4, got ${mainRequests[mainRequests.length - 1].jsonBody.temperature}`
+  );
+
+  // 3) Repeat Space -> Backspace Nudge works back-to-back too!
+  doc._setText("const keep = \nfunction calc() {\n  return fo \n}\n");
+  doc.version++;
+  for (const fn of docChangeListeners) {
+    fn({
+      document: doc,
+      contentChanges: [{ range: new Range(new Position(2, 11), new Position(2, 11)), rangeLength: 0, text: " " }],
+    });
+  }
+  doc._setText("const keep = \nfunction calc() {\n  return fo\n}\n");
+  doc.version++;
+  for (const fn of docChangeListeners) {
+    fn({
+      document: doc,
+      contentChanges: [{ range: new Range(new Position(2, 11), new Position(2, 12)), rangeLength: 1, text: "" }],
+    });
+  }
+  mainQueue.push(makeFimSSE(["oQux();"]));
+  const resNudge2 = await capturedInlineProvider.provideInlineCompletionItems(
+    doc,
+    new Position(2, 11),
+    { triggerKind: mockVscode.InlineCompletionTriggerKind.Automatic },
+    makeCancelToken()
+  );
+  assert.strictEqual(resNudge2.length, 1);
+  assert.strictEqual(resNudge2[0].insertText, "oQux();");
+  assert(
+    mainRequests[mainRequests.length - 1].jsonBody.temperature >= 0.4,
+    "repeat Space->Backspace Nudge must also boost temperature >= 0.4"
+  );
+
+  // 4) Non-whitespace char insert + Backspace does NOT arm nudge
+  doc._setText("const keep = \nfunction calc() {\n  return fox\n}\n");
+  doc.version++;
+  for (const fn of docChangeListeners) {
+    fn({
+      document: doc,
+      contentChanges: [{ range: new Range(new Position(2, 11), new Position(2, 11)), rangeLength: 0, text: "x" }],
+    });
+  }
+  doc._setText("const keep = \nfunction calc() {\n  return fo\n}\n");
+  doc.version++;
+  for (const fn of docChangeListeners) {
+    fn({
+      document: doc,
+      contentChanges: [{ range: new Range(new Position(2, 11), new Position(2, 12)), rangeLength: 1, text: "" }],
+    });
+  }
+  mainQueue.push(makeFimSSE(["oPlain();"]));
+  const resNonWs = await capturedInlineProvider.provideInlineCompletionItems(
+    doc,
+    new Position(2, 11),
+    { triggerKind: mockVscode.InlineCompletionTriggerKind.Automatic },
+    makeCancelToken()
+  );
+  assert.strictEqual(resNonWs[0].insertText, "oPlain();");
+  assert.strictEqual(
+    mainRequests[mainRequests.length - 1].jsonBody.temperature,
+    0,
+    "non-whitespace insert + Backspace must NOT boost temperature"
+  );
 });
 
 async function main() {

@@ -59,6 +59,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
     private val chainedTabCheck = JBCheckBox("启用连续 Tab (Chained Tab) 采纳后无缝续接下一处补全")
     private val adaptiveSilenceGateCheck = JBCheckBox("启用自适应静默门控 (连续拒绝时退避防抖并抑制低置信度噪声)")
     private val previewBeforeApplyCheck = JBCheckBox("AI 修改与生成注释应用前显示行内 Diff 预览")
+    private val cacheEnabledCheck = JBCheckBox("启用本地补全结果缓存（关闭后直连 API 生成，仍享服务端 KV-Cache）")
     private val negativeCacheEnabledCheck = JBCheckBox("启用空结果/拒绝位置短时负缓存（减少无效请求）")
     private val javaPsiContextCheck = JBCheckBox("启用 Java PSI 类型上下文增强")
     private val replacePartialWordCheck = JBCheckBox("补全时去重光标前残缺词缀")
@@ -278,6 +279,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
         addFullRow(chainedTabCheck)
         addFullRow(adaptiveSilenceGateCheck)
         addFullRow(previewBeforeApplyCheck)
+        addFullRow(cacheEnabledCheck)
         addFullRow(negativeCacheEnabledCheck)
         addFullRow(javaPsiContextCheck)
         addFullRow(replacePartialWordCheck)
@@ -361,6 +363,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
             chainedTabCheck.isSelected != state.chainedTab ||
             adaptiveSilenceGateCheck.isSelected != state.adaptiveSilenceGate ||
             previewBeforeApplyCheck.isSelected != state.previewBeforeApply ||
+            cacheEnabledCheck.isSelected != state.cacheEnabled ||
             negativeCacheEnabledCheck.isSelected != state.negativeCacheEnabled ||
             javaPsiContextCheck.isSelected != state.enableJavaPsiContext ||
             replacePartialWordCheck.isSelected != state.replacePartialWord ||
@@ -417,6 +420,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
         state.chainedTab = chainedTabCheck.isSelected
         state.adaptiveSilenceGate = adaptiveSilenceGateCheck.isSelected
         state.previewBeforeApply = previewBeforeApplyCheck.isSelected
+        state.cacheEnabled = cacheEnabledCheck.isSelected
         state.negativeCacheEnabled = negativeCacheEnabledCheck.isSelected
         state.enableJavaPsiContext = javaPsiContextCheck.isSelected
         state.replacePartialWord = replacePartialWordCheck.isSelected
@@ -497,6 +501,10 @@ class DsSettingsConfigurable : SearchableConfigurable {
         if (!state.negativeCacheEnabled) {
             runtime.negativeCache.clear()
         }
+        if (!state.cacheEnabled) {
+            runtime.cache.clear()
+            runtime.negativeCache.clear()
+        }
 
         if (normalizedApiBase != oldApiBase ||
             normalizedModel != oldModel ||
@@ -537,6 +545,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
         chainedTabCheck.isSelected = state.chainedTab
         adaptiveSilenceGateCheck.isSelected = state.adaptiveSilenceGate
         previewBeforeApplyCheck.isSelected = state.previewBeforeApply
+        cacheEnabledCheck.isSelected = state.cacheEnabled
         negativeCacheEnabledCheck.isSelected = state.negativeCacheEnabled
         javaPsiContextCheck.isSelected = state.enableJavaPsiContext
         replacePartialWordCheck.isSelected = state.replacePartialWord

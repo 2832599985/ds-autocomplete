@@ -482,9 +482,16 @@ class DsEditorActivityStartup : ProjectActivity {
             } catch (_: Throwable) {
                 false
             }
+            val fullLinePrefix = if (safeOffset >= lineStart) {
+                val raw = document.charsSequence.subSequence(lineStart, safeOffset).toString()
+                if ('\r' in raw) raw.replace("\r\n", "\n").replace('\r', '\n') else raw
+            } else {
+                ""
+            }
             if (isUndo) {
                 runtime.silenceGate.handleUndo(uri, line, linePrefix)
                 runtime.clearLastSuggestionIfUri(uri)
+                runtime.nudgeTracker.onNormalEdit(uri)
                 DsNesService.clearActiveNes(cancelScheduledTimer = true)
                 return
             }
@@ -493,6 +500,34 @@ class DsEditorActivityStartup : ProjectActivity {
             val insertedLen = event.newFragment.length
             if (oldLen == 0 && insertedLen == 0) {
                 return
+            }
+
+            if (oldLen == 0 && insertedLen in 1..4) {
+                val rawNew = event.newFragment.toString()
+                if (rawNew.all { it == ' ' || it == '\t' }) {
+                    runtime.nudgeTracker.onWhitespaceInsert(uri, line, fullLinePrefix, rawNew)
+                } else {
+                    runtime.nudgeTracker.onNormalEdit(uri)
+                }
+            } else if (insertedLen == 0 && oldLen > 0) {
+                var hasNewlineInDeleted = false
+                for (i in 0 until oldLen) {
+                    if (event.oldFragment[i] == '\n') {
+                        hasNewlineInDeleted = true
+                        break
+                    }
+                }
+                if (!hasNewlineInDeleted) {
+                    runtime.cache.invalidateAtPosition(uri, line, fullLinePrefix)
+                    runtime.negativeCache.invalidateAtPosition(uri, line, fullLinePrefix)
+                    runtime.clearLastSuggestionIfUri(uri)
+                    val deletedSample = if (oldLen <= 16) event.oldFragment.toString() else ""
+                    runtime.nudgeTracker.onDelete(uri, line, fullLinePrefix, deletedSample)
+                } else {
+                    runtime.nudgeTracker.onNormalEdit(uri)
+                }
+            } else {
+                runtime.nudgeTracker.onNormalEdit(uri)
             }
 
             val decision = DsDocumentEditFastPath.evaluate(

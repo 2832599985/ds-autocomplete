@@ -47,6 +47,7 @@ const {
   cacheGetFastHit,
   cacheGetSliding,
   cacheSet,
+  invalidateCacheAtPosition,
   negativeCacheSet,
   negativeCacheGet,
   InFlightCompletionCoalescer,
@@ -102,6 +103,24 @@ const {
 const INDENT_SUITE_LANGS = new Set(["python", "nim", "coffeescript"]);
 const SPECULATIVE_COOLDOWN_MS = 1500;
 const STATUS_LOADING_DELAY_MS = 280;
+const NUDGE_REGEN_MIN_TEMPERATURE = 0.4;
+const NUDGE_CANDIDATE_TTL_MS = 4000;
+const NUDGE_REGEN_TTL_MS = 5000;
+const LAST_SHOWN_SITE_TTL_MS = 15000;
+
+function recordShownSite(uri, line, linePrefix, text) {
+  if (!uri || !text) return;
+  state.lastShownSite = { uri, line, linePrefix, text, ts: Date.now() };
+  // Preserve pending nudge candidate when typing whitespace briefly shows a suggestion at origPrefix + ws
+  if (
+    state.nudgeCandidate &&
+    (state.nudgeCandidate.uri !== uri ||
+      state.nudgeCandidate.line !== line ||
+      state.nudgeCandidate.origPrefix === linePrefix)
+  ) {
+    state.nudgeCandidate = null;
+  }
+}
 
 function getDiagFileName(document) {
   if (!document) return "";
@@ -510,6 +529,7 @@ function buildAndRecordItem(final, document, position, cfg, sourceLabel) {
     importSpec,
   };
   rememberSuggestion(state.lastSuggestion);
+  recordShownSite(document.uri.toString(), position.line, linePrefix, final);
   setGhostAnchor(document, final, position);
   return item;
 }
@@ -555,6 +575,7 @@ function buildAndRecordLookaheadItem(
     importSpec,
   };
   rememberSuggestion(state.lastSuggestion);
+  recordShownSite(docUri, anchorPos.line, anchorLinePrefix, splicedText);
   setGhostAnchor(document, splicedText, anchorPos);
   return makeCompletionItem(splicedText, range);
 }
@@ -564,7 +585,7 @@ function scheduleSpeculativePrefetch(document, caretOffset, insertedText) {
     if (!document || !isEditableCodeDocument(document) || isSensitiveOrIgnoredDocument(document)) return false;
     if (typeof document.getText !== "function" || typeof document.offsetAt !== "function") return false;
     const cfg = config();
-    if (!cfg || cfg.get("enabled") === false || isSnoozed()) return false;
+    if (!cfg || cfg.get("enabled") === false || cfg.get("cacheEnabled") === false || isSnoozed()) return false;
     const apiKey = String(getApiKey() || "").trim();
     if (!apiKey) return;
 
@@ -626,7 +647,7 @@ function scheduleSpeculativePrefetch(document, caretOffset, insertedText) {
       let slot = null;
       try {
         const liveCfg = config();
-        if (!liveCfg || liveCfg.get("enabled") === false) return;
+        if (!liveCfg || liveCfg.get("enabled") === false || liveCfg.get("cacheEnabled") === false) return;
         if (!String(getApiKey() || "").trim()) return;
         if (state.activeTransformEditors && state.activeTransformEditors.has(docUri)) return;
 
@@ -680,15 +701,17 @@ function scheduleSpeculativePrefetch(document, caretOffset, insertedText) {
               )
             : "";
         if (finalSpec && !slotToken.isCancellationRequested) {
-          cacheSet(cKey, finalSpec, {
-            uri: docUri,
-            line: plan.line,
-            linePrefix: plan.linePrefix,
-            suffixHead: plan.suffixHead,
-            model,
-            multiLineTag,
-            apiBase,
-          });
+          if (config().get("cacheEnabled") !== false) {
+            cacheSet(cKey, finalSpec, {
+              uri: docUri,
+              line: plan.line,
+              linePrefix: plan.linePrefix,
+              suffixHead: plan.suffixHead,
+              model,
+              multiLineTag,
+              apiBase,
+            });
+          }
           statBump("tokensUsed", Math.ceil(finalSpec.length / 4));
           slot.complete(finalSpec);
         } else {
@@ -862,6 +885,8 @@ function watchAcceptance(context) {
           state.ghostAnchor = null;
           state.pendingNextEdit = null;
           state.pendingRemainder = null;
+          if (state.nudgeCandidate && state.nudgeCandidate.uri === uri) state.nudgeCandidate = null;
+          if (state.nudgeRegen && state.nudgeRegen.uri === uri) state.nudgeRegen = null;
           clearPendingAutoImportPreview();
           clearActiveNes();
           return;
@@ -870,6 +895,81 @@ function watchAcceptance(context) {
         // Any direct user edit immediately dismisses stale NES / Portal decorations so Tab is never hijacked
         if (!state.partialAcceptInFlight && state.activeNes && (!state.activeTransformEditors || !state.activeTransformEditors.has(uri))) {
           clearActiveNes({ keepTimer: true });
+        }
+
+        if (!state.partialAcceptInFlight && (!state.activeTransformEditors || !state.activeTransformEditors.has(uri))) {
+          if (e.contentChanges.length === 1) {
+            const ch = e.contentChanges[0];
+            if (ch && ch.range && ch.range.start && (!ch.range.end || ch.range.start.line === ch.range.end.line)) {
+              const isZeroLenReplace =
+                ch.rangeLength === 0 ||
+                (ch.rangeLength === undefined &&
+                  (!ch.range.end || ch.range.start.character === ch.range.end.character));
+              const isPureDelete =
+                ch.text === "" &&
+                ((typeof ch.rangeLength === "number" && ch.rangeLength > 0) ||
+                  (ch.range.end && ch.range.end.character > ch.range.start.character));
+              if (
+                isZeroLenReplace &&
+                typeof ch.text === "string" &&
+                ch.text.length >= 1 &&
+                ch.text.length <= 4 &&
+                /^[ \t]+$/.test(ch.text)
+              ) {
+                const ln = ch.range.start.line;
+                const origPrefix = safeLineAt(e.document, ln).text.slice(0, ch.range.start.character);
+                if (
+                  state.lastShownSite &&
+                  state.lastShownSite.uri === uri &&
+                  state.lastShownSite.line === ln &&
+                  state.lastShownSite.linePrefix === origPrefix &&
+                  Date.now() - state.lastShownSite.ts <= LAST_SHOWN_SITE_TTL_MS
+                ) {
+                  state.nudgeCandidate = {
+                    uri,
+                    line: ln,
+                    origPrefix,
+                    insertedWs: ch.text,
+                    previousText: state.lastShownSite.text,
+                    ts: Date.now(),
+                  };
+                }
+              } else if (isPureDelete) {
+                const ln = ch.range.start.line;
+                const postPrefix = safeLineAt(e.document, ln).text.slice(0, ch.range.start.character);
+                invalidateCacheAtPosition(uri, ln, postPrefix);
+                if (state.lastSuggestion && state.lastSuggestion.uri === uri && state.lastSuggestion.line === ln) {
+                  state.lastSuggestion = null;
+                  clearPendingAutoImportPreview();
+                }
+                if (
+                  state.nudgeCandidate &&
+                  state.nudgeCandidate.uri === uri &&
+                  state.nudgeCandidate.line === ln &&
+                  state.nudgeCandidate.origPrefix === postPrefix &&
+                  Date.now() - state.nudgeCandidate.ts <= NUDGE_CANDIDATE_TTL_MS
+                ) {
+                  state.nudgeRegen = {
+                    uri,
+                    line: ln,
+                    linePrefix: postPrefix,
+                    previousText: state.nudgeCandidate.previousText,
+                    ts: Date.now(),
+                  };
+                  state.nudgeCandidate = null;
+                }
+              } else {
+                if (state.nudgeCandidate && state.nudgeCandidate.uri === uri) state.nudgeCandidate = null;
+                if (state.nudgeRegen && state.nudgeRegen.uri === uri) state.nudgeRegen = null;
+              }
+            } else {
+              if (state.nudgeCandidate && state.nudgeCandidate.uri === uri) state.nudgeCandidate = null;
+              if (state.nudgeRegen && state.nudgeRegen.uri === uri) state.nudgeRegen = null;
+            }
+          } else {
+            if (state.nudgeCandidate && state.nudgeCandidate.uri === uri) state.nudgeCandidate = null;
+            if (state.nudgeRegen && state.nudgeRegen.uri === uri) state.nudgeRegen = null;
+          }
         }
 
         if (!state.activeTransformEditors || !state.activeTransformEditors.has(uri)) {
@@ -1133,9 +1233,25 @@ class DeepSeekCompletionProvider {
     const curLineNow = safeLineAt(document, position.line).text;
     const beforeOnLineNow = curLineNow.slice(0, position.character);
     const afterOnLineNow = curLineNow.slice(position.character);
+    const cacheEnabled = cfg.get("cacheEnabled") !== false;
+    const hasActiveNudge = Boolean(
+      state.nudgeRegen &&
+        state.nudgeRegen.uri === docUri &&
+        state.nudgeRegen.line === position.line &&
+        state.nudgeRegen.linePrefix === beforeOnLineNow &&
+        Date.now() - state.nudgeRegen.ts <= NUDGE_REGEN_TTL_MS
+    );
+    const isRepeatExplicit = Boolean(
+      isExplicit &&
+        state.lastShownSite &&
+        state.lastShownSite.uri === docUri &&
+        state.lastShownSite.line === position.line &&
+        state.lastShownSite.linePrefix === beforeOnLineNow &&
+        Date.now() - state.lastShownSite.ts <= LAST_SHOWN_SITE_TTL_MS
+    );
 
     // Rejection / Undo cooldown check at exact (uri, line, linePrefix) before serving remainders/cache
-    if (!isExplicit && isSuggestionBlacklisted(docUri, position.line, beforeOnLineNow)) {
+    if (!isExplicit && !hasActiveNudge && isSuggestionBlacklisted(docUri, position.line, beforeOnLineNow)) {
       dbg("rejection/undo cooldown blacklist → []");
       return [];
     }
@@ -1228,16 +1344,19 @@ class DeepSeekCompletionProvider {
           // 2) 0ms fastCache / slidingCache lookahead for virtualPrefix
           const modelNow = cfg.get("model");
           const apiBaseNow = String(cfg.get("apiBase") || "");
-          const fastLookahead = cacheGetFastHit(modelNow, docUri, position.line, virtualPrefix, afterOnLineNow);
-          const slidingText = !fastLookahead
-            ? cacheGetSliding({
-                model: modelNow,
-                uri: docUri,
-                line: position.line,
-                linePrefix: virtualPrefix,
-                suffixHead: afterOnLineNow,
-              })
+          const fastLookahead = cacheEnabled
+            ? cacheGetFastHit(modelNow, docUri, position.line, virtualPrefix, afterOnLineNow)
             : null;
+          const slidingText =
+            cacheEnabled && !fastLookahead
+              ? cacheGetSliding({
+                  model: modelNow,
+                  uri: docUri,
+                  line: position.line,
+                  linePrefix: virtualPrefix,
+                  suffixHead: afterOnLineNow,
+                })
+              : null;
           const cachedLookaheadText = (fastLookahead && fastLookahead.text) || slidingText || "";
           if (cachedLookaheadText) {
             const dedupCached = dedupInlineAutoCloseTail(
@@ -1321,16 +1440,18 @@ class DeepSeekCompletionProvider {
                       document.languageId
                     );
                     if (liveClean) {
-                      const cKeyLa = cacheKey(vPrompt, vSuffix, modelNow, "never", apiBaseNow);
-                      cacheSet(cKeyLa, liveClean, {
-                        uri: docUri,
-                        line: position.line,
-                        linePrefix: virtualPrefix,
-                        suffixHead: afterOnLineNow,
-                        model: modelNow,
-                        multiLineTag: "never",
-                        apiBase: apiBaseNow,
-                      });
+                      if (cacheEnabled) {
+                        const cKeyLa = cacheKey(vPrompt, vSuffix, modelNow, "never", apiBaseNow);
+                        cacheSet(cKeyLa, liveClean, {
+                          uri: docUri,
+                          line: position.line,
+                          linePrefix: virtualPrefix,
+                          suffixHead: afterOnLineNow,
+                          model: modelNow,
+                          multiLineTag: "never",
+                          apiBase: apiBaseNow,
+                        });
+                      }
                       safeResolve([
                         buildAndRecordLookaheadItem(
                           text + liveClean,
@@ -1365,6 +1486,11 @@ class DeepSeekCompletionProvider {
         return [];
       }
       dbg("selectedCompletionInfo mismatch, falling through");
+    }
+
+    // Explicit trigger or active nudge must invalidate active ghost state so fresh completion can replace it
+    if (isExplicit || hasActiveNudge) {
+      state.lastSuggestion = null;
     }
 
     // Instant remainder: user is typing along with the current suggestion (with 1b tail dedup & zero shown inflation)
@@ -1418,7 +1544,7 @@ class DeepSeekCompletionProvider {
     }
 
     // Recovery from suggestion history (validated against linePrefix & rejection blacklist)
-    if (!state.lastSuggestion) {
+    if (!state.lastSuggestion && cacheEnabled && !isExplicit && !hasActiveNudge) {
       const rec = recoverSuggestion(docUri, position, document);
       if (rec) {
         const recAnchorOff = document.offsetAt(new vscode.Position(rec.line, rec.character));
@@ -1522,6 +1648,9 @@ class DeepSeekCompletionProvider {
 
     // Fast-cache hit BEFORE debounce / coalescer / HTTP
     if (
+      cacheEnabled &&
+      !isExplicit &&
+      !hasActiveNudge &&
       !isCommentPre &&
       hasCompatibleFastPartition(model, docUri, position.line, linePrefixPre, suffixHeadPre, multiLineTag, apiBase)
     ) {
@@ -1556,6 +1685,8 @@ class DeepSeekCompletionProvider {
 
     // Coalesce compatible rapid typing onto an active in-flight stream before debounce
     if (
+      !isExplicit &&
+      !hasActiveNudge &&
       !isCommentPre &&
       InFlightCompletionCoalescer.hasCompatibleInFlight(
         coalesceModel,
@@ -1610,7 +1741,7 @@ class DeepSeekCompletionProvider {
       }
     }
 
-    if (isAutoTrigger && !isCommentPre && negCacheEnabled) {
+    if (cacheEnabled && isAutoTrigger && !isCommentPre && negCacheEnabled && !hasActiveNudge) {
       const negReason = negativeCacheGet({
         model,
         uri: docUri,
@@ -1708,6 +1839,7 @@ class DeepSeekCompletionProvider {
               character: position.character,
             };
             rememberSuggestion(state.lastSuggestion);
+            recordShownSite(document.uri.toString(), position.line, beforeOnLine, final);
             setGhostAnchor(document, final, position);
 
             const item = makeCorrectionAwareItem(final, document, position);
@@ -1736,24 +1868,35 @@ class DeepSeekCompletionProvider {
         const curLine = safeLineAt(document, position.line).text;
         const linePrefix = curLine.slice(0, position.character);
         const suffixHead = suffix.slice(0, 200);
+        const isNudgeRegen = Boolean(
+          state.nudgeRegen &&
+            state.nudgeRegen.uri === docUri &&
+            state.nudgeRegen.line === position.line &&
+            state.nudgeRegen.linePrefix === linePrefix &&
+            Date.now() - state.nudgeRegen.ts <= NUDGE_REGEN_TTL_MS
+        );
+        if (isNudgeRegen) state.nudgeRegen = null;
+        const bypassLocalCache = !cacheEnabled || isExplicit || isNudgeRegen;
 
         // Cache hit (fast, exact, or prefix-sliding) → instant
         const fastAfterDeb =
+          !bypassLocalCache &&
           hasCompatibleFastPartition(model, docUri, position.line, linePrefix, suffixHead, multiLineTag, apiBase)
             ? cacheGetFastHit(model, docUri, position.line, linePrefix, suffixHead)
             : null;
-        const cached =
-          (fastAfterDeb && fastAfterDeb.text) ||
-          cacheGet(cKey) ||
-          cacheGetSliding({
-            model,
-            uri: docUri,
-            line: position.line,
-            linePrefix,
-            suffixHead,
-            multiLineTag,
-            apiBase,
-          });
+        const cached = bypassLocalCache
+          ? null
+          : (fastAfterDeb && fastAfterDeb.text) ||
+            cacheGet(cKey) ||
+            cacheGetSliding({
+              model,
+              uri: docUri,
+              line: position.line,
+              linePrefix,
+              suffixHead,
+              multiLineTag,
+              apiBase,
+            });
         if (cached) {
           const final = formatCompletionText(
             cached,
@@ -1781,13 +1924,16 @@ class DeepSeekCompletionProvider {
         }
 
         // Check coalescer again in case a compatible request started during debounce
-        const adoptedPost = InFlightCompletionCoalescer.tryAdopt(
-          coalesceModel,
-          docUri,
-          position.line,
-          linePrefix,
-          suffixHead
-        );
+        const adoptedPost =
+          !isExplicit && !isNudgeRegen
+            ? InFlightCompletionCoalescer.tryAdopt(
+                coalesceModel,
+                docUri,
+                position.line,
+                linePrefix,
+                suffixHead
+              )
+            : null;
         if (adoptedPost) {
           const adoptedRaw = await this._awaitAdoptedSlot(adoptedPost, token);
           if (token.isCancellationRequested) { safeResolve([]); return; }
@@ -1825,6 +1971,14 @@ class DeepSeekCompletionProvider {
           if (adoptedRaw === null) { safeResolve([]); return; }
         }
 
+        if (isExplicit || isNudgeRegen) {
+          InFlightCompletionCoalescer.clear();
+        }
+        const rawTemp = cfg.get("temperature");
+        const baseTemp = typeof rawTemp === "number" && Number.isFinite(rawTemp) ? rawTemp : 0;
+        const effectiveTemperature =
+          isNudgeRegen || isRepeatExplicit ? Math.max(baseTemp, NUDGE_REGEN_MIN_TEMPERATURE) : baseTemp;
+
         const slotToken = createInternalCancelToken();
         const slot = InFlightCompletionCoalescer.register(
           coalesceModel,
@@ -1857,6 +2011,7 @@ class DeepSeekCompletionProvider {
           const result = await evaluateFIM(prompt, suffix, slotToken, document.languageId, braceCtx, {
             supersedePrevious: false,
             scopePlan,
+            temperature: effectiveTemperature,
           });
           const docUnchanged = document.getText() === docTextPre;
           const postDoc = docUnchanged ? document : createVirtualDocument(document, docTextPre);
@@ -1873,15 +2028,17 @@ class DeepSeekCompletionProvider {
                 )
               : "";
           if (finalPre && !slotToken.isCancellationRequested) {
-            cacheSet(cKey, finalPre, {
-              uri: docUri,
-              line: position.line,
-              linePrefix,
-              suffixHead,
-              model,
-              multiLineTag,
-              apiBase,
-            });
+            if (cacheEnabled) {
+              cacheSet(cKey, finalPre, {
+                uri: docUri,
+                line: position.line,
+                linePrefix,
+                suffixHead,
+                model,
+                multiLineTag,
+                apiBase,
+              });
+            }
             statBump("tokensUsed", Math.ceil(finalPre.length / 4));
             slot.complete(finalPre);
           } else {
@@ -1898,7 +2055,7 @@ class DeepSeekCompletionProvider {
             const emptyApiResult = typeof result === "string" && !result.trim();
             const postFiltered = typeof result === "string" && result.trim().length > 0;
             if (emptyApiResult) {
-              if (isAutoTrigger && negCacheEnabled) {
+              if (cacheEnabled && isAutoTrigger && negCacheEnabled && !isNudgeRegen) {
                 negativeCacheSet({ model, uri: docUri, line: position.line, linePrefix, suffixHead }, "empty");
               }
               recordDiagnosticEvent({
@@ -1908,7 +2065,7 @@ class DeepSeekCompletionProvider {
                 line: position.line,
               });
             } else if (postFiltered) {
-              if (isAutoTrigger && negCacheEnabled) {
+              if (cacheEnabled && isAutoTrigger && negCacheEnabled && !isNudgeRegen) {
                 negativeCacheSet({ model, uri: docUri, line: position.line, linePrefix, suffixHead }, "postprocess_drop");
               }
               recordDiagnosticEvent({
@@ -1931,9 +2088,10 @@ class DeepSeekCompletionProvider {
             return;
           }
 
+          const effectiveExplicit = isExplicit || isNudgeRegen;
           if (
-            (!isExplicit && isSuggestionBlacklisted(docUri, position.line, linePrefix, finalPre)) ||
-            shouldSuppressBySilenceGate({ suggestionText: finalPre, document, position, isExplicit, cfg })
+            (!effectiveExplicit && isSuggestionBlacklisted(docUri, position.line, linePrefix, finalPre)) ||
+            shouldSuppressBySilenceGate({ suggestionText: finalPre, document, position, isExplicit: effectiveExplicit, cfg })
           ) {
             recordDiagnosticEvent({
               outcome: "skipped",

@@ -544,13 +544,25 @@ function registerUiCommands(context, secretInitPromise = null) {
       if (
         e.affectsConfiguration("dsAutocomplete.apiBase") ||
         e.affectsConfiguration("dsAutocomplete.temperature") ||
-        e.affectsConfiguration("dsAutocomplete.maxTokens")
+        e.affectsConfiguration("dsAutocomplete.maxTokens") ||
+        e.affectsConfiguration("dsAutocomplete.cacheEnabled")
       ) {
-        if (state.cache && typeof state.cache.clear === "function") {
-          state.cache.clear();
-        }
-        if (state.cacheFastIndex && typeof state.cacheFastIndex.clear === "function") {
-          state.cacheFastIndex.clear();
+        if (
+          !e.affectsConfiguration("dsAutocomplete.cacheEnabled") ||
+          config().get("cacheEnabled") === false
+        ) {
+          if (state.cache && typeof state.cache.clear === "function") {
+            state.cache.clear();
+          }
+          if (state.cacheFastIndex && typeof state.cacheFastIndex.clear === "function") {
+            state.cacheFastIndex.clear();
+          }
+          if (e.affectsConfiguration("dsAutocomplete.cacheEnabled")) {
+            if (state.negativeCache && typeof state.negativeCache.clear === "function") {
+              state.negativeCache.clear();
+            }
+            state.recentSuggestions = [];
+          }
         }
       }
       if (
@@ -667,6 +679,7 @@ function registerUiCommands(context, secretInitPromise = null) {
       const snoozedNow = isSnoozed();
       const curSuggestInComments = String(cfgNow.get("suggestInComments") || "prose");
       const filterWsOn = cfgNow.get("filterWhitespaceOnly") !== false;
+      const cacheEnabledOn = cfgNow.get("cacheEnabled") !== false;
       const nesPredOn = cfgNow.get("cursorPrediction") !== false;
       const autoImportOn = cfgNow.get("autoImport") !== false;
 
@@ -725,6 +738,12 @@ function registerUiCommands(context, secretInitPromise = null) {
           label: `过滤纯空白补全建议: ${filterWsOn ? "已开启" : "已关闭"}`,
           description: "抑制无实际代码内容的空白/缩进抖动建议",
           value: "__toggleFilterWhitespace",
+          kind: "toggle",
+        },
+        {
+          label: `本地补全缓存: ${cacheEnabledOn ? "已开启" : "已关闭"}`,
+          description: "关闭后禁用本地结果缓存，每次触发直连 API（仍享服务端 Prompt KV-Cache）",
+          value: "__toggleCacheEnabled",
           kind: "toggle",
         },
         {
@@ -789,6 +808,16 @@ function registerUiCommands(context, secretInitPromise = null) {
           const next = !(config().get("filterWhitespaceOnly") !== false);
           await config().update("filterWhitespaceOnly", next, true);
           vscode.window.showInformationMessage(`DS 过滤纯空白补全建议 → ${next ? "已开启" : "已关闭"}`);
+        } else if (picked.value === "__toggleCacheEnabled") {
+          const next = !(config().get("cacheEnabled") !== false);
+          await config().update("cacheEnabled", next, true);
+          if (!next) {
+            if (state.cache && typeof state.cache.clear === "function") state.cache.clear();
+            if (state.cacheFastIndex && typeof state.cacheFastIndex.clear === "function") state.cacheFastIndex.clear();
+            if (state.negativeCache && typeof state.negativeCache.clear === "function") state.negativeCache.clear();
+            state.recentSuggestions = [];
+          }
+          vscode.window.showInformationMessage(`DS 本地补全缓存 -> ${next ? "已开启" : "已关闭"}`);
         } else if (picked.value === "__fetchModels") {
           await fetchModelsAction();
         } else if (picked.value === "__setApiKey") {

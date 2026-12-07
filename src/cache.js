@@ -591,6 +591,8 @@ function negativeCacheSet(query, reason = "empty", ttlMs) {
   state.negativeCache.delete(key);
   state.negativeCache.set(key, {
     uri: q.uri,
+    line: q.line,
+    linePrefix: q.linePrefix,
     reason: normReason,
     createdAt: now,
     ttlMs: effectiveTtl,
@@ -645,6 +647,58 @@ function negativeCacheSize() {
   return state.negativeCache.size;
 }
 
+/**
+ * Invalidate local completion cache, sliding ancestors, recent history, and negative cache
+ * for a given `(uri, line, linePrefix)` so backspaced/diverged suggestions never resurrect.
+ */
+function invalidateCacheAtPosition(uri, line, linePrefix) {
+  const targetUri = String(uri || "");
+  const targetPrefix = typeof linePrefix === "string" ? linePrefix : "";
+  if (!targetUri || typeof line !== "number" || !Number.isFinite(line)) return 0;
+
+  let removed = 0;
+  if (state.cache && state.cache.size > 0) {
+    for (const [k, entry] of Array.from(state.cache.entries())) {
+      if (!entry || entry.uri !== targetUri || entry.line !== line || typeof entry.linePrefix !== "string") {
+        continue;
+      }
+      const isExactOrLonger = entry.linePrefix === targetPrefix || entry.linePrefix.startsWith(targetPrefix);
+      const isSlidingAncestor =
+        !isExactOrLonger &&
+        targetPrefix.startsWith(entry.linePrefix) &&
+        typeof entry.text === "string" &&
+        entry.text.startsWith(targetPrefix.slice(entry.linePrefix.length));
+      if (isExactOrLonger || isSlidingAncestor) {
+        removeEntryFromFastIndex(k, entry);
+        state.cache.delete(k);
+        removed++;
+      }
+    }
+  }
+
+  if (Array.isArray(state.recentSuggestions) && state.recentSuggestions.length > 0) {
+    state.recentSuggestions = state.recentSuggestions.filter(
+      (s) => !s || s.uri !== targetUri || s.line !== line
+    );
+  }
+
+  if (state.negativeCache && state.negativeCache.size > 0) {
+    for (const [k, entry] of Array.from(state.negativeCache.entries())) {
+      if (
+        entry &&
+        entry.uri === targetUri &&
+        entry.line === line &&
+        typeof entry.linePrefix === "string" &&
+        (entry.linePrefix === targetPrefix || entry.linePrefix.startsWith(targetPrefix))
+      ) {
+        state.negativeCache.delete(k);
+      }
+    }
+  }
+
+  return removed;
+}
+
 module.exports = {
   CACHE_MAX,
   CACHE_TTL,
@@ -660,6 +714,7 @@ module.exports = {
   cacheGetFastHit,
   cacheGetSliding,
   cacheSet,
+  invalidateCacheAtPosition,
   setNegativeCacheNowProvider,
   negativeCacheSet,
   negativeCacheGet,

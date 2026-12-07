@@ -40,6 +40,7 @@ class DsSettingsState : BaseState() {
     var adaptiveSilenceGate by property(true)
     var previewBeforeApply by property(true)
     var negativeCacheEnabled by property(true)
+    var cacheEnabled by property(true)
     var replacePartialWord by property(false)
     var skipInString by property(false)
     var enableJavaPsiContext by property(true)

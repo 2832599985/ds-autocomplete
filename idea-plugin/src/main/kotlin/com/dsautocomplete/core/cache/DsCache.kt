@@ -181,6 +181,31 @@ class PrefixSlidingCache(
         return null
     }
 
+    fun invalidateAtPosition(
+        uri: String,
+        line: Int,
+        linePrefix: String,
+    ): Int {
+        if (uri.isEmpty()) return 0
+        var removed = 0
+        synchronized(lock) {
+            val iter = entries.entries.iterator()
+            while (iter.hasNext()) {
+                val entry = iter.next().value
+                if (entry.uri != uri || entry.line != line) continue
+                val isExactOrLonger = entry.linePrefix == linePrefix || entry.linePrefix.startsWith(linePrefix)
+                val isSlidingAncestor = !isExactOrLonger &&
+                    linePrefix.startsWith(entry.linePrefix) &&
+                    entry.text.startsWith(linePrefix.substring(entry.linePrefix.length))
+                if (isExactOrLonger || isSlidingAncestor) {
+                    iter.remove()
+                    removed++
+                }
+            }
+        }
+        return removed
+    }
+
     fun clear() {
         synchronized(lock) {
             entries.clear()
@@ -611,6 +636,29 @@ class NegativeCompletionCache(
         }
     }
 
+    fun invalidateAtPosition(
+        uri: String,
+        line: Int,
+        linePrefix: String,
+    ): Int {
+        if (uri.isEmpty()) return 0
+        var removed = 0
+        synchronized(lock) {
+            val iter = entries.entries.iterator()
+            while (iter.hasNext()) {
+                val key = iter.next().key
+                if (key.uri == uri &&
+                    key.line == line &&
+                    (key.linePrefix == linePrefix || key.linePrefix.startsWith(linePrefix))
+                ) {
+                    iter.remove()
+                    removed++
+                }
+            }
+        }
+        return removed
+    }
+
     fun clearForUri(uri: String) {
         synchronized(lock) {
             val iter = entries.entries.iterator()
@@ -648,6 +696,203 @@ class NegativeCompletionCache(
         const val MAX_ENTRIES = 64
         const val DEFAULT_EMPTY_TTL_MS = 8_000L
         const val DEFAULT_REJECT_TTL_MS = 12_000L
+    }
+}
+
+/**
+ * Tracks the most recently displayed suggestion site and detects Space -> Backspace nudge
+ * gestures so the next completion request bypasses stale local caches and gets a one-shot
+ * temperature bump to escape deterministic `temperature = 0` repetition.
+ */
+class NudgeRegenTracker(
+    internal var nowProvider: () -> Long = { System.currentTimeMillis() },
+) {
+    private data class ShownSite(
+        val uri: String,
+        val line: Int,
+        val linePrefix: String,
+        val text: String,
+        val tsMs: Long,
+    )
+
+    private data class NudgeCandidate(
+        val uri: String,
+        val line: Int,
+        val origPrefix: String,
+        val insertedWs: String,
+        val previousText: String,
+        val tsMs: Long,
+    )
+
+    private data class ArmedNudge(
+        val uri: String,
+        val line: Int,
+        val linePrefix: String,
+        val previousText: String,
+        val tsMs: Long,
+    )
+
+    private val lock = Any()
+    private var lastShownSite: ShownSite? = null
+    private var nudgeCandidate: NudgeCandidate? = null
+    private var armedNudge: ArmedNudge? = null
+
+    fun recordShown(
+        uri: String,
+        line: Int,
+        linePrefix: String,
+        text: String,
+    ) {
+        if (uri.isEmpty() || text.isEmpty()) return
+        val now = nowProvider()
+        synchronized(lock) {
+            lastShownSite = ShownSite(uri = uri, line = line, linePrefix = linePrefix, text = text, tsMs = now)
+            val cand = nudgeCandidate
+            if (cand != null && (cand.uri != uri || cand.line != line || cand.origPrefix == linePrefix)) {
+                nudgeCandidate = null
+            }
+        }
+    }
+
+    fun onWhitespaceInsert(
+        uri: String,
+        line: Int,
+        origPrefix: String,
+        insertedWs: String,
+    ): Boolean {
+        if (uri.isEmpty() || insertedWs.length !in 1..4 || !insertedWs.all { it == ' ' || it == '\t' }) {
+            return false
+        }
+        val now = nowProvider()
+        synchronized(lock) {
+            val shown = lastShownSite ?: return false
+            if (shown.uri == uri &&
+                shown.line == line &&
+                shown.linePrefix == origPrefix &&
+                (now - shown.tsMs) <= LAST_SHOWN_SITE_TTL_MS
+            ) {
+                nudgeCandidate = NudgeCandidate(
+                    uri = uri,
+                    line = line,
+                    origPrefix = origPrefix,
+                    insertedWs = insertedWs,
+                    previousText = shown.text,
+                    tsMs = now,
+                )
+                return true
+            }
+            return false
+        }
+    }
+
+    fun onDelete(
+        uri: String,
+        line: Int,
+        postDeleteLinePrefix: String,
+        @Suppress("UNUSED_PARAMETER") deletedText: String = "",
+    ): Boolean {
+        if (uri.isEmpty()) return false
+        val now = nowProvider()
+        synchronized(lock) {
+            val cand = nudgeCandidate
+            if (cand != null &&
+                cand.uri == uri &&
+                cand.line == line &&
+                cand.origPrefix == postDeleteLinePrefix &&
+                (now - cand.tsMs) <= NUDGE_CANDIDATE_TTL_MS
+            ) {
+                armedNudge = ArmedNudge(
+                    uri = uri,
+                    line = line,
+                    linePrefix = postDeleteLinePrefix,
+                    previousText = cand.previousText,
+                    tsMs = now,
+                )
+                nudgeCandidate = null
+                return true
+            }
+            if (cand != null && cand.uri == uri) {
+                nudgeCandidate = null
+            }
+            return false
+        }
+    }
+
+    fun onNormalEdit(uri: String) {
+        if (uri.isEmpty()) return
+        synchronized(lock) {
+            if (nudgeCandidate?.uri == uri) nudgeCandidate = null
+            if (armedNudge?.uri == uri) armedNudge = null
+        }
+    }
+
+    fun hasActiveNudge(
+        uri: String,
+        line: Int,
+        linePrefix: String,
+    ): Boolean {
+        if (uri.isEmpty()) return false
+        val now = nowProvider()
+        synchronized(lock) {
+            val nudge = armedNudge ?: return false
+            if (now - nudge.tsMs > NUDGE_REGEN_TTL_MS) {
+                armedNudge = null
+                return false
+            }
+            return nudge.uri == uri && nudge.line == line && nudge.linePrefix == linePrefix
+        }
+    }
+
+    fun consumeNudge(
+        uri: String,
+        line: Int,
+        linePrefix: String,
+    ): Boolean {
+        if (uri.isEmpty()) return false
+        val now = nowProvider()
+        synchronized(lock) {
+            val nudge = armedNudge ?: return false
+            if (now - nudge.tsMs > NUDGE_REGEN_TTL_MS) {
+                armedNudge = null
+                return false
+            }
+            if (nudge.uri == uri && nudge.line == line && nudge.linePrefix == linePrefix) {
+                armedNudge = null
+                return true
+            }
+            return false
+        }
+    }
+
+    fun matchesLastShown(
+        uri: String,
+        line: Int,
+        linePrefix: String,
+    ): Boolean {
+        if (uri.isEmpty()) return false
+        val now = nowProvider()
+        synchronized(lock) {
+            val shown = lastShownSite ?: return false
+            return shown.uri == uri &&
+                shown.line == line &&
+                shown.linePrefix == linePrefix &&
+                (now - shown.tsMs) <= LAST_SHOWN_SITE_TTL_MS
+        }
+    }
+
+    fun clear() {
+        synchronized(lock) {
+            lastShownSite = null
+            nudgeCandidate = null
+            armedNudge = null
+        }
+    }
+
+    companion object {
+        const val NUDGE_REGEN_MIN_TEMPERATURE = 0.4
+        const val NUDGE_CANDIDATE_TTL_MS = 4_000L
+        const val NUDGE_REGEN_TTL_MS = 5_000L
+        const val LAST_SHOWN_SITE_TTL_MS = 15_000L
     }
 }
 

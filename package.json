@@ -328,6 +328,11 @@
           "type": "boolean",
           "default": true,
           "description": "对空结果或刚被拒绝的位置启用短时负缓存，减少重复无效请求"
+        },
+        "dsAutocomplete.cacheEnabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "启用本地补全结果缓存与前瞻预取；关闭后每次触发直连 API 生成（仍自动享受服务端 Prompt KV-Cache）"
         }
       }
     },

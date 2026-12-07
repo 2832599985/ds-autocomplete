@@ -8,6 +8,8 @@ import com.dsautocomplete.completion.NesPhase
 import com.dsautocomplete.completion.ProgressiveStreamHelper
 import com.dsautocomplete.core.cache.AdaptiveDebounce
 import com.dsautocomplete.core.cache.InFlightCompletionCoalescer
+import com.dsautocomplete.core.cache.NegativeCompletionCache
+import com.dsautocomplete.core.cache.NudgeRegenTracker
 import com.dsautocomplete.core.cache.PrefixSlidingCache
 import com.dsautocomplete.core.cache.RecentEditsTracker
 import com.dsautocomplete.core.cache.RecentViewportsTracker
@@ -1120,5 +1122,135 @@ class CursorParityFeaturesTest {
         } finally {
             g.dispose()
         }
+    }
+
+    @Test
+    fun prefixSlidingCacheAndNegativeCacheInvalidateAtPositionPreservesOtherLines() {
+        val cache = PrefixSlidingCache()
+        val negCache = NegativeCompletionCache()
+        val uri = "file:///src/Demo.java"
+        val model = "deepseek-chat"
+
+        // Target line 10: sliding ancestor ("  return "), exact ("  return foo"), and longer ("  return fooBar")
+        cache.put(
+            key = "k-ancestor",
+            text = "fooOld();",
+            model = model,
+            uri = uri,
+            line = 10,
+            linePrefix = "  return ",
+            suffixHead = "\n}",
+        )
+        cache.put(
+            key = "k-exact",
+            text = "Bar();",
+            model = model,
+            uri = uri,
+            line = 10,
+            linePrefix = "  return foo",
+            suffixHead = "\n}",
+        )
+        cache.put(
+            key = "k-longer",
+            text = "Baz();",
+            model = model,
+            uri = uri,
+            line = 10,
+            linePrefix = "  return fooBar",
+            suffixHead = "\n}",
+        )
+        // Target line 10 non-matching sibling branch ("  return other") & unrelated line 20 must survive
+        cache.put(
+            key = "k-sibling",
+            text = "Value();",
+            model = model,
+            uri = uri,
+            line = 10,
+            linePrefix = "  return other",
+            suffixHead = "\n}",
+        )
+        cache.put(
+            key = "k-other-line",
+            text = "100;",
+            model = model,
+            uri = uri,
+            line = 20,
+            linePrefix = "int x = ",
+            suffixHead = "\n}",
+        )
+
+        negCache.record(model = model, uri = uri, line = 10, linePrefix = "  return foo", suffixHead = "\n}", reason = "empty")
+        negCache.record(model = model, uri = uri, line = 20, linePrefix = "int x = ", suffixHead = "\n}", reason = "empty")
+
+        val removed = cache.invalidateAtPosition(uri = uri, line = 10, linePrefix = "  return foo")
+        val negRemoved = negCache.invalidateAtPosition(uri = uri, line = 10, linePrefix = "  return foo")
+        assertEquals(3, removed, "Must invalidate exact, longer, and matching sliding ancestor on line 10")
+        assertEquals(1, negRemoved, "Must invalidate matching negative cache entry on line 10")
+
+        assertNull(cache.getFastHit(model, uri, 10, "  return foo", "\n}"))
+        assertNull(cache.getExact("k-ancestor"))
+        assertNull(cache.getExact("k-exact"))
+        assertNull(cache.getExact("k-longer"))
+        assertEquals("Value();", cache.getExact("k-sibling"))
+        assertEquals("100;", cache.getExact("k-other-line"))
+        assertNull(negCache.getReason(model, uri, 10, "  return foo", "\n}"))
+        assertEquals("empty", negCache.getReason(model, uri, 20, "int x = ", "\n}"))
+    }
+
+    @Test
+    fun nudgeRegenTrackerSpaceBackspaceDetectionTtlAndRepeatNudge() {
+        var fakeNow = 10_000L
+        val tracker = NudgeRegenTracker(nowProvider = { fakeNow })
+        val uri = "file:///src/Order.java"
+        val origPrefix = "  return "
+
+        tracker.recordShown(uri = uri, line = 5, linePrefix = origPrefix, text = "firstSuggestion();")
+        assertTrue(tracker.matchesLastShown(uri, 5, origPrefix))
+
+        // Insert whitespace -> candidate armed
+        assertTrue(tracker.onWhitespaceInsert(uri, line = 5, origPrefix = origPrefix, insertedWs = " "))
+        // Even if completion momentarily renders at `origPrefix + " "`, candidate for `origPrefix` stays intact
+        tracker.recordShown(uri = uri, line = 5, linePrefix = "$origPrefix ", text = "wsSuggestion();")
+
+        // Backspace back to `origPrefix` within TTL -> arms nudge, one-shot consume works
+        fakeNow += 500L
+        assertTrue(tracker.onDelete(uri, line = 5, postDeleteLinePrefix = origPrefix, deletedText = " "))
+        assertTrue(tracker.hasActiveNudge(uri, 5, origPrefix))
+        assertTrue(tracker.consumeNudge(uri, 5, origPrefix))
+        assertFalse(tracker.consumeNudge(uri, 5, origPrefix), "Nudge must be one-shot")
+
+        // Repeat nudge after new suggestion shown at same site
+        tracker.recordShown(uri = uri, line = 5, linePrefix = origPrefix, text = "secondSuggestion();")
+        assertTrue(tracker.onWhitespaceInsert(uri, 5, origPrefix, " "))
+        assertTrue(tracker.onDelete(uri, 5, origPrefix, " "))
+        assertTrue(tracker.consumeNudge(uri, 5, origPrefix))
+
+        // Expired candidate (> 4000ms) must NOT arm nudge
+        tracker.recordShown(uri = uri, line = 5, linePrefix = origPrefix, text = "thirdSuggestion();")
+        assertTrue(tracker.onWhitespaceInsert(uri, 5, origPrefix, "\t"))
+        fakeNow += NudgeRegenTracker.NUDGE_CANDIDATE_TTL_MS + 100L
+        assertFalse(tracker.onDelete(uri, 5, origPrefix, "\t"))
+        assertFalse(tracker.hasActiveNudge(uri, 5, origPrefix))
+
+        // Non-whitespace insert & normal edit clear candidate/nudge
+        assertFalse(tracker.onWhitespaceInsert(uri, 5, origPrefix, "a"))
+        assertTrue(tracker.onWhitespaceInsert(uri, 5, origPrefix, " "))
+        tracker.onNormalEdit(uri)
+        assertFalse(tracker.onDelete(uri, 5, origPrefix, " "))
+    }
+
+    @Test
+    fun cacheEnabledSettingDefaultsAndToggleAndBoostedTemperature() {
+        val state = DsSettingsState()
+        assertTrue(state.cacheEnabled, "cacheEnabled must default to true")
+        state.cacheEnabled = false
+        assertFalse(state.cacheEnabled)
+
+        val defaultBoost = maxOf(state.temperature.toDouble(), NudgeRegenTracker.NUDGE_REGEN_MIN_TEMPERATURE)
+        assertEquals(0.4, defaultBoost, 1e-6)
+
+        state.temperature = 0.7f
+        val preservedHighTemp = maxOf(state.temperature.toDouble(), NudgeRegenTracker.NUDGE_REGEN_MIN_TEMPERATURE)
+        assertEquals(0.7, preservedHighTemp, 1e-6)
     }
 }

@@ -203,6 +203,12 @@ object DsControlCenter {
                 action = { toggleFilterWhitespaceOnly(project) },
             ),
         )
+        items.add(
+            ControlItem(
+                text = "本地补全缓存: ${if (settings.cacheEnabled) "已开启" else "已关闭"}",
+                action = { toggleCacheEnabled(project) },
+            ),
+        )
 
         CompletionLengthMode.entries.forEachIndexed { idx, mode ->
             val tag = if (mode == curLengthMode) " [当前]" else ""
@@ -429,6 +435,22 @@ object DsControlCenter {
         DsEditorSupport.notify(
             project,
             "过滤纯空白补全建议: ${if (state.filterWhitespaceOnly) "已开启" else "已关闭"}",
+        )
+    }
+
+    private fun toggleCacheEnabled(project: Project?) {
+        val state = DsSettingsService.getInstance().state
+        state.cacheEnabled = !state.cacheEnabled
+        val runtime = DsRuntimeService.getInstance()
+        if (!state.cacheEnabled) {
+            runtime.cache.clear()
+            runtime.negativeCache.clear()
+            runtime.clearActiveSuggestions()
+        }
+        runtime.notifyStatusChanged()
+        DsEditorSupport.notify(
+            project,
+            "本地补全缓存: ${if (state.cacheEnabled) "已开启" else "已关闭"}",
         )
     }
 

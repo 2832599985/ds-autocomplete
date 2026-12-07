@@ -102,6 +102,9 @@ const state = {
   lastPendingSuggestion: null,
   recentSuggestions: [], // [{ text, uri, line, character, ts }]
   lastSuggestion: null, // { text, uri, line, character }
+  lastShownSite: null, // { uri, line, linePrefix, text, ts }
+  nudgeCandidate: null, // { uri, line, origPrefix, insertedWs, previousText, ts }
+  nudgeRegen: null, // { uri, line, linePrefix, previousText, ts }
   pendingRemainder: null, // { text, uri }
   pendingNextEdit: null, // { uri, range, insertText }
   ghostAnchor: null, // { uri, text, startLine, startCharacter, endLine, endCharacter }
@@ -192,6 +195,8 @@ function clearCaches() {
   state.lspHoverCache.clear();
   state.ignoreRulesCache.clear();
   state.rejectionBlacklist = [];
+  state.nudgeCandidate = null;
+  state.nudgeRegen = null;
 }
 
 function resetTransientState() {
@@ -235,6 +240,9 @@ function resetTransientState() {
   state.remoteModelsApiBase = "";
   state.dynamicEnabledLangs = null;
   state.lastSuggestion = null;
+  state.lastShownSite = null;
+  state.nudgeCandidate = null;
+  state.nudgeRegen = null;
   state.pendingRemainder = null;
   state.pendingNextEdit = null;
   state.ghostAnchor = null;
