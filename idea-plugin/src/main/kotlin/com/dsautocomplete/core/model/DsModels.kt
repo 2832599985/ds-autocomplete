@@ -413,6 +413,7 @@ data class BraceContext(
     internal var sufLeadingCloses: List<String> = emptyList()
     internal var insideForHeaderBeforeCaret: Boolean = false
     internal var forHeaderParenDepthBeforeCaret: Int = 0
+    internal var openBraceCountBeforeCaret: Int = 0
 }
 
 data class VerifyResult(
@@ -480,6 +481,10 @@ object DsConstants {
         "sql", "lua", "haskell",
     )
 
+    val IMPORT_AT_TOP_BRACE_LANGS: Set<String> = setOf(
+        "java", "kotlin", "csharp", "typescript", "javascript", "typescriptreact", "javascriptreact", "go",
+    )
+
     val REGEX_PREFIX_TOKENS: Set<String> = setOf(
         "=", "(", "[", "{", ",", ":", ";", "!", "&", "|", "?", "+", "-", "*", "%", "~", "^", "<", ">",
         "return", "case", "throw", "typeof", "yield", "await", "delete", "void", "in", "instanceof", "new",
@@ -493,6 +498,11 @@ object DsConstants {
     val RE_EOF: Regex = Regex("<\\|endoftext\\|>")
     val RE_DSML_TAIL: Regex = Regex("</?[\uFF5C|]+DSML[\uFF5C|]+[\\s\\S]*\\z", RegexOption.IGNORE_CASE)
     val RE_CURSOR_TAG: Regex = Regex("</?cursor>", RegexOption.IGNORE_CASE)
+    val RE_THINK_CLOSED: Regex = Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE)
+    val RE_THINK_UNCLOSED: Regex = Regex("<think>[\\s\\S]*\\z", RegexOption.IGNORE_CASE)
+    val RE_THINKING_CLOSED: Regex = Regex("<thinking>[\\s\\S]*?</thinking>", RegexOption.IGNORE_CASE)
+    val RE_THINKING_UNCLOSED: Regex = Regex("<thinking>[\\s\\S]*\\z", RegexOption.IGNORE_CASE)
+    val RE_GATEWAY_TOKENS: Regex = Regex("<\\|(?:fim_prefix|fim_suffix|fim_middle|file_sep|im_end|EOT)\\|>")
     val RE_MARKDOWN_FENCE: Regex = Regex("```[^\\r\\n]*\\r?\\n?")
     val RE_MULTIBLANK: Regex = Regex("\\n{3,}")
     val RE_EARLY_BOUNDARY: Regex = Regex("[)\\]}'\"\\s,;]\\z")
