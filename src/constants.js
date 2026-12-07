@@ -57,6 +57,11 @@ const RE_EOS = /<｜end▁of▁sentence｜>/g;
 const RE_EOF = /<\|endoftext\|>/g;
 const RE_DSML_TAIL = /<\/?[｜|]+DSML[｜|]+[\s\S]*$/i;
 const RE_CURSOR_TAG = /<\/?cursor>/gi;
+const RE_THINK_CLOSED = /<think>[\s\S]*?<\/think>/gi;
+const RE_THINK_UNCLOSED = /<think>[\s\S]*$/i;
+const RE_THINKING_CLOSED = /<thinking>[\s\S]*?<\/thinking>/gi;
+const RE_THINKING_UNCLOSED = /<thinking>[\s\S]*$/i;
+const RE_GATEWAY_TOKENS = /<\|(?:fim_prefix|fim_suffix|fim_middle|file_sep|im_end|EOT)\|>/g;
 const RE_MARKDOWN_FENCE = /```[^\r\n]*\r?\n?/g;
 const RE_MULTIBLANK = /\n{3,}/g;
 const RE_FUNC_START = /^(def |class |async def |@)/;
@@ -67,6 +72,8 @@ const RE_EARLY_BOUNDARY = /[)\]}'"\s,;]$/;
 const RE_DOUBLENEWLINE_END = /\n\n$/;
 const RE_WHITESPACE_WORD = /^\s*\S+/;
 const RE_ANNOTATION_LINE = /^\s*@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\s*\([^()\n]*(?:\([^()\n]*\)[^()\n]*)*\))?\s*$/;
+const RE_RUST_ATTR_LINE = /^\s*#!?\s*\[[^\]\n]*\]\s*$/;
+const RE_CSHARP_ATTR_LINE = /^\s*\[\s*[A-Za-z_][^\]\n]*\]\s*$/;
 
 // Python 块语句行(以 : 结尾) —— 行尾补全若无前导换行且非缩进, 需要补 \n
 const RE_PY_BLOCK_LINE = /^\s*(?:(?:async\s+)?(?:def|for|with)|class|if|elif|else|while|try|except|finally|match|case)\b.*:\s*$/;
@@ -101,6 +108,9 @@ const DASH_COMMENT_LANGS = new Set(["sql", "lua", "haskell"]);
 const SEMICOLON_STMT_LANGS = new Set([
   "java", "javascript", "typescript", "javascriptreact", "typescriptreact",
   "c", "cpp", "csharp", "rust",
+]);
+const IMPORT_AT_TOP_BRACE_LANGS = new Set([
+  "java", "kotlin", "csharp", "typescript", "javascript", "typescriptreact", "javascriptreact", "go",
 ]);
 const EDITABLE_URI_SCHEMES = new Set(["file", "untitled", "vscode-userdata"]);
 
@@ -358,6 +368,11 @@ module.exports = {
   RE_EOF,
   RE_DSML_TAIL,
   RE_CURSOR_TAG,
+  RE_THINK_CLOSED,
+  RE_THINK_UNCLOSED,
+  RE_THINKING_CLOSED,
+  RE_THINKING_UNCLOSED,
+  RE_GATEWAY_TOKENS,
   RE_MARKDOWN_FENCE,
   RE_MULTIBLANK,
   RE_FUNC_START,
@@ -368,6 +383,8 @@ module.exports = {
   RE_DOUBLENEWLINE_END,
   RE_WHITESPACE_WORD,
   RE_ANNOTATION_LINE,
+  RE_RUST_ATTR_LINE,
+  RE_CSHARP_ATTR_LINE,
   RE_PY_BLOCK_LINE,
   RE_CODE_STATEMENT_START,
   RE_INCOMPLETE_TAIL,
@@ -382,6 +399,7 @@ module.exports = {
   SLASH_BLOCK_EXTRA_LANGS,
   DASH_COMMENT_LANGS,
   SEMICOLON_STMT_LANGS,
+  IMPORT_AT_TOP_BRACE_LANGS,
   EDITABLE_URI_SCHEMES,
   REGEX_PREFIX_TOKENS,
   RECENT_EDITS_MAX,

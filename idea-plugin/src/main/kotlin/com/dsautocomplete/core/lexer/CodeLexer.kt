@@ -83,7 +83,7 @@ object CodeLexer {
         val docLines = doc.lines
         var tabCount = 0
         val spaceSizes = mutableListOf<Int>()
-        val limit = minOf(docLines.size, 200)
+        val limit = minOf(docLines.size, 400)
         for (i in 0 until limit) {
             val m = RE_LEADING_INDENT_TOKEN.find(docLines[i]) ?: continue
             val ws = m.groupValues[1]
@@ -93,7 +93,6 @@ object CodeLexer {
                 spaceSizes.add(ws.length)
             }
         }
-        if (tabCount > 0 && tabCount > spaceSizes.size) return "\t" to 4
 
         fun pickSpaces(sizes: List<Int>): Int? {
             val ge2 = sizes.filter { it >= 2 }
@@ -102,6 +101,33 @@ object CodeLexer {
             if (4 in ge2 || ge2.all { it % 4 == 0 }) return 4
             return ge2.min()
         }
+
+        // Respect non-empty homogeneous cursorIndent style before global file majority
+        if (cursorIndent.isNotEmpty() && cursorIndent.all { it == '\t' }) {
+            return "\t" to 4
+        }
+        if (cursorIndent.isNotEmpty() && cursorIndent.all { it == ' ' }) {
+            val fromDocSpaces = pickSpaces(spaceSizes)
+            if (
+                fromDocSpaces != null &&
+                !(fromDocSpaces >= 4 && cursorIndent.length % 2 == 0 && cursorIndent.length % fromDocSpaces != 0)
+            ) {
+                return " ".repeat(fromDocSpaces) to fromDocSpaces
+            }
+            val compSpaceSizes = compLines.mapNotNull { line ->
+                val ws = RE_LEADING_INDENT_TOKEN.find(line)?.groupValues?.get(1) ?: return@mapNotNull null
+                if (ws.all { it == ' ' }) ws.length else null
+            }
+            val fromCompSpaces = pickSpaces(compSpaceSizes)
+            if (fromCompSpaces != null && cursorIndent.length % fromCompSpaces == 0) {
+                return " ".repeat(fromCompSpaces) to fromCompSpaces
+            }
+            val n = cursorIndent.length
+            val unit = if (n % 4 == 0) 4 else if (n % 2 == 0) 2 else 4
+            return " ".repeat(unit) to unit
+        }
+
+        if (tabCount > 0 && tabCount > spaceSizes.size) return "\t" to 4
 
         pickSpaces(spaceSizes)?.let { return " ".repeat(it) to it }
 
