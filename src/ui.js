@@ -6,9 +6,36 @@ const {
   _availableModels,
   _thinkingLevels,
   resolveThinkingConfig,
+  resolveEffectiveMultiLine,
 } = require("./constants");
 const { state } = require("./state");
 const { config, outputChannel, dbg, getApiKey, setSecretApiKey } = require("./config");
+
+const MULTI_LINE_MODES = [
+  {
+    value: "auto",
+    shortLabel: "Smart",
+    label: "Smart (智能精简)",
+    description: "按光标位置自适应补 1-2 句或单个逻辑块（默认）",
+  },
+  {
+    value: "never",
+    shortLabel: "Line",
+    label: "Line (单句极简)",
+    description: "仅补全当前单行，极速低干扰",
+  },
+  {
+    value: "always",
+    shortLabel: "Block",
+    label: "Block (完整多行)",
+    description: "允许连续生成完整多行代码块",
+  },
+];
+
+function getMultiLineModeEntry(cfg = config()) {
+  const { multiLineMode } = resolveEffectiveMultiLine(cfg);
+  return MULTI_LINE_MODES.find((m) => m.value === multiLineMode) || MULTI_LINE_MODES[0];
+}
 
 // ══════════════════════════════════════════════════════════════════════
 // 状态栏 & 模型/思考强度/统计 UI 命令
@@ -31,6 +58,7 @@ function updateStatusBarModel() {
   );
   const label = entry ? entry.label.replace("DeepSeek ", "") : model;
   const thinkCfg = resolveThinkingConfig(config().get("chatThinking"));
+  const modeEntry = getMultiLineModeEntry();
 
   const editor = vscode.window.activeTextEditor;
   const lang = (editor && editor.document) ? editor.document.languageId : "";
@@ -39,19 +67,20 @@ function updateStatusBarModel() {
   const ttftTip = s && s.avgTtftMs > 0
     ? ` · 首字 ${s.lastTtftMs}ms (均值 ${s.avgTtftMs}ms)`
     : "";
+  const modeTip = ` · 长度: ${modeEntry.shortLabel}`;
 
   if (!enabled) {
     state.statusBar.text = `$(circle-slash) DS 已暂停 · ${thinkCfg.shortLabel}`;
     state.statusBar.tooltip =
-      `DeepSeek: ${label} · 已暂停自动补全 · 思考: ${thinkCfg.label}${lang ? ` (${lang})` : ""}${ttftTip}`;
+      `DeepSeek: ${label} · 已暂停自动补全 · 思考: ${thinkCfg.label}${modeTip}${lang ? ` (${lang})` : ""}${ttftTip}`;
     return;
   }
 
   const langIcon = disabled ? "$(circle-slash)" : "$(symbol-text)";
   state.statusBar.text = `${langIcon} DS ${label} · ${thinkCfg.shortLabel}`;
   state.statusBar.tooltip = disabled
-    ? `DeepSeek: ${label} · 思考: ${thinkCfg.label} (disabled for ${lang} — check dsAutocomplete.disabledLanguages)${ttftTip}`
-    : `DeepSeek: ${label} · 思考: ${thinkCfg.label}${lang ? ` (${lang})` : ""}${ttftTip}`;
+    ? `DeepSeek: ${label} · 思考: ${thinkCfg.label}${modeTip} (disabled for ${lang} — check dsAutocomplete.disabledLanguages)${ttftTip}`
+    : `DeepSeek: ${label} · 思考: ${thinkCfg.label}${modeTip}${lang ? ` (${lang})` : ""}${ttftTip}`;
 }
 
 function showStatus(text, icon, ms) {
@@ -110,6 +139,38 @@ async function withProgressHelper(title, task) {
     );
   }
   return task();
+}
+
+async function applyMultiLineMode(modeValue) {
+  const entry = MULTI_LINE_MODES.find((m) => m.value === modeValue) || MULTI_LINE_MODES[0];
+  const cfg = config();
+  const inspected = typeof cfg.inspect === "function" ? cfg.inspect("multiLineMode") : null;
+  const target = inspected && inspected.workspaceValue !== undefined ? false : true;
+  await cfg.update("multiLineMode", entry.value, target);
+  if (entry.value !== "never" && cfg.get("multiLine") === false) {
+    const mlInspected = typeof cfg.inspect === "function" ? cfg.inspect("multiLine") : null;
+    const mlTarget = mlInspected && mlInspected.workspaceValue !== undefined ? false : true;
+    await cfg.update("multiLine", true, mlTarget);
+  }
+  state.lastSuggestion = null;
+  state.pendingRemainder = null;
+  state.recentSuggestions = [];
+  updateStatusBarModel();
+  vscode.window.showInformationMessage(`DS 补全长度策略 → ${entry.label}`);
+}
+
+async function switchMultiLineModeAction() {
+  const curEntry = getMultiLineModeEntry();
+  const pickItems = MULTI_LINE_MODES.map((m) => ({
+    label: m.label,
+    description: m.value === curEntry.value ? "当前 · " + m.description : m.description,
+    value: m.value,
+  }));
+  const picked = await vscode.window.showQuickPick(pickItems, {
+    placeHolder: `选择补全长度策略 (当前: ${curEntry.label})`,
+  });
+  if (!picked || !picked.value) return;
+  await applyMultiLineMode(picked.value);
 }
 
 async function applyModelSelection(modelValue, modelLabel) {
@@ -252,7 +313,9 @@ function registerUiCommands(context, secretInitPromise = null) {
         modelOrThinkChanged ||
         e.affectsConfiguration("dsAutocomplete.selectionHint") ||
         e.affectsConfiguration("dsAutocomplete.disabledLanguages") ||
-        e.affectsConfiguration("dsAutocomplete.enabled")
+        e.affectsConfiguration("dsAutocomplete.enabled") ||
+        e.affectsConfiguration("dsAutocomplete.multiLine") ||
+        e.affectsConfiguration("dsAutocomplete.multiLineMode")
       ) {
         updateStatusBarModel();
         if (modelOrThinkChanged && typeof state.refreshSelectionHintIfActive === "function") {
@@ -266,6 +329,9 @@ function registerUiCommands(context, secretInitPromise = null) {
       ) {
         if (state.cache && typeof state.cache.clear === "function") {
           state.cache.clear();
+        }
+        if (state.cacheFastIndex && typeof state.cacheFastIndex.clear === "function") {
+          state.cacheFastIndex.clear();
         }
       }
       if (
@@ -367,11 +433,18 @@ function registerUiCommands(context, secretInitPromise = null) {
       }
 
       const isEnabled = config().get("enabled") !== false;
+      const curModeEntry = getMultiLineModeEntry();
       const actionItems = [
         {
           label: isEnabled ? "暂停代码自动补全" : "恢复代码自动补全",
           description: isEnabled ? "临时关闭行内幽灵文（保留 AI 修改与生成注释）" : "重新开启行内幽灵文补全",
           value: "__toggleEnabled",
+          kind: "action",
+        },
+        {
+          label: `$(settings-gear) 补全长度策略: ${curModeEntry.label}`,
+          description: `当前: ${curModeEntry.shortLabel} · 选择 Smart (auto) / Line (never) / Block (always)`,
+          value: "__switchMultiLineMode",
           kind: "action",
         },
         {
@@ -410,6 +483,8 @@ function registerUiCommands(context, secretInitPromise = null) {
       } else if (picked.kind === "action") {
         if (picked.value === "__toggleEnabled") {
           await toggleEnabledAction();
+        } else if (picked.value === "__switchMultiLineMode") {
+          await switchMultiLineModeAction();
         } else if (picked.value === "__fetchModels") {
           await fetchModelsAction();
         } else if (picked.value === "__setApiKey") {
@@ -451,11 +526,14 @@ function registerUiCommands(context, secretInitPromise = null) {
 }
 
 module.exports = {
+  MULTI_LINE_MODES,
   initStatusBar,
   updateStatusBarModel,
   showStatus,
   flashError,
   showMissingApiKeyWarning,
   applyThinkingLevel,
+  applyMultiLineMode,
+  switchMultiLineModeAction,
   registerUiCommands,
 };

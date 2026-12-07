@@ -7,7 +7,7 @@ plugins {
 }
 
 group = "com.dsautocomplete"
-version = "1.11.0"
+version = "1.12.0"
 
 repositories {
     intellijPlatform {
@@ -85,7 +85,7 @@ intellijPlatform {
 tasks {
     test {
         useJUnitPlatform {
-            excludeTags("live")
+            excludeTags("live", "live-stress")
         }
         testLogging {
             events("passed", "skipped", "failed")
@@ -105,6 +105,54 @@ tasks {
         systemProperty("ds.apiKey", providers.systemProperty("ds.apiKey").orElse(providers.environmentVariable("DS_API_KEY")).orElse("").get())
         systemProperty("ds.model", providers.systemProperty("ds.model").orElse(providers.environmentVariable("DS_MODEL")).orElse("deepseek-v4.1-flash").get())
         systemProperty("ds.discoveredModel", providers.systemProperty("ds.discoveredModel").orElse(providers.environmentVariable("DS_DISCOVERED_MODEL")).orElse("").get())
+        testLogging {
+            events("passed", "skipped", "failed")
+            showStandardStreams = true
+        }
+        outputs.upToDateWhen { false }
+    }
+
+    register<Test>("liveStressBenchmark") {
+        description = "Runs live 45+ enterprise stress & compiler verification benchmarks (configure via -P/-Dds.apiBase,ds.apiKey,ds.model,ds.discoveredModel or DS_API_BASE/DS_API_KEY/DS_MODEL/DS_DISCOVERED_MODEL)."
+        group = "verification"
+        dependsOn("prepareTest")
+        testClassesDirs = files({ project.tasks.named<Test>("test").get().testClassesDirs })
+        classpath = files({ project.tasks.named<Test>("test").get().classpath })
+        useJUnitPlatform {
+            includeTags("live-stress")
+        }
+        systemProperty(
+            "ds.apiBase",
+            providers.systemProperty("ds.apiBase")
+                .orElse(providers.gradleProperty("ds.apiBase"))
+                .orElse(providers.environmentVariable("DS_API_BASE"))
+                .orElse("https://api.deepseek.com/beta/completions")
+                .get(),
+        )
+        systemProperty(
+            "ds.apiKey",
+            providers.systemProperty("ds.apiKey")
+                .orElse(providers.gradleProperty("ds.apiKey"))
+                .orElse(providers.environmentVariable("DS_API_KEY"))
+                .orElse("")
+                .get(),
+        )
+        systemProperty(
+            "ds.model",
+            providers.systemProperty("ds.model")
+                .orElse(providers.gradleProperty("ds.model"))
+                .orElse(providers.environmentVariable("DS_MODEL"))
+                .orElse("deepseek-v4.1-flash")
+                .get(),
+        )
+        systemProperty(
+            "ds.discoveredModel",
+            providers.systemProperty("ds.discoveredModel")
+                .orElse(providers.gradleProperty("ds.discoveredModel"))
+                .orElse(providers.environmentVariable("DS_DISCOVERED_MODEL"))
+                .orElse("")
+                .get(),
+        )
         testLogging {
             events("passed", "skipped", "failed")
             showStandardStreams = true

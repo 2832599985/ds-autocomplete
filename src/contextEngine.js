@@ -5,8 +5,6 @@ const vscode = require("vscode");
 const {
   C_FAMILY_LANGS,
   BRACE_LANGS,
-  HASH_COMMENT_LANGS,
-  DASH_COMMENT_LANGS,
   RE_FUNC_START,
   RE_SINGLE_QUOTE,
   RE_DOUBLE_QUOTE,
@@ -16,6 +14,8 @@ const {
   RECENT_EDITS_TTL_MS,
   RECENT_EDITS_BUDGET,
   commentPrefix,
+  isCommentLine,
+  findBlockCommentStart,
   indentWidth,
   safeLineAt,
   isEditableCodeDocument,
@@ -57,11 +57,10 @@ const RE_RUST_ATTR_LINE = /^\s*#!?\s*\[[^\]]*\]\s*$/;
 const RE_CSHARP_ATTR_LINE = /^\s*\[[^\]\n]+\]\s*$/;
 const RE_PY_OUTLINE_HEAD = /^\s*((?:async\s+)?def|class)\s+([A-Za-z_]\w*)/;
 
-const NEIGHBOR_CACHE_MAX = 20;
+const NEIGHBOR_CACHE_MAX = 24;
 const NEIGHBOR_OUTLINE_MAX_DOCS = 3;
 const NEIGHBOR_OUTLINE_BUDGET = 500;
 const NEIGHBOR_SCAN_CAP = 12;
-const neighborOutlineCache = new Map(); // uri -> { version, languageId, text }
 
 function getDocFilename(document) {
   if (document && document.uri && document.uri.fsPath) {
@@ -1552,12 +1551,13 @@ function getDocUriScheme(doc, uriStr) {
 }
 
 function getCachedNeighborOutlineText(doc, uri) {
+  const cache = state.neighborSummaryCache || (state.neighborSummaryCache = new Map());
   const version = typeof doc.version === "number" ? doc.version : -1;
   const lang = doc.languageId;
-  const cached = neighborOutlineCache.get(uri);
+  const cached = cache.get(uri);
   if (cached && version >= 0 && cached.version === version && cached.languageId === lang) {
-    neighborOutlineCache.delete(uri);
-    neighborOutlineCache.set(uri, cached);
+    cache.delete(uri);
+    cache.set(uri, cached);
     return cached.text;
   }
   let rawText = "";
@@ -1567,12 +1567,12 @@ function getCachedNeighborOutlineText(doc, uri) {
     return "";
   }
   const text = extractOutlineFast(rawText, lang);
-  if (neighborOutlineCache.has(uri)) neighborOutlineCache.delete(uri);
-  else if (neighborOutlineCache.size >= NEIGHBOR_CACHE_MAX) {
-    const oldest = neighborOutlineCache.keys().next().value;
-    if (oldest !== undefined) neighborOutlineCache.delete(oldest);
+  if (cache.has(uri)) cache.delete(uri);
+  else if (cache.size >= NEIGHBOR_CACHE_MAX) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
   }
-  neighborOutlineCache.set(uri, { version, languageId: lang, text });
+  cache.set(uri, { version, languageId: lang, text });
   return text;
 }
 
@@ -1715,24 +1715,7 @@ function formatRecentEdits(document, position) {
 }
 
 // ── 注释识别与 Comment-to-Code 检测 ─────────────────────────────────────
-
-// 单行注释识别: # (Python/Shell/Ruby) | // (C 系/JS/TS/Go/Rust) | -- (SQL/Lua/Haskell)
-function isCommentLine(s, languageId) {
-  const str = String(s || "");
-  if (languageId) {
-    const lang = String(languageId).toLowerCase();
-    if (C_FAMILY_LANGS.has(lang) && !HASH_COMMENT_LANGS.has(lang)) {
-      return /^\s*\/\//.test(str);
-    }
-    if (DASH_COMMENT_LANGS.has(lang)) {
-      return /^\s*--(?:\s|$)/.test(str);
-    }
-    if (HASH_COMMENT_LANGS.has(lang)) {
-      return /^\s*#/.test(str);
-    }
-  }
-  return /^\s*(?:#|\/\/|--(?:\s|$))/.test(str);
-}
+// (`isCommentLine` & `findBlockCommentStart` shared from ./constants, re-exported below)
 
 // 文档字符串开头("""xxx / '''xxx); 仅限 Python (避免与 Java 文本块闭合 """; 冲突)
 function isDocstringOpen(s, languageId) {
@@ -1740,27 +1723,6 @@ function isDocstringOpen(s, languageId) {
   const t = String(s || "").trim();
   if (!(t.startsWith('"""') || t.startsWith("'''"))) return false;
   return t.length > 3;
-}
-
-// 检查行 idx 是否闭合了一个纯注释 /* ... */ 或 /** ... */ 块(闭合后无代码, 开头前也无代码)
-function findBlockCommentStart(lineGetter, idx) {
-  const raw = lineGetter(idx);
-  const closePos = raw.lastIndexOf("*/");
-  if (closePos < 0 || raw.slice(closePos + 2).trim() !== "") return -1;
-  const openSame = raw.lastIndexOf("/*", closePos);
-  if (openSame >= 0) {
-    return raw.slice(0, openSame).trim() === "" ? idx : -1;
-  }
-  const minIdx = Math.max(0, idx - 60);
-  for (let k = idx - 1; k >= minIdx; k--) {
-    const line = lineGetter(k);
-    if (line.includes("*/")) return -1;
-    const openPos = line.lastIndexOf("/*");
-    if (openPos >= 0) {
-      return line.slice(0, openPos).trim() === "" ? k : -1;
-    }
-  }
-  return -1;
 }
 
 /** Walks upward across attached annotations/attributes to locate the preceding comment start line, or -1. */
@@ -1980,7 +1942,15 @@ function findPrefixBoundary(text, offset, maxChars, languageId) {
   return snapLineStart(rawStart);
 }
 
-function buildFIM(document, position) {
+function resolveContextLimit(cfg, key, fallback, overrideVal) {
+  if (typeof overrideVal === "number" && Number.isFinite(overrideVal) && overrideVal >= 0) {
+    return overrideVal;
+  }
+  const raw = cfg && typeof cfg.get === "function" ? cfg.get(key) : undefined;
+  return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : fallback;
+}
+
+function buildFIM(document, position, opts = null) {
   const cfg = config();
   const full = document.getText();
   const offset = document.offsetAt(position);
@@ -1988,17 +1958,16 @@ function buildFIM(document, position) {
   const { fileLine, staticMeta, dynamicPart } = buildHeaderParts(document, position);
   const imports = getCachedImports(document);
 
+  const cfgMaxPrefix = resolveContextLimit(cfg, "maxPrefixChars", 8000, opts && opts.maxPrefixChars);
+  const cfgMaxSuffix = resolveContextLimit(cfg, "maxSuffixChars", 2500, opts && opts.maxSuffixChars);
+  const wholeMax = resolveContextLimit(cfg, "wholeFileMaxChars", 12000, opts && opts.wholeFileMaxChars);
+
   // Single-line: only need current-line context (token efficiency)
   const { multiLine } = resolveEffectiveMultiLine(cfg);
-  let maxPrefix = multiLine
-    ? cfg.get("maxPrefixChars")
-    : Math.min(cfg.get("maxPrefixChars"), 800);
-  let maxSuffix = multiLine
-    ? cfg.get("maxSuffixChars")
-    : Math.min(cfg.get("maxSuffixChars"), 200);
+  let maxPrefix = multiLine ? cfgMaxPrefix : Math.min(cfgMaxPrefix, 800);
+  let maxSuffix = multiLine ? cfgMaxSuffix : Math.min(cfgMaxSuffix, 200);
 
   // 全文件模式: 小文件整篇喂给模型, 不截断; 单行模式保持 800/200 小窗口(快优先)
-  const wholeMax = cfg.get("wholeFileMaxChars") || 0;
   const wholeFile = multiLine && wholeMax > 0 && full.length <= wholeMax;
   const overhead = fileLine.length + (wholeFile ? 0 : imports.length) + staticMeta.length + dynamicPart.length;
   if (wholeFile) {

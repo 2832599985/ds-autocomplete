@@ -3,6 +3,7 @@
 const vscode = require("vscode");
 const {
   C_FAMILY_LANGS,
+  SEMICOLON_STMT_LANGS,
   RE_FIM_END,
   RE_FIM_BEGIN,
   RE_FIM_HOLE,
@@ -15,7 +16,10 @@ const {
   RE_ANNOTATION_LINE,
   RE_PY_BLOCK_LINE,
   RE_CODE_STATEMENT_START,
+  RE_INCOMPLETE_TAIL,
   RECENT_EDITS_TTL_MS,
+  normalizeLanguageId,
+  isCommentLine,
   indentWidth,
   safeLineAt,
   resolveEffectiveMultiLine,
@@ -23,7 +27,10 @@ const {
 const { state } = require("./state");
 const { config, dbg } = require("./config");
 const { scanCodeBrackets, analyzeCursorBraceContext } = require("./lexer");
-const { isCommentLine } = require("./contextEngine");
+const {
+  computeForHeaderParenDepthBeforeCaret,
+  trimCompletionToScope,
+} = require("./scopePlanner");
 
 // ══════════════════════════════════════════════════════════════════════
 // 后处理 — 清洗、改正模式(NES/Zeta)、去重、缩进对齐、括号配平
@@ -416,13 +423,186 @@ function reconcileCompletionBraces(cleaned, document, position, braceCtx) {
   return cleaned;
 }
 
-function postProcessCompletion(cleaned, document, position, braceCtx = null) {
+const RE_CONTROL_OR_DECL_HEADER = /^\s*(?:if|for|while|switch|catch|synchronized|try|else|do|case|default|class|interface|enum|record|struct|union|namespace|template|@interface|@\w+)\b/;
+const RE_CONTINUATION_NEXT_LINE = /^(?:\.|\?\.|::|\?(?!=)|:(?!:)|&&|\|\||\+|-(?!-)|\*|\/|%|==|!=|<=|>=|,|\)|\]|\{|else\b|catch\b|finally\b|while\b|throws\b|extends\b|implements\b|permits\b|where\b)/;
+const RE_ENDS_COMPLETE_VALUE = /(?:[A-Za-z0-9_$)"']|\+\+|--)$/;
+const RE_TRAILING_EXPECTS_OPERAND = /\b(?:new|return|throw|yield|else|in|instanceof|is|as|extends|implements|throws|case|default|typeof|sizeof|await|delete|const|final|static|var|val|int|long|double|float|boolean|char|byte|short|void)$/;
+const RE_STMT_KW_START = /^(?:return|throw|yield|assert)\b/;
+
+function hasTopLevelAssignmentEquals(s) {
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let quote = null;
+  const n = s.length;
+  let i = 0;
+  while (i < n) {
+    const c = s[i];
+    if (quote) {
+      if (c === "\\") {
+        i += 2;
+        continue;
+      }
+      if (c === quote || c === "\n") {
+        quote = null;
+      }
+      i++;
+      continue;
+    }
+    if (c === "/" && s[i + 1] === "/") break;
+    if (c === "/" && s[i + 1] === "*") {
+      const endC = s.indexOf("*/", i + 2);
+      if (endC < 0) break;
+      i = endC + 2;
+      continue;
+    }
+    if (c === '"' && s.startsWith('"""', i)) {
+      const endTb = s.indexOf('"""', i + 3);
+      if (endTb < 0) break;
+      i = endTb + 3;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      quote = c;
+      i++;
+      continue;
+    }
+    if (c === "(") paren++;
+    else if (c === ")") paren--;
+    else if (c === "[") bracket++;
+    else if (c === "]") bracket--;
+    else if (c === "{") brace++;
+    else if (c === "}") brace--;
+    else if (c === "=" && paren === 0 && bracket === 0 && brace === 0) {
+      const prev = s[i - 1];
+      const next = s[i + 1];
+      const validPrev = prev !== "!" && prev !== "=" && prev !== "<" && prev !== ">";
+      const validNext = next !== "=" && next !== ">";
+      if (validPrev && validNext) return true;
+    }
+    i++;
+  }
+  return false;
+}
+
+/**
+ * Safely appends a missing trailing ';' only on completed single statements in
+ * semicolon languages, guarding against headers, incomplete expressions, comments,
+ * unbalanced delimiters, for-loop headers, and next-line continuations.
+ */
+function healMissingStatementSemicolon(text, beforeOnLine, afterCaretOnLine, languageId, opts = null) {
+  if (!text || typeof text !== "string" || !text.trim() || text.includes("\n")) return text;
+  const langId = normalizeLanguageId(languageId);
+  if (!SEMICOLON_STMT_LANGS.has(langId)) return text;
+
+  const afterTrim = String(afterCaretOnLine || "").trim();
+  if (afterTrim !== "" && !afterTrim.startsWith("//")) return text;
+
+  if (opts) {
+    if (opts.braceCtx && (!opts.braceCtx.inCodeContext || opts.braceCtx.insideForHeaderBeforeCaret)) {
+      return text;
+    }
+    if (typeof opts.prefixText === "string" && computeForHeaderParenDepthBeforeCaret(opts.prefixText, langId) > 0) {
+      return text;
+    }
+    const isStrictSemicolonLang =
+      langId === "java" || langId === "c" || langId === "cpp" || langId === "csharp";
+    if (
+      opts.scopePlan &&
+      opts.scopePlan.granularity !== "INLINE_STATEMENT" &&
+      opts.scopePlan.granularity !== "SINGLE_LINE" &&
+      opts.scopePlan.granularity !== "SHORT_STATEMENT" &&
+      !(isStrictSemicolonLang && opts.scopePlan.granularity === "FULL_BLOCK")
+    ) {
+      return text;
+    }
+  }
+
+  const beforeStr = String(beforeOnLine || "");
+  const beforeTrim = beforeStr.trim();
+  if (
+    !beforeTrim ||
+    isCommentLine(beforeStr, langId) ||
+    beforeTrim.startsWith("#") ||
+    RE_CONTROL_OR_DECL_HEADER.test(beforeTrim)
+  ) {
+    return text;
+  }
+
+  const outTrim = text.trimEnd();
+  if (outTrim.includes("//") || outTrim.includes("/*")) return text;
+  if (!RE_ENDS_COMPLETE_VALUE.test(outTrim)) return text;
+  if (RE_TRAILING_EXPECTS_OPERAND.test(outTrim)) return text;
+  if (RE_INCOMPLETE_TAIL.test(outTrim)) return text;
+
+  if (!RE_STMT_KW_START.test(beforeTrim) && !hasTopLevelAssignmentEquals(beforeStr)) {
+    return text;
+  }
+
+  const combined = beforeStr + outTrim;
+  const m = scanLineMetrics(combined);
+  const tripleQuoteCount = (combined.match(/"""/g) || []).length;
+  if (
+    m.paren !== 0 ||
+    m.bracket !== 0 ||
+    m.brace !== 0 ||
+    m.unterminatedQuote !== null ||
+    tripleQuoteCount % 2 !== 0
+  ) {
+    return text;
+  }
+  const combinedLex = scanCodeBrackets(combined, langId);
+  if (combinedLex.unterminatedString) return text;
+
+  if (opts && typeof opts.suffix === "string") {
+    const sufNl = opts.suffix.indexOf("\n");
+    if (sufNl < 0) return text;
+    const nextTrim = opts.suffix
+      .slice(sufNl + 1)
+      .split("\n")
+      .map((l) => l.trim())
+      .find((l) => l.length > 0);
+    if (!nextTrim) return text;
+    if (RE_CONTINUATION_NEXT_LINE.test(nextTrim)) return text;
+  }
+
+  return outTrim + ";";
+}
+
+function trimPostProcessedToScope(text, scopePlan, languageId, beforeOnLine = "", opts = null) {
+  if (!text || !scopePlan) return text || "";
+  return trimCompletionToScope({
+    text,
+    scopePlan,
+    languageId,
+    beforeOnLine,
+    afterOnLine: opts && typeof opts.afterOnLine === "string" ? opts.afterOnLine : "",
+    braceCtx: opts && opts.braceCtx ? opts.braceCtx : null,
+    document: opts && opts.document ? opts.document : null,
+    position: opts && opts.position ? opts.position : null,
+  });
+}
+
+function postProcessCompletion(cleaned, document, position, braceCtx = null, options = null) {
   if (!cleaned) return cleaned;
   cleaned = String(cleaned).replace(/\r\n?/g, "\n");
-  const bCtx = braceCtx || analyzeCursorBraceContext(document, position);
+  let resolvedBraceCtx = braceCtx;
+  let resolvedOptions = options;
+  if (
+    resolvedBraceCtx &&
+    resolvedBraceCtx.isBraceLang === undefined &&
+    resolvedBraceCtx.scopePlan !== undefined &&
+    !resolvedOptions
+  ) {
+    resolvedOptions = resolvedBraceCtx;
+    resolvedBraceCtx = null;
+  }
+  const bCtx = resolvedBraceCtx || analyzeCursorBraceContext(document, position);
+  const langId = normalizeLanguageId(document.languageId);
 
   const curLine = safeLineAt(document, position.line).text;
   const charIdx = position.character;
+  const beforeOnLineCur = curLine.slice(0, charIdx);
 
   // 0. 前缀去重 — 模型把光标前已写好的代码又输出一遍时裁掉
   {
@@ -538,8 +718,7 @@ function postProcessCompletion(cleaned, document, position, braceCtx = null) {
   // 1b. Tail overlap dedup against auto-closed brackets/quotes/semicolons on rest of line
   const afterOnLineCur = curLine.slice(charIdx);
   if (afterOnLineCur.length > 0) {
-    const beforeOnLineCur = curLine.slice(0, charIdx);
-    if (!isCommentLine(beforeOnLineCur)) {
+    if (!isCommentLine(beforeOnLineCur, langId)) {
       const mBase = scanLineMetrics(beforeOnLineCur);
       const maxOverlap = Math.min(cleaned.length, afterOnLineCur.length);
       for (let len = maxOverlap; len >= 1; len--) {
@@ -608,6 +787,25 @@ function postProcessCompletion(cleaned, document, position, braceCtx = null) {
     }
   }
 
+  // 1d. Conservative duplicate leading single-space dedup when cursor is preceded by a space
+  if (
+    beforeOnLineCur.trim().length > 0 &&
+    beforeOnLineCur.endsWith(" ") &&
+    !cleaned.includes("\n") &&
+    cleaned.startsWith(" ") &&
+    !cleaned.startsWith("  ") &&
+    !isCommentLine(beforeOnLineCur, langId) &&
+    !(bCtx.prefixEndState && bCtx.prefixEndState.inBlockComment)
+  ) {
+    const stripped = cleaned.slice(1);
+    const strippedTrim = stripped.trim();
+    const isEmptyLineComment =
+      strippedTrim === "//" || strippedTrim === "#" || strippedTrim === "--" || strippedTrim === "/*";
+    if (strippedTrim.length > 0 && !/\s/.test(stripped[0]) && !isEmptyLineComment) {
+      cleaned = stripped;
+    }
+  }
+
   // 2. Fix indentation — 光标在缩进行(列 0 / 缩进内部 / 缩进末尾)时对齐到光标行缩进
   const cursorIndent = curLine.match(/^[ \t]*/)[0];
   if (cursorIndent.length > 0 && charIdx <= cursorIndent.length) {
@@ -648,17 +846,14 @@ function postProcessCompletion(cleaned, document, position, braceCtx = null) {
           modelAnchorCols = modelFirstCols - extraFluentUnits * unitCols;
         } else if (firstNonEmpty === 0 && modelFirstCols === 0 && beforeCols > 0) {
           const refCols = lineBlank ? cursorCols : beforeCols;
-          const laterCols = lines
-            .slice(1)
-            .filter((l) => l.trim().length > 0)
-            .map((l) => indentWidth(indentOf(l), unitCols));
+          const laterNonEmpty = lines.slice(1).filter((l) => l.trim().length > 0);
+          const laterCols = laterNonEmpty.map((l) => indentWidth(indentOf(l), unitCols));
           let hasRelativeZeroLater = laterCols.length === 0;
+          let crossedOuterClose = false;
           if (!hasRelativeZeroLater) {
             if (bCtx && bCtx.isBraceLang && bCtx.inCodeContext) {
-              const langId = String(document.languageId || "").toLowerCase();
               const indentScan = scanCodeBrackets(lines.join("\n"), langId, bCtx.prefixEndState);
               let runningDepth = 0;
-              let crossedOuterClose = false;
               for (let li = 0; li < lines.length; li++) {
                 const lm = indentScan.lineMetrics[li];
                 if (lm) runningDepth += lm.braceDelta;
@@ -679,10 +874,31 @@ function postProcessCompletion(cleaned, document, position, braceCtx = null) {
               hasRelativeZeroLater = Math.min(...laterCols) === 0;
             }
           }
-          if (
-            hasRelativeZeroLater ||
-            (Math.max(...laterCols) <= refCols && /[:{([]\s*$/.test(lines[0].trimEnd()))
-          ) {
+          const firstTrimEnd = lines[0].trimEnd();
+          const hasLaterClauseOrCloser =
+            crossedOuterClose ||
+            laterNonEmpty.some((l) => {
+              const t = l.trim();
+              return (
+                /^\s*\}(?:\s*(?:else|catch|finally|while)\b|\s*[;,\)\]]*\s*$)/.test(l) ||
+                /^(?:else|elif|except|finally|catch)\b/.test(t)
+              );
+            });
+          const firstLaterTrim = laterNonEmpty.length > 0 ? laterNonEmpty[0].trimStart() : "";
+          const isDotContinuation = firstLaterTrim.startsWith(".") || firstLaterTrim.startsWith("?.");
+          const firstLast = firstTrimEnd[firstTrimEnd.length - 1] || "";
+          const isIndentedContinuationFromZero =
+            !hasLaterClauseOrCloser &&
+            laterCols.length > 0 &&
+            Math.min(...laterCols) > 0 &&
+            ((Math.min(...laterCols) < refCols &&
+              (isDotContinuation ||
+                ":{(.[,".includes(firstLast) ||
+                RE_INCOMPLETE_TAIL.test(firstTrimEnd))) ||
+              (Math.max(...laterCols) <= refCols &&
+                (":{([".includes(firstLast) ||
+                  (isDotContinuation && !lines[0].trimStart().startsWith(".")))));
+          if (hasRelativeZeroLater || isIndentedContinuationFromZero) {
             modelAnchorCols = 0;
           } else {
             modelAnchorCols = refCols;
@@ -844,6 +1060,18 @@ function postProcessCompletion(cleaned, document, position, braceCtx = null) {
     }
   }
 
+  // 3a. Scope-aware post-process truncation guard
+  const scopePlan = resolvedOptions && resolvedOptions.scopePlan ? resolvedOptions.scopePlan : null;
+  if (scopePlan) {
+    cleaned = trimPostProcessedToScope(cleaned, scopePlan, langId, beforeOnLineCur, {
+      afterOnLine: afterOnLineCur,
+      braceCtx: bCtx,
+      document,
+      position,
+    });
+    if (!cleaned) return "";
+  }
+
   // 3b. Suffix next-line overlap / duplicate suppression
   cleaned = dedupSuffixNextLines(cleaned, curLine, charIdx, cursorIndent, suffix, afterOnLineCur);
   if (!cleaned) return "";
@@ -853,6 +1081,17 @@ function postProcessCompletion(cleaned, document, position, braceCtx = null) {
     cleaned = reconcileCompletionBraces(cleaned, document, position, bCtx);
     if (!cleaned) return "";
   }
+
+  // 5. Conservative semicolon healing on completed single statements
+  const prefixToCaret = document
+    .getText(new vscode.Range(new vscode.Position(0, 0), position))
+    .replace(/\r\n?/g, "\n");
+  cleaned = healMissingStatementSemicolon(cleaned, beforeOnLineCur, afterOnLineCur, langId, {
+    braceCtx: bCtx,
+    scopePlan,
+    suffix,
+    prefixText: prefixToCaret,
+  });
 
   return cleaned;
 }
@@ -966,6 +1205,8 @@ module.exports = {
   detectIndentUnit,
   indentReplaceRange,
   reconcileCompletionBraces,
+  healMissingStatementSemicolon,
+  trimPostProcessedToScope,
   postProcessCompletion,
   makeCompletionItem,
   makeCorrectionAwareItem,

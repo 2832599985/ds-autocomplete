@@ -7,19 +7,19 @@
 
 ---
 
-## 核心特性 (v1.11.0)
+## 核心特性 (v1.12.0)
 
 | 能力 | 说明 |
 |------|------|
 | **双模补全路由** | 代码上下文直连原生 FIM (`/beta/completions`) 或 OpenAI 兼容网关 Chat-FIM (`/v1/chat/completions`)；注释后自动切换 `commentToCode` 生成实现代码 |
-| **极速响应与 KV 缓存优化** | HTTP/HTTPS Keep-Alive 连接池、首字流式早停（TTFT 监控）、前缀滑动 LRU+TTL 缓存、语法感知自适应防抖，以及静态信息前置的 KV-Cache 友好 Prompt 顺序 |
-| **双通道请求隔离** | 自动补全通道（`autocomplete`）与显式指令通道（`command`）相互隔离；主动执行 AI 修改/生成注释期间锁定目标编辑器防幽灵文抢占 |
+| **极速热路径与在途合并** | 启动与配置变更自动 TCP/TLS Keep-Alive 预连接；SHA-256 防碰撞行索引快速缓存（0ms 命中）+ 在途前缀合并器（350ms 孤儿宽限期）+ 接受后（post-Tab）静默投机预取下一行 + 280ms 延迟状态指示防闪烁 |
+| **智能长度控制与分号自愈** | 引入词法级作用域规划器（`scopePlanner`，默认 `auto` 智能精简 1~2 句/完整单块，可在控制中心一键切换）；补全自动修复多余前导单空格并保守补齐缺失分号 |
+| **实证最优 Hybrid 上下文窗口** | 基于真机 TTFT 实测将默认上下文窗口调优为 `wholeFileMaxChars=12000 / maxPrefixChars=8000 / maxSuffixChars=2500`，显著降低中大型文件冷启动首字延迟并保持 KV-Cache 方法边界对齐 |
+| **双通道请求隔离与流式反馈** | 自动补全通道（`autocomplete`）与显式指令通道（`command`）相互隔离；`inlineEdit` / 生成注释实时流式汇报 TTFT 与字符进度并自动跳过无变更编辑 |
 | **5 档 AI 思考强度** | `Fast`（默认，0 推理延迟）/ `Low` / `Medium` / `High` / `Max`；行内打字 Chat-FIM 始终强制禁用思考 (`thinking: disabled`) 以保障输入极速 |
-| **Cursor 风格选中修改** | 选中代码后在视口可见行尾展示纯文本提示，悬停浮窗提供操作入口；按 `Ctrl+Alt+K` (`Cmd+Alt+K`) 打开预设与自定义指令 QuickPick，支持一键优化与修复 Bug |
-| **上下文生成注释 + 安全护栏** | 右键菜单为选中代码或整个文件生成地道语言注释（Javadoc / JSDoc / Python docstring 等）；内置词法级代码保真守卫（`verifyCodePreserved`），发现模型删改或截断代码自动拒绝替换 |
-| **全局编辑预测 (NES)** | `Ctrl+Alt+E` 结合最近编辑历史与全文预测下一处编辑位置，自动跳转并提供幽灵文预览或整行删除确认 |
-| **多语言上下文与词法配平** | 覆盖 Java / JS / TS / Python / Go / Rust / C / C++ / C# 的 imports 提取、作用域链、符号大纲、跨标签页邻居摘要，以及字符串/注释/正则/模板免疫的词法级括号配平 |
-| **控制中心与安全密钥** | 右下角纯文本状态栏一键切换模型与思考强度、暂停/恢复补全、从网关 `/v1/models` 动态拉取模型、将 API Key 加密写入 VS Code `SecretStorage`，以及查看 TTFT 与缓存命中率 |
+| **Cursor 风格选中修改与 NES** | 选中代码后按 `Ctrl+Alt+K` 改写/优化/修复 Bug；右键生成纯净注释并校验证词法保真；`Ctrl+Alt+E` 全局预测下一处编辑（支持删行确认） |
+| **多语言上下文与词法配平** | 覆盖 Java / JS / TS / Python / Go / Rust / C / C++ / C# 的 imports、作用域链、符号大纲、LRU 邻居摘要与词法级括号配平 |
+| **控制中心与安全密钥** | 右下角纯文本状态栏一键切换模型、思考强度与补全长度策略（`Auto` / `Line` / `Block`）、暂停/恢复补全、拉取 `/v1/models`、`SecretStorage` 加密存储及统计监控 |
 
 ---
 
@@ -29,7 +29,7 @@
 
 ```bash
 npm run package
-code --install-extension ds-autocomplete-1.11.0.vsix
+code --install-extension ds-autocomplete-1.12.0.vsix
 ```
 
 ### 2. 配置 API Key（推荐安全加密存储）
@@ -103,7 +103,7 @@ code --install-extension ds-autocomplete-1.11.0.vsix
 | `dsAutocomplete.debounceMs` | `200` | 基础防抖延迟 ms（范围 `100`–`2000`） |
 | `dsAutocomplete.requestTimeoutMs` | `12000` | API 请求超时 ms（范围 `3000`–`30000`） |
 | `dsAutocomplete.multiLine` | `true` | 启用多行补全 |
-| `dsAutocomplete.multiLineMode` | `"always"` | 多行策略：`always`（完整多行）/ `auto`（智能精简：平衡 `\n\n` 与完整语句早停）/ `never`（强制单行） |
+| `dsAutocomplete.multiLineMode` | `"auto"` | 多行策略：`auto`（智能精简：词法作用域感知 + 完整语句早停，默认）/ `always`（完整多行）/ `never`（强制单行） |
 | `dsAutocomplete.commentToCode` | `true` | 光标位于注释后时自动通过 Chat API 生成实现代码 |
 | `dsAutocomplete.chainedTab` | `true` | 连锁补全：接受一段补全后自动触发下一段 |
 | `dsAutocomplete.selectionHint` | `true` | 选中代码时在行尾显示操作提示与悬停按钮栏 |
@@ -111,8 +111,8 @@ code --install-extension ds-autocomplete-1.11.0.vsix
 | `dsAutocomplete.triggerOnExplicit` | `true` | 支持显式触发及空括号自动触发 |
 | `dsAutocomplete.skipInString` | `false` | 是否跳过未闭合字符串内部补全（建议保持 `false`） |
 | `dsAutocomplete.maxPrefixChars` | `8000` | 上文最大字符数（`500`–`10000`） |
-| `dsAutocomplete.maxSuffixChars` | `4000` | 下文最大字符数（`0`–`5000`） |
-| `dsAutocomplete.wholeFileMaxChars` | `24000` | 全文件上下文模式阈值（字符），`0` 为关闭 |
+| `dsAutocomplete.maxSuffixChars` | `2500` | 下文最大字符数（`0`–`5000`） |
+| `dsAutocomplete.wholeFileMaxChars` | `12000` | 全文件上下文模式阈值（字符），`0` 为关闭 |
 | `dsAutocomplete.stopTokens` | `[]` | 额外停止序列 |
 | `dsAutocomplete.enabledLanguages` | `["*"]` | 启用补全的语言 ID 列表 |
 | `dsAutocomplete.disabledLanguages` | `[]` | 显式禁用的语言 ID 列表（支持按语言覆盖） |
@@ -122,23 +122,24 @@ code --install-extension ds-autocomplete-1.11.0.vsix
 
 ## 模块化架构
 
-v1.11.0 将原有单文件重构为严格的零环依赖 CommonJS DAG 分层架构（`extension.js` + `src/` 下 14 个职责单一的模块）：
+v1.12.0 保持严格的零环依赖 CommonJS DAG 分层架构（`extension.js` + `src/` 下 15 个职责单一的模块）：
 
 ```
 extension.js
   ├── src/constants.js          语言集合、预编译正则、模型/思考档位配置、纯文本与位置工具
-  ├── src/state.js              共享运行时状态与瞬态/缓存清理
+  ├── src/state.js              共享运行时状态、合并槽位与瞬态/缓存清理
   ├── src/config.js             配置读取、Output 调试日志、SecretStorage 凭据读写
   ├── src/stats.js              统计指标与首字延迟 (TTFT) EMA 计算
-  ├── src/cache.js              LRU+TTL 缓存（含前缀滑动命中）与建议历史恢复
+  ├── src/cache.js              SHA-256 键、行索引快速/滑动缓存、350ms 在途合并与建议历史恢复
   ├── src/javaLang.js           Java 声明/字段/Text Block/括号扫描工具
   ├── src/lexer.js              多语言词法级括号/注释/字符串/正则/模板扫描与代码保真校验
-  ├── src/contextEngine.js      多语言 imports/作用域链/符号大纲/跨文件摘要与 KV 缓存顺序 FIM 构造
-  ├── src/postProcess.js        清洗、前后缀去重、缩进重对齐、复读截断、括号配平与改正模式
-  ├── src/transport.js          Keep-Alive SSE 传输、双通道隔离、重试退避与 /v1/models 发现
-  ├── src/ui.js                 状态栏（含暂停态与 TTFT）、纯文本控制中心与配置指令
-  ├── src/completionProvider.js 行内补全提供器、即时余量、逐词/逐行接受与连锁补全
-  ├── src/inlineTransform.js    选中提示、Hover/CodeAction、AI 修改选中代码与右键生成注释
+  ├── src/scopePlanner.js       词法级补全粒度规划、流式早停与后处理作用域截断
+  ├── src/contextEngine.js      多语言 imports/作用域链/符号大纲/LRU 邻居摘要与 KV 缓存 FIM 构造
+  ├── src/postProcess.js        清洗、前后缀/单空格去重、缩进对齐、复读截断、括号配平与分号自愈
+  ├── src/transport.js          Keep-Alive 预连接与 SSE 传输、早停、双通道隔离与 /v1/models 发现
+  ├── src/ui.js                 状态栏（280ms 防闪烁与 TTFT）、纯文本控制中心与长度模式切换
+  ├── src/completionProvider.js 行内补全提供器、在途合并、接受后投机预取、逐词/逐行与连锁补全
+  ├── src/inlineTransform.js    选中提示、Hover/CodeAction、流式进度 Inline Edit 与生成注释
   └── src/nextEdit.js           全局下一处编辑预测 (NES) 与文本定位/删除确认
 ```
 

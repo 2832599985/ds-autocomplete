@@ -9,8 +9,8 @@ import com.dsautocomplete.core.model.RecentEdit
 
 data class ContextOptions(
     val maxPrefixChars: Int = 8000,
-    val maxSuffixChars: Int = 4000,
-    val wholeFileMaxChars: Int = 24000,
+    val maxSuffixChars: Int = 2500,
+    val wholeFileMaxChars: Int = 12000,
     val multiLine: Boolean = true,
     val commentToCode: Boolean = true,
     val skipInString: Boolean = false,

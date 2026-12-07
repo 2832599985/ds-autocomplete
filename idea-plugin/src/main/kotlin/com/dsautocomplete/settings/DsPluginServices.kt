@@ -188,6 +188,19 @@ class DsRuntimeService : Disposable {
             }
         }
 
+        fun getLatestForUri(uri: String): JavaPsiContextExtractor.JavaPsiContext? {
+            if (uri.isEmpty()) return null
+            synchronized(lock) {
+                val list = entries.entries.toList()
+                for (i in list.lastIndex downTo 0) {
+                    if (list[i].key.uri == uri) {
+                        return list[i].value
+                    }
+                }
+                return null
+            }
+        }
+
         fun clear() {
             synchronized(lock) {
                 entries.clear()
@@ -206,6 +219,7 @@ class DsRuntimeService : Disposable {
     private val remoteModelsState = AtomicReference<Pair<String, List<RemoteModelInfo>>?>(null)
     private val activeTransformingUris = ConcurrentHashMap<String, AtomicInteger>()
     private val lastKeystrokeAtMs = AtomicLong(0L)
+    private val lastSpeculativePrefetchAtMs = AtomicLong(0L)
     private val lastSuggestion = AtomicReference<PendingSuggestion?>(null)
     private val transientStatus = AtomicReference<TransientState?>(null)
     private val transientGeneration = AtomicLong(0L)
@@ -251,6 +265,21 @@ class DsRuntimeService : Disposable {
     fun recordKeystrokeAndGetGapMs(nowMs: Long = System.currentTimeMillis()): Long {
         val prev = lastKeystrokeAtMs.getAndSet(nowMs)
         return if (prev <= 0L) 9999L else (nowMs - prev).coerceAtLeast(0L)
+    }
+
+    fun tryAcquireSpeculativePrefetchSlot(
+        cooldownMs: Long = DEFAULT_SPECULATIVE_PREFETCH_COOLDOWN_MS,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        while (true) {
+            val prev = lastSpeculativePrefetchAtMs.get()
+            if (prev > 0L && (nowMs - prev) < cooldownMs) {
+                return false
+            }
+            if (lastSpeculativePrefetchAtMs.compareAndSet(prev, nowMs)) {
+                return true
+            }
+        }
     }
 
     fun setLastSuggestion(suggestion: PendingSuggestion?) {
@@ -333,6 +362,9 @@ class DsRuntimeService : Disposable {
     ) {
         javaPsiContextCache.put(uri, modStamp, caretOffset, psiModCount, ctx)
     }
+
+    fun getLatestPsiContextForUri(uri: String): JavaPsiContextExtractor.JavaPsiContext? =
+        javaPsiContextCache.getLatestForUri(uri)
 
     fun clearPsiContextCache() {
         javaPsiContextCache.clear()
@@ -442,6 +474,7 @@ class DsRuntimeService : Disposable {
         cache.clear()
         neighborDocCache.clear()
         javaPsiContextCache.clear()
+        lastSpeculativePrefetchAtMs.set(0L)
         remoteModelsState.set(null)
         statusListeners.clear()
         activeTransformingUris.clear()
@@ -450,6 +483,7 @@ class DsRuntimeService : Disposable {
     companion object {
         const val STATUS_BAR_WIDGET_ID = "DsAutocompleteStatusWidget"
         const val NOTIFICATION_GROUP_ID = "DS Autocomplete"
+        const val DEFAULT_SPECULATIVE_PREFETCH_COOLDOWN_MS = 1500L
 
         fun getInstance(): DsRuntimeService =
             ApplicationManager.getApplication().getService(DsRuntimeService::class.java)

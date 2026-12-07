@@ -2,7 +2,7 @@
   "name": "ds-autocomplete",
   "displayName": "DS Autocomplete",
   "description": "DeepSeek V4 inline code autocomplete — zero quota, direct FIM endpoint. 中文母语优化版。",
-  "version": "1.11.0",
+  "version": "1.12.0",
   "publisher": "local",
   "icon": "assets/icon.png",
   "repository": {
@@ -119,13 +119,13 @@
         },
         "dsAutocomplete.multiLineMode": {
           "type": "string",
-          "default": "always",
+          "default": "auto",
           "enum": [
             "always",
             "auto",
             "never"
           ],
-          "description": "Multi-line completion strategy"
+          "description": "Multi-line completion strategy: auto = smart/balanced length (default), always = full block, never = single line"
         },
         "dsAutocomplete.replacePartialWord": {
           "type": "boolean",
@@ -165,10 +165,10 @@
         },
         "dsAutocomplete.maxSuffixChars": {
           "type": "number",
-          "default": 4000,
+          "default": 2500,
           "minimum": 0,
           "maximum": 5000,
-          "description": "Max suffix characters sent to model. 4000字符≈100行; 更大的下文让模型不重抄已有代码"
+          "description": "Max suffix characters sent to model. 2500字符≈60-80行; 兼顾防重抄与低首字延迟"
         },
         "dsAutocomplete.stopTokens": {
           "type": "array",
@@ -221,9 +221,9 @@
         },
         "dsAutocomplete.wholeFileMaxChars": {
           "type": "number",
-          "default": 24000,
+          "default": 12000,
           "minimum": 0,
-          "description": "全文件模式阈值(字符): 文件小于此值时整篇喂给模型不截断。DeepSeek V4 上下文 1M + prompt 缓存命中价 2%, 小文件全量上下文接近免费。0=关闭。单行模式不参与(保持 800/200 快优先)"
+          "description": "全文件模式阈值(字符): 文件小于此值时整篇喂给模型不截断(推荐 12000，兼顾上下文完整与低延迟)。0=关闭。单行模式不参与(保持 800/200 快优先)"
         },
         "dsAutocomplete.selectionHint": {
           "type": "boolean",

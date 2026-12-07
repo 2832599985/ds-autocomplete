@@ -420,7 +420,7 @@ data class VerifyResult(
 )
 
 object DsConstants {
-    const val EXTENSION_VERSION = "1.11.0"
+    const val EXTENSION_VERSION = "1.12.0"
     const val DEFAULT_MODEL = "deepseek-v4.1-flash"
     const val DEFAULT_FIM_URL = "https://api.deepseek.com/beta/completions"
 
@@ -431,12 +431,12 @@ object DsConstants {
     val availableModels: List<ModelOption> = listOf(
         ModelOption(
             label = "DeepSeek V4.1 Flash",
-            description = "v4.1 · fast · cheap",
+            description = "v4.1 · fast · cheap · default",
             value = "deepseek-v4.1-flash",
         ),
         ModelOption(
             label = "DeepSeek V4 Flash",
-            description = "fast · cheap · default",
+            description = "fast · cheap",
             value = "deepseek-v4-flash",
         ),
         ModelOption(

@@ -3,6 +3,10 @@
 const vscode = require("vscode");
 const {
   RE_WHITESPACE_WORD,
+  RE_PY_BLOCK_LINE,
+  RE_INCOMPLETE_TAIL,
+  normalizeLanguageId,
+  isCommentLine,
   indentWidth,
   safeLineAt,
   isEditableCodeDocument,
@@ -13,18 +17,30 @@ const {
   config,
   outputChannel,
   dbg,
+  getApiKey,
   isEditorReadonly,
   getLanguageSelectors,
   isLanguageAllowedByDynamicSetting,
 } = require("./config");
 const { startRequest, endRequest, statBump } = require("./stats");
-const { cacheKey, cacheGet, cacheGetSliding, cacheSet, rememberSuggestion, recoverSuggestion } = require("./cache");
-const { analyzeCursorBraceContext } = require("./lexer");
+const {
+  cacheKey,
+  cacheGet,
+  cacheGetFastHit,
+  cacheGetSliding,
+  cacheSet,
+  InFlightCompletionCoalescer,
+  rememberSuggestion,
+  recoverSuggestion,
+} = require("./cache");
+const { analyzeCursorBraceContext, scanCodeBrackets, stripTrailingLineComment } = require("./lexer");
 const { shouldSkip, trackEdit, isCommentBlock, getPrecedingCommentIndent, buildFIM } = require("./contextEngine");
+const { planCompletionScope } = require("./scopePlanner");
 const {
   cleanCompletion,
   detectIndentUnit,
   postProcessCompletion,
+  trimPostProcessedToScope,
   makeCompletionItem,
   makeCorrectionAwareItem,
 } = require("./postProcess");
@@ -35,6 +51,487 @@ const { updateStatusBarModel, showStatus, flashError } = require("./ui");
 // Inline Completion Provider — ghost anchor, instant remainder,
 // recovery history, partial accept (word/line), chainedTab, acceptance
 // ══════════════════════════════════════════════════════════════════════
+
+const INDENT_SUITE_LANGS = new Set(["python", "nim", "coffeescript"]);
+const SPECULATIVE_COOLDOWN_MS = 1500;
+const STATUS_LOADING_DELAY_MS = 280;
+
+function normalizeLF(s) {
+  const str = String(s || "");
+  return str.includes("\r") ? str.replace(/\r\n/g, "\n").replace(/\r/g, "\n") : str;
+}
+
+function isCommentOnlyLine(line, normLang) {
+  if (isCommentLine(line, normLang)) return true;
+  const t = String(line || "").trim();
+  return t.length > 0 && t.startsWith("/*") && t.endsWith("*/");
+}
+
+function cleanAfterNewlineTail(afterCaret, afterCaretOnLine) {
+  if (!afterCaretOnLine) return afterCaret;
+  const nl = afterCaret.indexOf("\n");
+  return nl >= 0 ? "\n" + afterCaret.slice(nl + 1) : "";
+}
+
+/**
+ * Pure planner computing virtual post-Enter continuation state after accepting a non-trivial
+ * inline completion via Tab, enabling 0ms fast-cache hits or in-flight coalescer adoption.
+ */
+function planSpeculativePrefetch(
+  docText,
+  caretOffset,
+  insertedText,
+  languageId,
+  indentSize = 4,
+  useTabs = false
+) {
+  if (typeof docText !== "string" || docText.length === 0) return null;
+  if (typeof caretOffset !== "number" || caretOffset < 0 || caretOffset > docText.length) return null;
+
+  const insertedNorm = normalizeLF(insertedText);
+  if (!insertedNorm.trim()) return null;
+
+  const normLang = normalizeLanguageId(languageId);
+  const trimmedInsertedCode = stripTrailingLineComment(insertedNorm, normLang).trimEnd();
+  const opensBlockTail =
+    trimmedInsertedCode.endsWith("{") ||
+    (INDENT_SUITE_LANGS.has(normLang) && RE_PY_BLOCK_LINE.test(trimmedInsertedCode));
+  const minMeaningful = opensBlockTail ? 3 : 6;
+  const meaningfulCount = (insertedNorm.match(/[\p{L}\p{N}_$]/gu) || []).length;
+  if (meaningfulCount < minMeaningful) return null;
+
+  const beforeCaret = normalizeLF(docText.slice(0, caretOffset));
+  const afterCaret = normalizeLF(docText.slice(caretOffset));
+  if (!beforeCaret.trim()) return null;
+
+  const beforeLines = beforeCaret.split("\n");
+  const curLineIdx = beforeLines.length - 1;
+  const curLineBeforeCaret = beforeLines[curLineIdx];
+  const nlAfter = afterCaret.indexOf("\n");
+  const afterCaretOnLine = nlAfter >= 0 ? afterCaret.slice(0, nlAfter) : afterCaret;
+
+  const isMultilineInsert = insertedNorm.includes("\n");
+  const lastInsNl = insertedNorm.lastIndexOf("\n");
+  const insTailLine = lastInsNl >= 0 ? insertedNorm.slice(lastInsNl + 1) : insertedNorm;
+  const alreadyOnNewLine =
+    isMultilineInsert && curLineBeforeCaret.trim() === "" && insTailLine.trim() === "";
+
+  const insScan = scanCodeBrackets(insertedNorm, normLang);
+  if (insScan.unterminatedString || insScan.endState.inBlockComment || insScan.endState.inTextBlock) {
+    return null;
+  }
+  if (insScan.parenDelta > 0 || insScan.bracketDelta > 0) return null;
+
+  const beforeScan = scanCodeBrackets(beforeCaret, normLang);
+  if (
+    beforeScan.unterminatedString ||
+    beforeScan.endState.inBlockComment ||
+    beforeScan.endState.inTextBlock ||
+    Boolean(beforeScan.endState.inQuote) ||
+    beforeScan.endState.inTemplate
+  ) {
+    return null;
+  }
+  if (beforeScan.parenDelta !== 0 || beforeScan.bracketDelta !== 0) return null;
+
+  let completedStatementLine = curLineBeforeCaret;
+  if (alreadyOnNewLine) {
+    const insLines = insertedNorm.split("\n").slice(0, -1);
+    let found = null;
+    for (let i = insLines.length - 1; i >= 0; i--) {
+      if (insLines[i].trim()) { found = insLines[i]; break; }
+    }
+    if (found === null) {
+      for (let i = beforeLines.length - 2; i >= 0; i--) {
+        if (beforeLines[i].trim()) { found = beforeLines[i]; break; }
+      }
+    }
+    if (found === null) return null;
+    completedStatementLine = found;
+  }
+
+  if (isCommentOnlyLine(completedStatementLine, normLang)) return null;
+  const codeTail = stripTrailingLineComment(completedStatementLine, normLang).trimEnd();
+  if (!codeTail.trim()) return null;
+
+  const insertedHasExecutableCode = insertedNorm
+    .split("\n")
+    .some((l) => !isCommentOnlyLine(l, normLang) && stripTrailingLineComment(l, normLang).trim().length > 0);
+  if (!insertedHasExecutableCode) return null;
+
+  if (codeTail.endsWith("}")) return null;
+
+  if (isMultilineInsert) {
+    if (alreadyOnNewLine) {
+      const nonBlankInsLines = insertedNorm.split("\n").filter((l) => l.trim().length > 0).length;
+      if (nonBlankInsLines >= 2 && insScan.braceDelta > 0) return null;
+    } else if (insScan.braceDelta > 0) {
+      return null;
+    }
+  }
+
+  const opensBlock =
+    codeTail.endsWith("{") || (INDENT_SUITE_LANGS.has(normLang) && RE_PY_BLOCK_LINE.test(codeTail));
+  if (!opensBlock && !codeTail.endsWith(";") && RE_INCOMPLETE_TAIL.test(codeTail)) {
+    const looksLikeGenericClose =
+      codeTail.endsWith(">") &&
+      !codeTail.endsWith("->") &&
+      !codeTail.endsWith("=>") &&
+      codeTail.length >= 2 &&
+      !/\s/.test(codeTail[codeTail.length - 2]) &&
+      codeTail.includes("<");
+    if (!looksLikeGenericClose) return null;
+  }
+
+  const afterTrim = afterCaretOnLine.trim();
+  const isAutoClosedBracePair = !alreadyOnNewLine && codeTail.endsWith("{") && afterTrim === "}";
+  if (afterTrim.length > 0 && !isAutoClosedBracePair) return null;
+
+  if (alreadyOnNewLine) {
+    const cleanAfter = cleanAfterNewlineTail(afterCaret, afterCaretOnLine);
+    const virtualDocumentText = beforeCaret + cleanAfter;
+    const virtualPrefixText = beforeCaret.slice(-4000);
+    const virtualSuffixText = cleanAfter.slice(0, 1500);
+    const virtualSuffixHead = virtualSuffixText.slice(0, 200);
+    return {
+      virtualLine: curLineIdx,
+      virtualLinePrefix: curLineBeforeCaret,
+      virtualSuffixHead,
+      line: curLineIdx,
+      linePrefix: curLineBeforeCaret,
+      suffixHead: virtualSuffixHead,
+      virtualPrefixText,
+      virtualSuffixText,
+      virtualDocumentText,
+      virtualCaretOffset: beforeCaret.length,
+      alreadyOnNewLine: true,
+    };
+  }
+
+  const baseIndent = (completedStatementLine.match(/^[ \t]*/) || [""])[0];
+  const safeIndent = Math.max(1, Math.min(8, Math.round(indentSize || 4)));
+  const indentUnit = useTabs ? "\t" : " ".repeat(safeIndent);
+  const nextIndent = opensBlock ? baseIndent + indentUnit : baseIndent;
+  const syntheticBefore = beforeCaret + "\n" + nextIndent;
+  let syntheticAfter;
+  if (isAutoClosedBracePair) {
+    const restNl = afterCaret.indexOf("\n");
+    const restAfterLine = restNl >= 0 ? "\n" + afterCaret.slice(restNl + 1) : "";
+    syntheticAfter = "\n" + baseIndent + "}" + restAfterLine;
+  } else {
+    syntheticAfter = cleanAfterNewlineTail(afterCaret, afterCaretOnLine);
+  }
+
+  const virtualDocumentText = syntheticBefore + syntheticAfter;
+  const virtualPrefixText = syntheticBefore.slice(-4000);
+  const virtualSuffixText = syntheticAfter.slice(0, 1500);
+  const virtualSuffixHead = virtualSuffixText.slice(0, 200);
+  return {
+    virtualLine: curLineIdx + 1,
+    virtualLinePrefix: nextIndent,
+    virtualSuffixHead,
+    line: curLineIdx + 1,
+    linePrefix: nextIndent,
+    suffixHead: virtualSuffixHead,
+    virtualPrefixText,
+    virtualSuffixText,
+    virtualDocumentText,
+    virtualCaretOffset: syntheticBefore.length,
+    alreadyOnNewLine: false,
+  };
+}
+
+function createVirtualDocument(sourceDoc, virtualText) {
+  const norm = normalizeLF(virtualText);
+  const lines = norm.split("\n");
+  const starts = new Array(lines.length);
+  let acc = 0;
+  for (let i = 0; i < lines.length; i++) {
+    starts[i] = acc;
+    acc += lines[i].length + 1;
+  }
+  const offsetAt = (pos) => {
+    const ln = Math.max(0, Math.min((pos && pos.line) || 0, lines.length - 1));
+    const ch = Math.max(0, Math.min((pos && pos.character) || 0, lines[ln].length));
+    return starts[ln] + ch;
+  };
+  const positionAt = (off) => {
+    const clamped = Math.max(0, Math.min(off || 0, norm.length));
+    let lo = 0;
+    let hi = starts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (starts[mid] <= clamped) lo = mid;
+      else hi = mid - 1;
+    }
+    return new vscode.Position(lo, Math.min(clamped - starts[lo], lines[lo].length));
+  };
+  return {
+    uri: sourceDoc.uri,
+    languageId: sourceDoc.languageId,
+    version: sourceDoc.version,
+    lineCount: lines.length,
+    getText: (range) => {
+      if (!range) return norm;
+      const s = offsetAt(range.start);
+      const e = offsetAt(range.end);
+      return norm.slice(Math.min(s, e), Math.max(s, e));
+    },
+    lineAt: (ln) => ({ text: ln >= 0 && ln < lines.length ? lines[ln] : "" }),
+    offsetAt,
+    positionAt,
+  };
+}
+
+function createInternalCancelToken() {
+  const tok = {
+    isCancellationRequested: false,
+    _listeners: [],
+    onCancellationRequested(fn) {
+      if (tok.isCancellationRequested) {
+        try { fn(); } catch {}
+        return { dispose() {} };
+      }
+      tok._listeners.push(fn);
+      return { dispose() {} };
+    },
+    cancel() {
+      if (tok.isCancellationRequested) return;
+      tok.isCancellationRequested = true;
+      const ls = tok._listeners.splice(0, tok._listeners.length);
+      for (const fn of ls) {
+        try { fn(); } catch {}
+      }
+    },
+  };
+  return tok;
+}
+
+function startDelayedLoadingStatus(delayMs = STATUS_LOADING_DELAY_MS) {
+  let active = true;
+  let shown = false;
+  const timer = setTimeout(() => {
+    if (!active) return;
+    shown = true;
+    showStatus("DS…", "$(sync~spin)");
+  }, delayMs);
+  if (timer && typeof timer.unref === "function") timer.unref();
+  return ({ refreshTooltip = false } = {}) => {
+    if (!active) return;
+    active = false;
+    clearTimeout(timer);
+    if (shown || refreshTooltip) {
+      updateStatusBarModel();
+    }
+  };
+}
+
+function hasCompatibleFastPartition(model, uri, line, linePrefix, suffixHead, multiLineTag, apiBase) {
+  if (!state.cacheFastIndex || state.cacheFastIndex.size === 0) return true;
+  const bKey = String(model || "") + "|" + String(uri || "") + "|" + String(line);
+  const bucket = state.cacheFastIndex.get(bKey);
+  if (!bucket || bucket.size === 0) return true;
+  const entries = Array.from(bucket.values());
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i];
+    if (!e || typeof e.linePrefix !== "string" || e.suffixHead !== suffixHead) continue;
+    const isMatch =
+      e.linePrefix === linePrefix ||
+      (linePrefix.length > e.linePrefix.length &&
+        linePrefix.startsWith(e.linePrefix) &&
+        linePrefix.length - e.linePrefix.length <= 40 &&
+        e.text.startsWith(linePrefix.slice(e.linePrefix.length)) &&
+        e.text.slice(linePrefix.slice(e.linePrefix.length).length).trim().length > 0);
+    if (!isMatch) continue;
+    const modeOk = e.multiLineTag === undefined || e.multiLineTag === multiLineTag;
+    const baseOk = e.apiBase === undefined || e.apiBase === apiBase;
+    return modeOk && baseOk;
+  }
+  return true;
+}
+
+function formatCompletionText(rawText, document, position, braceCtx, scopePlan, effMultiLine, multiLineMode) {
+  const cleaned = cleanCompletion(rawText, effMultiLine);
+  let final = postProcessCompletion(cleaned, document, position, braceCtx, { scopePlan });
+  if (!final) return "";
+  if (scopePlan && multiLineMode === "auto") {
+    const curLine = safeLineAt(document, position.line).text;
+    final = trimPostProcessedToScope(
+      final,
+      scopePlan,
+      document.languageId,
+      curLine.slice(0, position.character),
+      {
+        afterOnLine: curLine.slice(position.character),
+        braceCtx,
+        document,
+        position,
+      }
+    );
+  }
+  return final || "";
+}
+
+function buildAndRecordItem(final, document, position, cfg, sourceLabel) {
+  startRequest(final, document, position);
+  const itext = final.length > 30 ? final.slice(0, 30) + "…" : final;
+  dbg(`state SET (${sourceLabel}) → ${final.length}c @${position.line}:${position.character} [${itext}]`);
+  state.lastSuggestion = {
+    text: final,
+    uri: document.uri.toString(),
+    line: position.line,
+    character: position.character,
+  };
+  rememberSuggestion(state.lastSuggestion);
+  setGhostAnchor(document, final, position);
+  const item = makeCorrectionAwareItem(final, document, position);
+  if (cfg.get("replacePartialWord")) {
+    const wordRange = document.getWordRangeAtPosition(position);
+    if (wordRange) item.range = wordRange;
+  }
+  return item;
+}
+
+function scheduleSpeculativePrefetch(document, caretOffset, insertedText) {
+  try {
+    if (!document || !isEditableCodeDocument(document)) return;
+    if (typeof document.getText !== "function" || typeof document.offsetAt !== "function") return;
+    const cfg = config();
+    if (!cfg || cfg.get("enabled") === false) return;
+    const apiKey = String(getApiKey() || "").trim();
+    if (!apiKey) return;
+
+    const docUri = document.uri.toString();
+    if (state.activeTransformEditors && state.activeTransformEditors.has(docUri)) return;
+    const disabled = cfg.get("disabledLanguages") || [];
+    if (disabled.includes(document.languageId) || !isLanguageAllowedByDynamicSetting(document.languageId)) {
+      return;
+    }
+
+    const activeEd = vscode.window && vscode.window.activeTextEditor;
+    if (activeEd && activeEd.document && activeEd.document.uri &&
+        activeEd.document.uri.toString() === docUri) {
+      if (isEditorReadonly(activeEd)) return;
+      if (activeEd.selection && !activeEd.selection.isEmpty) return;
+    }
+
+    const now = Date.now();
+    if (state.lastSpeculativeAt && now - state.lastSpeculativeAt < SPECULATIVE_COOLDOWN_MS) return;
+
+    const edOpts = activeEd && activeEd.options ? activeEd.options : null;
+    const indentSize = edOpts && typeof edOpts.tabSize === "number" ? edOpts.tabSize : 4;
+    const useTabs = edOpts ? edOpts.insertSpaces === false : false;
+    const docText = document.getText();
+    const plan = planSpeculativePrefetch(
+      docText,
+      caretOffset,
+      insertedText,
+      document.languageId,
+      indentSize,
+      useTabs
+    );
+    if (!plan) return;
+
+    const model = cfg.get("model");
+    const apiBase = String(cfg.get("apiBase") || "");
+    const { multiLine: effMultiLine, multiLineMode } = resolveEffectiveMultiLine(cfg);
+    const multiLineTag = effMultiLine ? multiLineMode : "never";
+    const coalesceModel = `${model}|${apiBase}|${multiLineTag}`;
+
+    if (
+      hasCompatibleFastPartition(model, docUri, plan.line, plan.linePrefix, plan.suffixHead, multiLineTag, apiBase) &&
+      cacheGetFastHit(model, docUri, plan.line, plan.linePrefix, plan.suffixHead)
+    ) {
+      return;
+    }
+    if (InFlightCompletionCoalescer.hasCompatibleInFlight(coalesceModel, docUri, plan.line, plan.linePrefix, plan.suffixHead)) {
+      return;
+    }
+
+    state.lastSpeculativeAt = now;
+    if (state.speculativePrefetchTimer) {
+      clearTimeout(state.speculativePrefetchTimer);
+      state.speculativePrefetchTimer = null;
+    }
+
+    const timer = setTimeout(async () => {
+      state.speculativePrefetchTimer = null;
+      let slot = null;
+      try {
+        const liveCfg = config();
+        if (!liveCfg || liveCfg.get("enabled") === false) return;
+        if (!String(getApiKey() || "").trim()) return;
+        if (state.activeTransformEditors && state.activeTransformEditors.has(docUri)) return;
+
+        const virtualDoc = createVirtualDocument(document, plan.virtualDocumentText);
+        const virtualPos = virtualDoc.positionAt(plan.virtualCaretOffset);
+        if (shouldSkip(virtualDoc, virtualPos) || isCommentBlock(virtualDoc, virtualPos)) return;
+
+        const braceCtx = analyzeCursorBraceContext(virtualDoc, virtualPos);
+        const scopePlan = planCompletionScope({
+          document: virtualDoc,
+          position: virtualPos,
+          braceCtx,
+          isComment: false,
+          mode: multiLineMode,
+          multiLine: effMultiLine,
+          userMaxTokens: liveCfg.get("maxTokens"),
+        });
+        const { prompt, suffix } = buildFIM(virtualDoc, virtualPos);
+        const cKey = cacheKey(prompt, suffix, model, multiLineTag, apiBase);
+        if (cacheGet(cKey)) return;
+        if (InFlightCompletionCoalescer.hasCompatibleInFlight(coalesceModel, docUri, plan.line, plan.linePrefix, plan.suffixHead)) {
+          return;
+        }
+
+        const slotToken = createInternalCancelToken();
+        slot = InFlightCompletionCoalescer.register(
+          coalesceModel,
+          docUri,
+          plan.line,
+          plan.linePrefix,
+          plan.suffixHead,
+          () => slotToken.cancel()
+        );
+        const result = await evaluateFIM(prompt, suffix, slotToken, document.languageId, braceCtx, {
+          supersedePrevious: false,
+          scopePlan,
+        });
+        const finalSpec =
+          result && !slotToken.isCancellationRequested
+            ? formatCompletionText(
+                result,
+                virtualDoc,
+                virtualPos,
+                braceCtx,
+                scopePlan,
+                effMultiLine,
+                multiLineMode
+              )
+            : "";
+        if (finalSpec && !slotToken.isCancellationRequested) {
+          cacheSet(cKey, finalSpec, {
+            uri: docUri,
+            line: plan.line,
+            linePrefix: plan.linePrefix,
+            suffixHead: plan.suffixHead,
+            model,
+            multiLineTag,
+            apiBase,
+          });
+          statBump("tokensUsed", Math.ceil(finalSpec.length / 4));
+          slot.complete(finalSpec);
+        } else {
+          slot.complete(null);
+        }
+      } catch {
+        if (slot) slot.complete(null);
+      }
+    }, 0);
+    if (timer && typeof timer.unref === "function") timer.unref();
+    state.speculativePrefetchTimer = timer;
+  } catch {}
+}
 
 /** Re-indents comment-to-code output on a blank line when cursor sits left of preceding comment indent. */
 function alignCommentBlockToPrecedingIndent(final, document, position, curLineText, beforeOnLine) {
@@ -121,6 +618,10 @@ function watchAcceptance(context) {
       try {
         if (!e || !e.document || !e.contentChanges || e.contentChanges.length === 0) return;
         if (!isEditableCodeDocument(e.document)) return;
+        const uri = e.document.uri.toString();
+        if (!state.activeTransformEditors || !state.activeTransformEditors.has(uri)) {
+          state.lastDocChange = { uri, ts: Date.now() };
+        }
         trackEdit(e.document, e.contentChanges);
       } catch {}
     })
@@ -149,6 +650,13 @@ function watchAcceptance(context) {
           endRequest("accepted");
           dbg("state CLEAR ≡ Tab full-accept (watchAcceptance)");
           state.lastSuggestion = null;
+          if (change.range && change.range.start && typeof e.document.offsetAt === "function" && typeof e.document.getText === "function") {
+            try {
+              const startOff = e.document.offsetAt(change.range.start);
+              const caretAfter = Math.min(e.document.getText().length, startOff + change.text.length);
+              scheduleSpeculativePrefetch(e.document, caretAfter, change.text);
+            } catch {}
+          }
           return;
         }
       }
@@ -171,7 +679,7 @@ function computeAdaptiveDebounce(document, position, cfg = config()) {
   if (gap >= 0 && gap < 55) return Math.min(base + 70, 300);
 
   const beforeOnLine = safeLineAt(document, position.line).text.slice(0, position.character);
-  if (/^.*[{(:;.,>]\s*$/.test(beforeOnLine)) {
+  if (/^.*[{(:;.,>=]\s*$/.test(beforeOnLine)) {
     return Math.max(70, Math.round(base * 0.45));
   }
   if (beforeOnLine.trim() === "" && position.line > 0) {
@@ -368,6 +876,100 @@ class DeepSeekCompletionProvider {
       return [];
     }
 
+    const model = cfg.get("model");
+    const apiBase = String(cfg.get("apiBase") || "");
+    const { multiLine: effMultiLine, multiLineMode } = resolveEffectiveMultiLine(cfg);
+    const multiLineTag = effMultiLine ? multiLineMode : "never";
+    const coalesceModel = `${model}|${apiBase}|${multiLineTag}`;
+    const curLinePre = safeLineAt(document, position.line).text;
+    const linePrefixPre = curLinePre.slice(0, position.character);
+    const curOffsetPre = document.offsetAt(position);
+    const maxSufCfg = cfg.get("maxSuffixChars");
+    const sufSliceLen =
+      typeof maxSufCfg === "number" && Number.isFinite(maxSufCfg) && maxSufCfg >= 0
+        ? Math.min(200, maxSufCfg)
+        : 200;
+    const suffixHeadPre = document.getText().slice(curOffsetPre, curOffsetPre + sufSliceLen);
+    const isCommentPre = isCommentBlock(document, position);
+    const braceCtxPre = analyzeCursorBraceContext(document, position);
+    const scopePlanPre = planCompletionScope({
+      document,
+      position,
+      braceCtx: braceCtxPre,
+      isComment: isCommentPre,
+      mode: multiLineMode,
+      multiLine: effMultiLine,
+      userMaxTokens: cfg.get("maxTokens"),
+    });
+    const effectiveMultiLine = scopePlanPre ? Boolean(scopePlanPre.multiLine) : effMultiLine;
+
+    // Fast-cache hit BEFORE debounce / coalescer / HTTP
+    if (
+      !isCommentPre &&
+      hasCompatibleFastPartition(model, docUri, position.line, linePrefixPre, suffixHeadPre, multiLineTag, apiBase)
+    ) {
+      const fastHit = cacheGetFastHit(model, docUri, position.line, linePrefixPre, suffixHeadPre);
+      if (fastHit && fastHit.text) {
+        const finalFast = formatCompletionText(
+          fastHit.text,
+          document,
+          position,
+          braceCtxPre,
+          scopePlanPre,
+          effectiveMultiLine,
+          multiLineMode
+        );
+        if (finalFast) {
+          if (this._debounceTimer) { clearTimeout(this._debounceTimer); this._debounceTimer = null; }
+          if (this._pendingResolve) { endRequest("ignored"); this._pendingResolve([]); this._pendingResolve = null; }
+          return [buildAndRecordItem(finalFast, document, position, cfg, "fastCache")];
+        }
+      }
+    }
+
+    // Coalesce compatible rapid typing onto an active in-flight stream before debounce
+    if (
+      !isCommentPre &&
+      InFlightCompletionCoalescer.hasCompatibleInFlight(
+        coalesceModel,
+        docUri,
+        position.line,
+        linePrefixPre,
+        suffixHeadPre
+      )
+    ) {
+      if (this._debounceTimer) { clearTimeout(this._debounceTimer); this._debounceTimer = null; }
+      if (this._pendingResolve) { endRequest("ignored"); this._pendingResolve([]); this._pendingResolve = null; }
+      const adoptedPre = InFlightCompletionCoalescer.tryAdopt(
+        coalesceModel,
+        docUri,
+        position.line,
+        linePrefixPre,
+        suffixHeadPre
+      );
+      if (adoptedPre) {
+        const adoptedRaw = await this._awaitAdoptedSlot(adoptedPre, token);
+        if (token.isCancellationRequested) return [];
+        if (typeof adoptedRaw === "string" && adoptedRaw.startsWith(adoptedPre.extraTyped)) {
+          const rem = adoptedRaw.slice(adoptedPre.extraTyped.length);
+          if (rem.trim()) {
+            const finalAd = formatCompletionText(
+              rem,
+              document,
+              position,
+              braceCtxPre,
+              scopePlanPre,
+              effectiveMultiLine,
+              multiLineMode
+            );
+            if (finalAd) return [buildAndRecordItem(finalAd, document, position, cfg, "coalesce")];
+          }
+          return [];
+        }
+        if (adoptedRaw === null) return [];
+      }
+    }
+
     if (this._debounceTimer) clearTimeout(this._debounceTimer);
     if (this._pendingResolve) {
       endRequest("ignored");
@@ -377,13 +979,19 @@ class DeepSeekCompletionProvider {
     }
 
     return new Promise((resolve) => {
-      this._pendingResolve = resolve;
+      let settled = false;
+      const safeResolve = (items) => {
+        if (settled) return;
+        settled = true;
+        resolve(items);
+      };
+      this._pendingResolve = safeResolve;
       token.onCancellationRequested(() => {
-        if (this._pendingResolve === resolve) {
+        if (this._pendingResolve === safeResolve) {
           clearTimeout(this._debounceTimer);
           this._debounceTimer = null;
           this._pendingResolve = null;
-          resolve([]);
+          safeResolve([]);
         }
       });
       const debounceDelay = computeAdaptiveDebounce(document, position, cfg);
@@ -391,22 +999,29 @@ class DeepSeekCompletionProvider {
         this._debounceTimer = null;
         this._pendingResolve = null;
         if (token.isCancellationRequested) {
-          resolve([]);
+          safeResolve([]);
           return;
         }
 
-        const { prompt, suffix } = buildFIM(document, position);
-        const braceCtx = analyzeCursorBraceContext(document, position);
+        const braceCtx = braceCtxPre;
+        const scopePlan = scopePlanPre;
 
         // Comment-to-code mode: cursor follows a comment → use chat API
-        if (isCommentBlock(document, position)) {
+        if (isCommentPre) {
           dbg("comment-to-code mode → using chat API");
+          InFlightCompletionCoalescer.clear();
+          const stopCommentLoad = startDelayedLoadingStatus(STATUS_LOADING_DELAY_MS);
           try {
             const result = await requestCommentToCode(document, position, token, braceCtx);
-            if (token.isCancellationRequested || !result) { resolve([]); return; }
+            if (token.isCancellationRequested || !result) {
+              stopCommentLoad();
+              safeResolve([]);
+              return;
+            }
+            stopCommentLoad({ refreshTooltip: true });
             const cleaned = cleanCompletion(result, true);
-            let final = postProcessCompletion(cleaned, document, position, braceCtx);
-            if (!final) { resolve([]); return; }
+            let final = postProcessCompletion(cleaned, document, position, braceCtx, { scopePlan });
+            if (!final) { safeResolve([]); return; }
             const curLineText = safeLineAt(document, position.line).text;
             const beforeOnLine = curLineText.slice(0, position.character);
             if (beforeOnLine.trim().length > 0 && !final.startsWith("\n")) {
@@ -435,109 +1050,205 @@ class DeepSeekCompletionProvider {
             setGhostAnchor(document, final, position);
 
             const item = makeCorrectionAwareItem(final, document, position);
-            resolve([item]);
+            safeResolve([item]);
             return;
           } catch (err) {
-            if (token && token.isCancellationRequested) { resolve([]); return; }
+            stopCommentLoad();
+            if (token && token.isCancellationRequested) { safeResolve([]); return; }
             dbg(`comment-to-code failed: ${err.message}, falling back to FIM`);
           }
         }
-        if (token && token.isCancellationRequested) { resolve([]); return; }
-        const model = cfg.get("model");
-        const apiBase = String(cfg.get("apiBase") || "");
-        const { multiLine: effMultiLine, multiLineMode } = resolveEffectiveMultiLine(cfg);
-        const multiLineTag = effMultiLine ? multiLineMode : "never";
+        if (token && token.isCancellationRequested) { safeResolve([]); return; }
+
+        const { prompt, suffix } = buildFIM(document, position);
         const cKey = cacheKey(prompt, suffix, model, multiLineTag, apiBase);
         const curLine = safeLineAt(document, position.line).text;
         const linePrefix = curLine.slice(0, position.character);
         const suffixHead = suffix.slice(0, 200);
 
-        // Cache hit (exact or prefix-sliding) → instant
-        const cached = cacheGet(cKey) || cacheGetSliding({
-          model,
-          uri: docUri,
-          line: position.line,
-          linePrefix,
-          suffixHead,
-          multiLineTag,
-          apiBase,
-        });
-        if (cached) {
-          const cleaned = cleanCompletion(cached, effMultiLine);
-          const final = postProcessCompletion(cleaned, document, position, braceCtx);
-          if (final) {
-            startRequest(final, document, position);
-            const itext = final.length > 30 ? final.slice(0, 30) + "…" : final;
-            dbg(`state SET (cache) → ${final.length}c @${position.line}:${position.character} [${itext}]`);
-            state.lastSuggestion = {
-              text: final,
-              uri: document.uri.toString(),
-              line: position.line,
-              character: position.character,
-            };
-            rememberSuggestion(state.lastSuggestion);
-            setGhostAnchor(document, final, position);
-            resolve([makeCorrectionAwareItem(final, document, position)]);
-            return;
-          }
-        }
-
-        showStatus("DS…", "$(sync~spin)");
-
-        try {
-          const result = await evaluateFIM(prompt, suffix, token, document.languageId, braceCtx);
-          if (token.isCancellationRequested || !result) {
-            updateStatusBarModel();
-            resolve([]);
-            return;
-          }
-
-          cacheSet(cKey, result, {
+        // Cache hit (fast, exact, or prefix-sliding) → instant
+        const fastAfterDeb =
+          hasCompatibleFastPartition(model, docUri, position.line, linePrefix, suffixHead, multiLineTag, apiBase)
+            ? cacheGetFastHit(model, docUri, position.line, linePrefix, suffixHead)
+            : null;
+        const cached =
+          (fastAfterDeb && fastAfterDeb.text) ||
+          cacheGet(cKey) ||
+          cacheGetSliding({
+            model,
             uri: docUri,
             line: position.line,
             linePrefix,
             suffixHead,
-            model,
             multiLineTag,
             apiBase,
           });
-          statBump("tokensUsed", Math.ceil(result.length / 4));
+        if (cached) {
+          const final = formatCompletionText(
+            cached,
+            document,
+            position,
+            braceCtx,
+            scopePlan,
+            effectiveMultiLine,
+            multiLineMode
+          );
+          if (final) {
+            safeResolve([buildAndRecordItem(final, document, position, cfg, "cache")]);
+            return;
+          }
+        }
 
-          const cleaned = cleanCompletion(result, effMultiLine);
-          const final = postProcessCompletion(cleaned, document, position, braceCtx);
-          updateStatusBarModel();
-          if (!final) {
-            resolve([]);
+        // Check coalescer again in case a compatible request started during debounce
+        const adoptedPost = InFlightCompletionCoalescer.tryAdopt(
+          coalesceModel,
+          docUri,
+          position.line,
+          linePrefix,
+          suffixHead
+        );
+        if (adoptedPost) {
+          const adoptedRaw = await this._awaitAdoptedSlot(adoptedPost, token);
+          if (token.isCancellationRequested) { safeResolve([]); return; }
+          if (typeof adoptedRaw === "string" && adoptedRaw.startsWith(adoptedPost.extraTyped)) {
+            const rem = adoptedRaw.slice(adoptedPost.extraTyped.length);
+            if (rem.trim()) {
+              const finalAd = formatCompletionText(
+                rem,
+                document,
+                position,
+                braceCtx,
+                scopePlan,
+                effectiveMultiLine,
+                multiLineMode
+              );
+              if (finalAd) {
+                safeResolve([buildAndRecordItem(finalAd, document, position, cfg, "coalesce")]);
+                return;
+              }
+            }
+            safeResolve([]);
+            return;
+          }
+          if (adoptedRaw === null) { safeResolve([]); return; }
+        }
+
+        const slotToken = createInternalCancelToken();
+        const slot = InFlightCompletionCoalescer.register(
+          coalesceModel,
+          docUri,
+          position.line,
+          linePrefix,
+          suffixHead,
+          () => slotToken.cancel()
+        );
+        const stopLoading = startDelayedLoadingStatus(STATUS_LOADING_DELAY_MS);
+        let callerCancelled = false;
+        const onCancel = () => {
+          if (callerCancelled) return;
+          callerCancelled = true;
+          stopLoading();
+          const recentEdit =
+            state.lastDocChange &&
+            state.lastDocChange.uri === docUri &&
+            Date.now() - state.lastDocChange.ts <= 500;
+          InFlightCompletionCoalescer.detachWithGrace(slot, recentEdit ? 350 : 0);
+          safeResolve([]);
+        };
+        if (token.isCancellationRequested) {
+          onCancel();
+          return;
+        }
+        token.onCancellationRequested(onCancel);
+
+        try {
+          const result = await evaluateFIM(prompt, suffix, slotToken, document.languageId, braceCtx, {
+            supersedePrevious: false,
+            scopePlan,
+          });
+          const samePrefixAtCaret =
+            safeLineAt(document, position.line).text.slice(0, position.character) === linePrefix;
+          const finalPre =
+            result && !slotToken.isCancellationRequested
+              ? samePrefixAtCaret
+                ? formatCompletionText(
+                    result,
+                    document,
+                    position,
+                    braceCtx,
+                    scopePlan,
+                    effectiveMultiLine,
+                    multiLineMode
+                  )
+                : cleanCompletion(result, effectiveMultiLine)
+              : "";
+          if (finalPre && !slotToken.isCancellationRequested) {
+            cacheSet(cKey, finalPre, {
+              uri: docUri,
+              line: position.line,
+              linePrefix,
+              suffixHead,
+              model,
+              multiLineTag,
+              apiBase,
+            });
+            statBump("tokensUsed", Math.ceil(finalPre.length / 4));
+            slot.complete(finalPre);
+          } else {
+            slot.complete(null);
+          }
+
+          if (callerCancelled || token.isCancellationRequested || !finalPre) {
+            stopLoading({ refreshTooltip: Boolean(finalPre && !callerCancelled && !token.isCancellationRequested) });
+            safeResolve([]);
             return;
           }
 
-          startRequest(final, document, position);
-          const itext = final.length > 30 ? final.slice(0, 30) + "…" : final;
-          dbg(`state SET (API) → ${final.length}c @${position.line}:${position.character} [${itext}]`);
-          state.lastSuggestion = {
-            text: final,
-            uri: document.uri.toString(),
-            line: position.line,
-            character: position.character,
-          };
-          rememberSuggestion(state.lastSuggestion);
-          setGhostAnchor(document, final, position);
-
-          const item = makeCorrectionAwareItem(final, document, position);
-          if (cfg.get("replacePartialWord")) {
-            const wordRange = document.getWordRangeAtPosition(position);
-            if (wordRange) item.range = wordRange;
-          }
-          resolve([item]);
+          stopLoading({ refreshTooltip: true });
+          safeResolve([buildAndRecordItem(finalPre, document, position, cfg, "API")]);
         } catch (err) {
-          updateStatusBarModel();
+          slot.complete(null);
+          if (callerCancelled || token.isCancellationRequested || slotToken.isCancellationRequested) {
+            stopLoading();
+            safeResolve([]);
+            return;
+          }
+          stopLoading({ refreshTooltip: false });
           if (err.message !== "canceled") {
             console.error("[DS Autocomplete]", err.message, err.stack?.slice(0, 300));
             flashError(`DS: ${String(err.message).slice(0, 40)}`);
+          } else {
+            updateStatusBarModel();
           }
-          resolve([]);
+          safeResolve([]);
         }
       }, debounceDelay);
+    });
+  }
+
+  _awaitAdoptedSlot(adopted, token) {
+    if (!adopted) return Promise.resolve(null);
+    if (token && token.isCancellationRequested) {
+      adopted.cancelAdopt();
+      return Promise.resolve(null);
+    }
+    const stopLoading = startDelayedLoadingStatus(STATUS_LOADING_DELAY_MS);
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (val, refreshTooltip) => {
+        if (done) return;
+        done = true;
+        adopted.cancelAdopt();
+        stopLoading({ refreshTooltip });
+        resolve(val);
+      };
+      if (token && typeof token.onCancellationRequested === "function") {
+        token.onCancellationRequested(() => finish(null, false));
+      }
+      Promise.resolve(adopted.promise).then(
+        (res) => finish(res, Boolean(res)),
+        () => finish(null, false)
+      );
     });
   }
 }
@@ -594,6 +1305,7 @@ async function applyPartialAccept(splitFn) {
 }
 
 function registerCompletionFeature(context, selectors) {
+  state.lastDocChange = null;
   const provider = new DeepSeekCompletionProvider();
   let providerDisposables = [];
   const registerProviders = (sels) => {
@@ -627,11 +1339,30 @@ function registerCompletionFeature(context, selectors) {
 
   context.subscriptions.push(
     vscode.commands.registerCommand("dsAutocomplete.onAccept", async () => {
+      const acceptedSug = state.lastSuggestion;
       endRequest("accepted");
       state.lastSuggestion = null;
       state.ghostAnchor = null;
       state.pendingNextEdit = null;
       dbg("ghost accepted (Tab via command callback — Tabby pattern)");
+
+      if (acceptedSug && acceptedSug.text) {
+        const activeEd = vscode.window && vscode.window.activeTextEditor;
+        if (
+          activeEd &&
+          activeEd.document &&
+          activeEd.document.uri &&
+          activeEd.document.uri.toString() === acceptedSug.uri &&
+          activeEd.selection &&
+          activeEd.selection.active &&
+          typeof activeEd.document.offsetAt === "function"
+        ) {
+          try {
+            const caretOff = activeEd.document.offsetAt(activeEd.selection.active);
+            scheduleSpeculativePrefetch(activeEd.document, caretOff, acceptedSug.text);
+          } catch {}
+        }
+      }
 
       if (config().get("chainedTab")) {
         if (state.chainedTabTimer) clearTimeout(state.chainedTabTimer);
@@ -736,6 +1467,7 @@ function registerCompletionFeature(context, selectors) {
 }
 
 module.exports = {
+  planSpeculativePrefetch,
   setGhostAnchor,
   checkGhostAccepted,
   watchAcceptance,

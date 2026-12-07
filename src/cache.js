@@ -1,20 +1,39 @@
 "use strict";
 
+const crypto = require("crypto");
 const { state } = require("./state");
 const { statBump } = require("./stats");
 
 // ══════════════════════════════════════════════════════════════════════
 // 补全缓存 — 相同上下文 5 分钟内秒回，key = 模型+prefix尾+suffix头
-// 建议历史 — widget/IME/竞态清掉状态时的恢复缓冲
+// 快速行索引缓存 (30s TTL) + 飞行中同位置请求合并器 + 建议历史恢复缓冲
 // ══════════════════════════════════════════════════════════════════════
 
 const CACHE_MAX = 120;
 const CACHE_TTL = 5 * 60 * 1000;
+const FAST_CACHE_TTL = 30 * 1000;
+const MAX_COALESCE_TYPED_CHARS = 24;
+const DEFAULT_COALESCE_GRACE_MS = 350;
 
 function hashStr(s) {
-  let h = 5381;
-  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
-  return h.toString(36);
+  return crypto
+    .createHash("sha256")
+    .update(String(s || ""), "utf8")
+    .digest("hex")
+    .slice(0, 24);
+}
+
+function makeFastBucketKey(model, uri, line) {
+  return String(model || "") + "|" + String(uri || "") + "|" + String(line);
+}
+
+function removeEntryFromFastIndex(key, entry) {
+  if (!entry || entry.uri === undefined || typeof entry.line !== "number") return;
+  const bKey = makeFastBucketKey(entry.model, entry.uri, entry.line);
+  const bucket = state.cacheFastIndex.get(bKey);
+  if (!bucket) return;
+  bucket.delete(key);
+  if (bucket.size === 0) state.cacheFastIndex.delete(bKey);
 }
 
 function cacheKey(prefix, suffix, model, multiLineTag = "", apiBase = "") {
@@ -31,6 +50,7 @@ function cacheGet(key) {
   if (!hit) return null;
   if (Date.now() - hit.time > CACHE_TTL) {
     state.cache.delete(key);
+    removeEntryFromFastIndex(key, hit);
     return null;
   }
   // LRU 访问更新
@@ -42,6 +62,14 @@ function cacheGet(key) {
 
 function cacheSet(key, text, meta = null) {
   if (!text) return;
+  if (state.cache.size === 0 && state.cacheFastIndex.size > 0) {
+    state.cacheFastIndex.clear();
+  }
+  const existing = state.cache.get(key);
+  if (existing) {
+    removeEntryFromFastIndex(key, existing);
+    state.cache.delete(key);
+  }
   const entry = { text, time: Date.now() };
   if (meta && typeof meta === "object") {
     if (meta.uri !== undefined) entry.uri = meta.uri;
@@ -52,12 +80,118 @@ function cacheSet(key, text, meta = null) {
     if (meta.multiLineTag !== undefined) entry.multiLineTag = meta.multiLineTag;
     if (meta.apiBase !== undefined) entry.apiBase = meta.apiBase;
   }
-  state.cache.delete(key);
   state.cache.set(key, entry);
+  if (entry.uri !== undefined && typeof entry.line === "number") {
+    const bKey = makeFastBucketKey(entry.model, entry.uri, entry.line);
+    let bucket = state.cacheFastIndex.get(bKey);
+    if (!bucket) {
+      bucket = new Map();
+      state.cacheFastIndex.set(bKey, bucket);
+    } else {
+      bucket.delete(key);
+      // Refresh bucket recency in LRU order
+      state.cacheFastIndex.delete(bKey);
+      state.cacheFastIndex.set(bKey, bucket);
+    }
+    bucket.set(key, entry);
+    if (state.cacheFastIndex.size > CACHE_MAX) {
+      const oldestBucketKey = state.cacheFastIndex.keys().next().value;
+      if (oldestBucketKey !== undefined) state.cacheFastIndex.delete(oldestBucketKey);
+    }
+  }
   if (state.cache.size > CACHE_MAX) {
     const oldest = state.cache.keys().next().value;
+    const oldestEntry = state.cache.get(oldest);
     state.cache.delete(oldest);
+    removeEntryFromFastIndex(oldest, oldestEntry);
   }
+}
+
+function matchFastEntry(entry, linePrefix, suffixHead, model, uri, line) {
+  if (typeof entry.linePrefix !== "string") return null;
+  if (entry.model !== model || entry.uri !== uri || entry.line !== line || entry.suffixHead !== suffixHead) {
+    return null;
+  }
+  if (entry.linePrefix === linePrefix) {
+    if (entry.text && entry.text.trim().length > 0) {
+      return { text: entry.text, isExactLine: true };
+    }
+    return null;
+  }
+  if (linePrefix.length <= entry.linePrefix.length || !linePrefix.startsWith(entry.linePrefix)) {
+    return null;
+  }
+  const typedExtra = linePrefix.slice(entry.linePrefix.length);
+  if (typedExtra.length < 1 || typedExtra.length > 40) return null;
+  if (!entry.text.startsWith(typedExtra)) return null;
+  const remainder = entry.text.slice(typedExtra.length);
+  if (remainder.trim().length === 0) return null;
+  return { text: remainder, isExactLine: false };
+}
+
+/**
+ * Line-indexed fast cache lookup with 30s TTL supporting both exact line-prefix
+ * hits and 1..40 char prefix-sliding remainders without scanning full cache.
+ */
+function cacheGetFastHit(modelOrQuery, uriArg, lineArg, linePrefixArg, suffixHeadArg) {
+  if (state.cache.size === 0) {
+    if (state.cacheFastIndex.size > 0) state.cacheFastIndex.clear();
+    return null;
+  }
+  let model = modelOrQuery;
+  let uri = uriArg;
+  let line = lineArg;
+  let linePrefix = linePrefixArg;
+  let suffixHead = suffixHeadArg;
+  if (modelOrQuery && typeof modelOrQuery === "object") {
+    ({ model, uri, line, linePrefix, suffixHead } = modelOrQuery);
+  }
+  if (typeof linePrefix !== "string" || typeof line !== "number") return null;
+
+  const now = Date.now();
+  const bKey = makeFastBucketKey(model, uri, line);
+  const bucket = state.cacheFastIndex.get(bKey);
+  if (bucket && bucket.size > 0) {
+    const entries = Array.from(bucket.entries());
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const [key, entry] = entries[i];
+      if (!entry || state.cache.get(key) !== entry) {
+        bucket.delete(key);
+        continue;
+      }
+      if (now - entry.time > FAST_CACHE_TTL) {
+        bucket.delete(key);
+        if (now - entry.time > CACHE_TTL) state.cache.delete(key);
+        continue;
+      }
+      const matched = matchFastEntry(entry, linePrefix, suffixHead, model, uri, line);
+      if (!matched) continue;
+      bucket.delete(key);
+      bucket.set(key, entry);
+      state.cache.delete(key);
+      state.cache.set(key, entry);
+      statBump("cacheHits");
+      return matched;
+    }
+    if (bucket.size === 0) state.cacheFastIndex.delete(bKey);
+    return null;
+  }
+
+  // Fallback only when cache was populated externally bypassing cacheSet
+  if (state.cacheFastIndex.size === 0 && state.cache.size > 0) {
+    const entries = Array.from(state.cache.entries());
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const [key, entry] = entries[i];
+      if (!entry || now - entry.time > FAST_CACHE_TTL) continue;
+      const matched = matchFastEntry(entry, linePrefix, suffixHead, model, uri, line);
+      if (!matched) continue;
+      state.cache.delete(key);
+      state.cache.set(key, entry);
+      statBump("cacheHits");
+      return matched;
+    }
+  }
+  return null;
 }
 
 /**
@@ -74,6 +208,7 @@ function cacheGetSliding(query) {
     if (!entry) continue;
     if (now - entry.time > CACHE_TTL) {
       state.cache.delete(key);
+      removeEntryFromFastIndex(key, entry);
       continue;
     }
     if (typeof entry.linePrefix !== "string") continue;
@@ -133,14 +268,216 @@ function recoverSuggestion(uri, pos) {
   return null;
 }
 
+let _nextCoalescerId = 0;
+
+function unpackCoalesceArgs(modelOrOpts, uri, line, linePrefix, suffixHead, cancelFn) {
+  if (modelOrOpts && typeof modelOrOpts === "object") {
+    return {
+      model: String(modelOrOpts.model || ""),
+      uri: String(modelOrOpts.uri || ""),
+      line: Number(modelOrOpts.line),
+      linePrefix: typeof modelOrOpts.linePrefix === "string" ? modelOrOpts.linePrefix : "",
+      suffixHead: String(modelOrOpts.suffixHead || ""),
+      cancelFn: typeof modelOrOpts.cancelFn === "function" ? modelOrOpts.cancelFn : () => {},
+    };
+  }
+  return {
+    model: String(modelOrOpts || ""),
+    uri: String(uri || ""),
+    line: Number(line),
+    linePrefix: typeof linePrefix === "string" ? linePrefix : "",
+    suffixHead: String(suffixHead || ""),
+    cancelFn: typeof cancelFn === "function" ? cancelFn : () => {},
+  };
+}
+
+function isSlotCompatible(slot, q) {
+  if (!slot || slot.completed) return false;
+  if (
+    slot.model !== q.model ||
+    slot.uri !== q.uri ||
+    slot.line !== q.line ||
+    slot.suffixHead !== q.suffixHead
+  ) {
+    return false;
+  }
+  if (!q.linePrefix.startsWith(slot.linePrefix)) return false;
+  const typedLen = q.linePrefix.length - slot.linePrefix.length;
+  return typedLen >= 0 && typedLen <= MAX_COALESCE_TYPED_CHARS;
+}
+
+function terminateCoalescerSlot(slot) {
+  if (!slot) return;
+  slot.graceToken++;
+  if (slot.graceTimer) {
+    clearTimeout(slot.graceTimer);
+    slot.graceTimer = null;
+  }
+  if (state.coalescerSlot && state.coalescerSlot.id === slot.id) {
+    state.coalescerSlot = null;
+  }
+  if (slot.completed) return;
+  slot.completed = true;
+  if (typeof slot._resolve === "function") {
+    slot._resolve(null);
+  }
+  try {
+    slot.cancelFn();
+  } catch {}
+}
+
+/**
+ * Coalesces compatible rapid-keystroke autocomplete requests onto a single
+ * in-flight HTTP stream with a short orphan grace period before cancellation.
+ */
+class InFlightCompletionCoalescer {
+  register(model, uri, line, linePrefix, suffixHead, cancelFn) {
+    const q = unpackCoalesceArgs(model, uri, line, linePrefix, suffixHead, cancelFn);
+    if (state.coalescerSlot) {
+      terminateCoalescerSlot(state.coalescerSlot);
+    }
+    let resolveFn = null;
+    const promise = new Promise((resolve) => {
+      resolveFn = resolve;
+    });
+    const slot = {
+      id: ++_nextCoalescerId,
+      model: q.model,
+      uri: q.uri,
+      line: q.line,
+      linePrefix: q.linePrefix,
+      suffixHead: q.suffixHead,
+      cancelFn: q.cancelFn,
+      waiters: 0,
+      callerCancelled: false,
+      completed: false,
+      graceTimer: null,
+      graceToken: 0,
+      promise,
+      _resolve: resolveFn,
+      complete(result) {
+        if (slot.completed) return false;
+        slot.completed = true;
+        slot.graceToken++;
+        if (slot.graceTimer) {
+          clearTimeout(slot.graceTimer);
+          slot.graceTimer = null;
+        }
+        if (state.coalescerSlot && state.coalescerSlot.id === slot.id) {
+          state.coalescerSlot = null;
+        }
+        slot._resolve(result === undefined ? null : result);
+        return true;
+      },
+      markCallerCancelled(graceMs = DEFAULT_COALESCE_GRACE_MS) {
+        coalescerInstance.detachWithGrace(slot, graceMs);
+      },
+      dispose() {
+        terminateCoalescerSlot(slot);
+      },
+    };
+    state.coalescerSlot = slot;
+    return slot;
+  }
+
+  hasCompatibleInFlight(model, uri, line, linePrefix, suffixHead) {
+    const q = unpackCoalesceArgs(model, uri, line, linePrefix, suffixHead);
+    return isSlotCompatible(state.coalescerSlot, q);
+  }
+
+  tryAdopt(model, uri, line, linePrefix, suffixHead) {
+    const q = unpackCoalesceArgs(model, uri, line, linePrefix, suffixHead);
+    const slot = state.coalescerSlot;
+    if (!isSlotCompatible(slot, q)) return null;
+
+    slot.graceToken++;
+    if (slot.graceTimer) {
+      clearTimeout(slot.graceTimer);
+      slot.graceTimer = null;
+    }
+    slot.waiters++;
+    const extraTyped = q.linePrefix.slice(slot.linePrefix.length);
+    const graceMs = DEFAULT_COALESCE_GRACE_MS;
+    let detached = false;
+    const cancelAdopt = () => {
+      if (detached) return;
+      detached = true;
+      if (slot.waiters > 0) slot.waiters--;
+      if (!slot.completed && slot.callerCancelled && slot.waiters === 0) {
+        this.detachWithGrace(slot, graceMs);
+      }
+    };
+    return {
+      promise: slot.promise,
+      cancelAdopt,
+      extraTyped,
+    };
+  }
+
+  detachWithGrace(slotArg, graceMs = DEFAULT_COALESCE_GRACE_MS) {
+    const slot = slotArg || state.coalescerSlot;
+    if (!slot || slot.completed) return;
+    slot.callerCancelled = true;
+    if (slot.waiters > 0) return;
+
+    const ms = typeof graceMs === "number" && graceMs >= 0 ? graceMs : DEFAULT_COALESCE_GRACE_MS;
+    if (ms <= 0) {
+      terminateCoalescerSlot(slot);
+      return;
+    }
+
+    slot.graceToken++;
+    const token = slot.graceToken;
+    if (slot.graceTimer) {
+      clearTimeout(slot.graceTimer);
+      slot.graceTimer = null;
+    }
+    const timer = setTimeout(() => {
+      if (
+        !slot.completed &&
+        slot.callerCancelled &&
+        slot.waiters === 0 &&
+        slot.graceToken === token
+      ) {
+        terminateCoalescerSlot(slot);
+      }
+    }, ms);
+    if (typeof timer.unref === "function") timer.unref();
+    if (!slot.completed) {
+      slot.graceTimer = timer;
+    } else {
+      clearTimeout(timer);
+    }
+  }
+
+  clear() {
+    if (state.coalescerSlot) {
+      terminateCoalescerSlot(state.coalescerSlot);
+    }
+  }
+}
+
+const coalescerInstance = new InFlightCompletionCoalescer();
+InFlightCompletionCoalescer.register = (...a) => coalescerInstance.register(...a);
+InFlightCompletionCoalescer.hasCompatibleInFlight = (...a) => coalescerInstance.hasCompatibleInFlight(...a);
+InFlightCompletionCoalescer.tryAdopt = (...a) => coalescerInstance.tryAdopt(...a);
+InFlightCompletionCoalescer.detachWithGrace = (...a) => coalescerInstance.detachWithGrace(...a);
+InFlightCompletionCoalescer.clear = () => coalescerInstance.clear();
+
 module.exports = {
   CACHE_MAX,
   CACHE_TTL,
+  FAST_CACHE_TTL,
+  MAX_COALESCE_TYPED_CHARS,
+  DEFAULT_COALESCE_GRACE_MS,
   hashStr,
   cacheKey,
   cacheGet,
+  cacheGetFastHit,
   cacheGetSliding,
   cacheSet,
+  InFlightCompletionCoalescer,
+  inFlightCoalescer: coalescerInstance,
   RECENT_MAX,
   HISTORY_TTL,
   rememberSuggestion,

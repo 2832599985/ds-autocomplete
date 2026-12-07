@@ -623,20 +623,24 @@ function test(suite, id, name, fn) {
 // ============================================================================
 const S1 = "1. Modular Architecture & Engineering Gates";
 
-test(S1, "S1-01", "package.json v1.11.0 matches EXTENSION_VERSION and main ./extension.js", () => {
+test(S1, "S1-01", "package.json v1.12.0 matches EXTENSION_VERSION and main ./extension.js", () => {
   const pkg = JSON.parse(fs.readFileSync(PKG_PATH, "utf8"));
-  assert.strictEqual(pkg.version, "1.11.0");
-  assert.strictEqual(constantsMod.EXTENSION_VERSION, "1.11.0");
+  assert.strictEqual(pkg.version, "1.12.0");
+  assert.strictEqual(constantsMod.EXTENSION_VERSION, "1.12.0");
   assert.strictEqual(pkg.main, "./extension.js");
 });
 
-test(S1, "S1-02", "package.json contributes dsAutocomplete.enabled boolean default true and 5 thinking tiers", () => {
+test(S1, "S1-02", "package.json contributes dsAutocomplete.enabled boolean default true, 5 thinking tiers, and v1.12.0 context defaults", () => {
   const pkg = JSON.parse(fs.readFileSync(PKG_PATH, "utf8"));
   const props = pkg.contributes.configuration.properties;
   assert(props["dsAutocomplete.enabled"], "missing dsAutocomplete.enabled");
   assert.strictEqual(props["dsAutocomplete.enabled"].type, "boolean");
   assert.strictEqual(props["dsAutocomplete.enabled"].default, true);
   assert.deepStrictEqual(props["dsAutocomplete.chatThinking"].enum, ["fast", "low", "medium", "high", "max"]);
+  assert.strictEqual(props["dsAutocomplete.multiLineMode"].default, "auto");
+  assert.strictEqual(props["dsAutocomplete.maxPrefixChars"].default, 8000);
+  assert.strictEqual(props["dsAutocomplete.maxSuffixChars"].default, 2500);
+  assert.strictEqual(props["dsAutocomplete.wholeFileMaxChars"].default, 12000);
 });
 
 test(S1, "S1-03", "package.json defines toggleEnabled, fetchModels, and setApiKey plain-text commands", () => {
@@ -667,9 +671,9 @@ test(S1, "S1-05", ".vscodeignore excludes scripts/ & test/ while keeping src/ an
   assert(!lines.some((l) => /^src(?:\/|\*\*?)?$/.test(l) || l === "extension.js"), ".vscodeignore must include src/ & extension.js");
 });
 
-test(S1, "S1-06", "14 src/*.js modules + compact extension.js preserving __internal probe bindings", () => {
+test(S1, "S1-06", "15 src/*.js modules + compact extension.js preserving __internal probe bindings", () => {
   const srcFiles = fs.readdirSync(path.join(ROOT, "src")).filter((f) => f.endsWith(".js")).sort();
-  assert.strictEqual(srcFiles.length, 14, `expected 14 src modules, got ${srcFiles.length}`);
+  assert.strictEqual(srcFiles.length, 15, `expected 15 src modules, got ${srcFiles.length}`);
   const extRaw = fs.readFileSync(path.join(ROOT, "extension.js"), "utf8");
   const extLines = extRaw.split(/\r?\n/).length;
   assert(extLines <= 100, `extension.js too large: ${extLines} lines`);
@@ -680,7 +684,7 @@ test(S1, "S1-06", "14 src/*.js modules + compact extension.js preserving __inter
   }
 });
 
-test(S1, "S1-07", "zero circular dependencies across extension.js + all 14 src/*.js modules", () => {
+test(S1, "S1-07", "zero circular dependencies across extension.js + all 15 src/*.js modules", () => {
   const srcFiles = fs.readdirSync(path.join(ROOT, "src")).filter((f) => f.endsWith(".js")).sort();
   const moduleFiles = ["extension.js", ...srcFiles.map((f) => `src/${f}`)];
   const graph = new Map();
@@ -714,7 +718,7 @@ test(S1, "S1-07", "zero circular dependencies across extension.js + all 14 src/*
   for (const f of moduleFiles) if (!color.get(f)) dfs(f);
 });
 
-test(S1, "S1-08", "all 15 runtime files enforce strict CRLF (bareLF === 0) and pass node --check", () => {
+test(S1, "S1-08", "all 16 runtime files enforce strict CRLF (bareLF === 0) and pass node --check", () => {
   const srcFiles = fs.readdirSync(path.join(ROOT, "src")).filter((f) => f.endsWith(".js")).sort();
   const moduleFiles = ["extension.js", ...srcFiles.map((f) => `src/${f}`)];
   for (const rel of moduleFiles) {
@@ -1358,14 +1362,14 @@ test(S3, "S3-08", "status bar tooltip shows TTFT telemetry after completion and 
   assert(statusBarTooltip.includes(expectedTip), `expected "${expectedTip}" in tooltip: ${statusBarTooltip}`);
 });
 
-test(S3, "S3-09", "showStats displays v1.11.0 and TTFT telemetry without emojis", async () => {
+test(S3, "S3-09", "showStats displays v1.12.0 and TTFT telemetry without emojis", async () => {
   resetHarness();
   statsMod.recordTtft(48);
   statsMod.recordTtft(58);
   await commandHandlers["dsAutocomplete.showStats"]();
   assert(infoMessages.length >= 1);
   const msg = infoMessages[infoMessages.length - 1].msg;
-  assert(msg.includes("v1.11.0"), `expected v1.11.0 in showStats: ${msg}`);
+  assert(msg.includes("v1.12.0"), `expected v1.12.0 in showStats: ${msg}`);
   assert(msg.includes(`首字延迟 ${state.stats.lastTtftMs}ms (均值 ${state.stats.avgTtftMs}ms)`), `missing TTFT in showStats: ${msg}`);
   assert(!UI_EMOJI_RE.test(msg), `emoji in showStats: ${msg}`);
 });
@@ -2276,7 +2280,7 @@ test(S7, "S7-09", "dsAutocomplete.fetchModels updates settings.model via QuickPi
   assert(warningMessages.some((w) => w.msg.includes("未从网关拉取到可用模型")));
 });
 
-test(S7, "S7-10", "switchModel keeps 2 Separators, 5 thinking, 4 models, plus 4 action items dispatching all 4 controls", async () => {
+test(S7, "S7-10", "switchModel keeps 2 Separators, 5 thinking, 4 models, plus 5 action items dispatching all 5 controls", async () => {
   const secrets = makeFakeSecrets("");
   resetHarness({ model: "deepseek-v4-flash", chatThinking: "fast", enabled: true }, { secrets });
   await sleep(10);
@@ -2295,7 +2299,7 @@ test(S7, "S7-10", "switchModel keeps 2 Separators, 5 thinking, 4 models, plus 4 
     assert.strictEqual(seps.length, 2);
     assert.strictEqual(thinks.length, 5);
     assert.strictEqual(models.length, 4);
-    assert.deepStrictEqual(actions.map((a) => a.value), ["__toggleEnabled", "__fetchModels", "__setApiKey", "__showStats"]);
+    assert.deepStrictEqual(actions.map((a) => a.value), ["__toggleEnabled", "__switchMultiLineMode", "__fetchModels", "__setApiKey", "__showStats"]);
     for (const it of items) {
       assert(!UI_EMOJI_RE.test(it.label || "") && !UI_EMOJI_RE.test(it.description || ""));
     }
@@ -2304,6 +2308,16 @@ test(S7, "S7-10", "switchModel keeps 2 Separators, 5 thinking, 4 models, plus 4 
   await commandHandlers["dsAutocomplete.switchModel"]();
   assert.strictEqual(settings.enabled, false);
   assert.strictEqual(statusBarText, "$(circle-slash) DS 已暂停 · Fast");
+
+  // Dispatch __switchMultiLineMode
+  let mlStage = 0;
+  showQuickPickHandler = (items) => {
+    mlStage++;
+    if (mlStage === 1) return items.find((i) => i.value === "__switchMultiLineMode");
+    return items.find((i) => i.value === "never");
+  };
+  await commandHandlers["dsAutocomplete.switchModel"]();
+  assert.strictEqual(settings.multiLineMode, "never");
 
   // Dispatch __fetchModels
   let qpStage = 0;
@@ -2326,7 +2340,7 @@ test(S7, "S7-10", "switchModel keeps 2 Separators, 5 thinking, 4 models, plus 4 
   showQuickPickHandler = (items) => items.find((i) => i.value === "__showStats");
   await commandHandlers["dsAutocomplete.switchModel"]();
   assert.strictEqual(infoMessages.length, infoBefore + 1);
-  assert(infoMessages[infoMessages.length - 1].msg.includes("v1.11.0"));
+  assert(infoMessages[infoMessages.length - 1].msg.includes("v1.12.0"));
 });
 
 // ============================================================================

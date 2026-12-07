@@ -34,8 +34,8 @@ class DsSettingsState : BaseState() {
     var chatThinking by string("fast")
     var chatMaxTokens by property(0)
     var maxPrefixChars by property(8000)
-    var maxSuffixChars by property(4000)
-    var wholeFileMaxChars by property(24000)
+    var maxSuffixChars by property(2500)
+    var wholeFileMaxChars by property(12000)
     var disabledLanguages by string("")
 
     fun effectiveModel(): String =

@@ -35,8 +35,11 @@ const state = {
   stats: createDefaultStats(),
   statsSaveTimer: null,
 
-  // Completion LRU cache, SecretStorage API key cache, and discovered models
-  cache: new Map(), // key -> { text, time }
+  // Completion LRU cache, fast line-indexed cache, SecretStorage API key cache, and discovered models
+  cache: new Map(), // key -> { text, time, ... }
+  cacheFastIndex: new Map(), // lineBucketKey -> Map(entryKey -> entry)
+  coalescerSlot: null, // active in-flight coalescer slot
+  speculativePrefetchTimer: null,
   secretApiKey: "",
   remoteModels: [],
   remoteModelsApiBase: "",
@@ -45,9 +48,13 @@ const state = {
   // Context engine caches & recent edit ring buffer
   importCache: { uri: "", version: -1, imports: "" },
   outlineCache: { uri: "", version: -1, text: "" },
+  neighborSummaryCache: new Map(), // uri -> { version, languageId, text }
   recentEdits: [], // { uri, filename, line, text, ts }
 
-  // Suggestion lifecycle & partial accept
+  // Warm-up, speculative prefetch, and suggestion lifecycle
+  lastWarmUpAt: 0,
+  lastSpeculativeAt: 0,
+  lastPendingSuggestion: null,
   recentSuggestions: [], // [{ text, uri, line, character, ts }]
   lastSuggestion: null, // { text, uri, line, character }
   pendingRemainder: null, // { text, uri }
@@ -75,16 +82,44 @@ const state = {
   refreshSelectionHintIfActive: null,
 };
 
+function clearCoalescerState() {
+  if (state.speculativePrefetchTimer) {
+    clearTimeout(state.speculativePrefetchTimer);
+    state.speculativePrefetchTimer = null;
+  }
+  const slot = state.coalescerSlot;
+  state.coalescerSlot = null;
+  if (slot) {
+    if (typeof slot.dispose === "function") {
+      try { slot.dispose(); } catch {}
+    } else {
+      if (slot.graceTimer) {
+        clearTimeout(slot.graceTimer);
+        slot.graceTimer = null;
+      }
+      if (typeof slot.cancelFn === "function") {
+        try { slot.cancelFn(); } catch {}
+      }
+    }
+  }
+}
+
 function clearCaches() {
   state.cache.clear();
+  state.cacheFastIndex.clear();
+  clearCoalescerState();
   state.importCache = { uri: "", version: -1, imports: "" };
   state.outlineCache = { uri: "", version: -1, text: "" };
+  state.neighborSummaryCache.clear();
   state.recentEdits = [];
   state.recentSuggestions = [];
 }
 
 function resetTransientState() {
   clearCaches();
+  state.lastWarmUpAt = 0;
+  state.lastSpeculativeAt = 0;
+  state.lastPendingSuggestion = null;
   state.lastDbgMsg = "";
   state.lastDbgTime = 0;
   state.debugEnabled = false;

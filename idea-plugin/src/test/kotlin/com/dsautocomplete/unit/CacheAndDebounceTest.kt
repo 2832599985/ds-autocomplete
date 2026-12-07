@@ -1,5 +1,6 @@
 package com.dsautocomplete.unit
 
+import com.dsautocomplete.completion.SpeculativePrefetchPlanner
 import com.dsautocomplete.core.cache.AdaptiveDebounce
 import com.dsautocomplete.core.cache.FastCacheHit
 import com.dsautocomplete.core.cache.InFlightCompletionCoalescer
@@ -635,5 +636,223 @@ class CacheAndDebounceTest {
         } finally {
             fastCoalescer.cancelAll()
         }
+    }
+
+    @Test
+    fun speculativePrefetchPlannerPlansEligibleStatementAndAlignsWithCacheAndCoalescer() {
+        val doc = """
+            public class OrderService {
+                public int calculate(int a, int b) {
+                    int total = a + b;
+                    return total;
+                }
+            }
+        """.trimIndent()
+        val inserted = "int total = a + b;"
+        val caret = doc.indexOf(inserted) + inserted.length
+
+        val plan = SpeculativePrefetchPlanner.planAfterInsertion(
+            documentText = doc,
+            caretOffsetAfterInsert = caret,
+            insertedText = inserted,
+            languageId = "java",
+            indentSize = 4,
+            useTabs = false,
+        )
+        assertNotNull(plan)
+        plan!!
+        assertEquals(3, plan.virtualLine)
+        assertEquals(plan.virtualLine, plan.line)
+        assertEquals("        ", plan.virtualLinePrefix)
+        assertEquals(plan.virtualLinePrefix, plan.linePrefix)
+        assertTrue(plan.virtualSuffixHead.startsWith("\n        return total;"), plan.virtualSuffixHead)
+        assertFalse(plan.alreadyOnNewLine)
+
+        // Round-trip alignment against PrefixSlidingCache after simulated Enter key
+        val cache = PrefixSlidingCache()
+        val modelKey = "deepseek-v4.1-flash|${DsConstants.DEFAULT_FIM_URL}|smart"
+        val uri = "file:///OrderService.java"
+        val cacheKey = cache.cacheKey(plan.virtualPrefixText, plan.virtualSuffixText, modelKey)
+        cache.put(
+            key = cacheKey,
+            text = "return total * 2;",
+            model = modelKey,
+            uri = uri,
+            line = plan.line,
+            linePrefix = plan.linePrefix,
+            suffixHead = plan.suffixHead,
+        )
+
+        val afterEnterDoc = doc.substring(0, caret) + "\n        " + doc.substring(caret)
+        val enterLine = 3
+        val enterLinePrefix = "        "
+        val enterSuffixHead = afterEnterDoc.substring(caret + "\n        ".length).take(200)
+
+        assertEquals(
+            FastCacheHit("return total * 2;", isExactLine = true),
+            cache.getFastHit(modelKey, uri, enterLine, enterLinePrefix, enterSuffixHead),
+        )
+        assertEquals(
+            FastCacheHit("urn total * 2;", isExactLine = false),
+            cache.getFastHit(modelKey, uri, enterLine, "        ret", enterSuffixHead),
+        )
+
+        // Round-trip alignment against InFlightCompletionCoalescer
+        val coalescer = InFlightCompletionCoalescer(orphanGraceMs = 350L)
+        try {
+            val reg = coalescer.register(
+                model = modelKey,
+                uri = uri,
+                line = plan.line,
+                linePrefix = plan.linePrefix,
+                suffixHead = plan.suffixHead,
+                cancelRequest = {},
+            )
+            assertTrue(coalescer.hasCompatibleInFlight(modelKey, uri, enterLine, enterLinePrefix, enterSuffixHead))
+            val adopted = coalescer.tryAdopt(modelKey, uri, enterLine, "        ret", enterSuffixHead)
+            assertNotNull(adopted)
+            assertEquals("ret", adopted!!.typedExtra)
+            reg.complete("return total * 2;")
+            assertEquals("return total * 2;", adopted.future.get(1, TimeUnit.SECONDS))
+        } finally {
+            coalescer.cancelAll()
+        }
+    }
+
+    @Test
+    fun speculativePrefetchPlannerExpandsIndentAfterOpeningBraceAndTabIndents() {
+        val doc = """
+            class Handler {
+                void handle(String order) {
+                    if (order != null) {
+                }
+            }
+        """.trimIndent()
+        val inserted = "if (order != null) {"
+        val caret = doc.indexOf(inserted) + inserted.length
+
+        val spacePlan = SpeculativePrefetchPlanner.planAfterInsertion(
+            documentText = doc,
+            caretOffsetAfterInsert = caret,
+            insertedText = inserted,
+            languageId = "java",
+            indentSize = 4,
+            useTabs = false,
+        )
+        assertNotNull(spacePlan)
+        assertEquals(3, spacePlan!!.virtualLine)
+        assertEquals("            ", spacePlan.virtualLinePrefix)
+        assertTrue(spacePlan.virtualSuffixHead.startsWith("\n    }"), spacePlan.virtualSuffixHead)
+
+        val tabDoc = "class H {\n\tvoid f(String item) {\n\t\tif (item != null) {\n\t}\n}"
+        val tabInserted = "if (item != null) {"
+        val tabCaret = tabDoc.indexOf(tabInserted) + tabInserted.length
+        val tabPlan = SpeculativePrefetchPlanner.planAfterInsertion(
+            documentText = tabDoc,
+            caretOffsetAfterInsert = tabCaret,
+            insertedText = tabInserted,
+            languageId = "java",
+            indentSize = 4,
+            useTabs = true,
+        )
+        assertNotNull(tabPlan)
+        assertEquals(3, tabPlan!!.virtualLine)
+        assertEquals("\t\t\t", tabPlan.virtualLinePrefix)
+
+        // Auto-closed brace pair on same line `{<CARET>}` splits closing brace onto next line
+        val autoBraceDoc = "class H {\n    void f(String item) {\n        if (item != null) {}\n    }\n}"
+        val autoCaret = autoBraceDoc.indexOf("{}") + 1
+        val autoPlan = SpeculativePrefetchPlanner.planAfterInsertion(
+            documentText = autoBraceDoc,
+            caretOffsetAfterInsert = autoCaret,
+            insertedText = "if (item != null) {",
+            languageId = "java",
+            indentSize = 4,
+            useTabs = false,
+        )
+        assertNotNull(autoPlan)
+        assertEquals(3, autoPlan!!.virtualLine)
+        assertEquals("            ", autoPlan.virtualLinePrefix)
+        assertTrue(autoPlan.virtualSuffixHead.startsWith("\n        }"), autoPlan.virtualSuffixHead)
+    }
+
+    @Test
+    fun speculativePrefetchPlannerHandlesMultilineTailsAndSkipsInvalidContexts() {
+        // Multiline ending with \n<indent> stays on current line without bumping line number
+        val tailNewlineDoc = "class A {\n    void m() {\n        int first = computeFirst();\n        \n    }\n}"
+        val tailInserted = "int first = computeFirst();\n        "
+        val tailCaret = tailNewlineDoc.indexOf(tailInserted) + tailInserted.length
+        val tailPlan = SpeculativePrefetchPlanner.planAfterInsertion(
+            documentText = tailNewlineDoc,
+            caretOffsetAfterInsert = tailCaret,
+            insertedText = tailInserted,
+            languageId = "java",
+            indentSize = 4,
+            useTabs = false,
+        )
+        assertNotNull(tailPlan)
+        assertTrue(tailPlan!!.alreadyOnNewLine)
+        assertEquals(3, tailPlan.virtualLine)
+        assertEquals("        ", tailPlan.virtualLinePrefix)
+        assertTrue(tailPlan.virtualSuffixHead.startsWith("\n    }"), tailPlan.virtualSuffixHead)
+
+        // Multiline ending with \n<indent> right after opening brace stays on current indented line
+        val braceTailDoc = "class A {\n    void m(boolean ok) {\n        if (ok) {\n            \n    }\n}"
+        val braceTailIns = "if (ok) {\n            "
+        val braceTailPlan = SpeculativePrefetchPlanner.planAfterInsertion(
+            documentText = braceTailDoc,
+            caretOffsetAfterInsert = braceTailDoc.indexOf(braceTailIns) + braceTailIns.length,
+            insertedText = braceTailIns,
+            languageId = "java",
+            indentSize = 4,
+            useTabs = false,
+        )
+        assertNotNull(braceTailPlan)
+        assertTrue(braceTailPlan!!.alreadyOnNewLine)
+        assertEquals(3, braceTailPlan.virtualLine)
+        assertEquals("            ", braceTailPlan.virtualLinePrefix)
+
+        // Multiline ending cleanly with a second complete statement advances to next line using tail indent
+        val multiStmtDoc = "class A {\n    void m() {\n        int first = computeFirst();\n        int second = computeSecond();\n    }\n}"
+        val multiInserted = "int first = computeFirst();\n        int second = computeSecond();"
+        val multiCaret = multiStmtDoc.indexOf(multiInserted) + multiInserted.length
+        val multiPlan = SpeculativePrefetchPlanner.planAfterInsertion(
+            documentText = multiStmtDoc,
+            caretOffsetAfterInsert = multiCaret,
+            insertedText = multiInserted,
+            languageId = "java",
+            indentSize = 4,
+            useTabs = false,
+        )
+        assertNotNull(multiPlan)
+        assertFalse(multiPlan!!.alreadyOnNewLine)
+        assertEquals(4, multiPlan.virtualLine)
+        assertEquals("        ", multiPlan.virtualLinePrefix)
+
+        // Multiline ending inside an unclosed block returns null
+        val insideBlockDoc = "class A {\n    void m(boolean ok) {\n        if (ok) {\n            doSomething();\n    }\n}"
+        val insideBlockIns = "if (ok) {\n            doSomething();"
+        assertNull(
+            SpeculativePrefetchPlanner.planAfterInsertion(
+                insideBlockDoc,
+                insideBlockDoc.indexOf(insideBlockIns) + insideBlockIns.length,
+                insideBlockIns,
+                "java",
+            ),
+        )
+
+        // Trivial, out-of-bounds, closing brace, line-comment-only, and unbalanced parens return null
+        assertNull(SpeculativePrefetchPlanner.planAfterInsertion("int a = 1;", -1, "int a = 1;", "java"))
+        assertNull(SpeculativePrefetchPlanner.planAfterInsertion("int a = 1;", 999, "int a = 1;", "java"))
+        assertNull(SpeculativePrefetchPlanner.planAfterInsertion("    }", 5, "}", "java"))
+        assertNull(SpeculativePrefetchPlanner.planAfterInsertion("    foo();", 10, ");", "java"))
+        assertNull(SpeculativePrefetchPlanner.planAfterInsertion("    foo();", 10, "foo();", "java"))
+        assertNull(SpeculativePrefetchPlanner.planAfterInsertion("    return value;\n    }", 23, "return value;\n    }", "java"))
+        assertNull(SpeculativePrefetchPlanner.planAfterInsertion("    if (ok) { return; }", 23, "if (ok) { return; }", "java"))
+        assertNull(SpeculativePrefetchPlanner.planAfterInsertion("    // calculate total amount", 29, "// calculate total amount", "java"))
+        assertNull(SpeculativePrefetchPlanner.planAfterInsertion("    int computedValue = ", 24, "int computedValue = ", "java"))
+        assertNull(SpeculativePrefetchPlanner.planAfterInsertion("    orderService.findById.", 26, "orderService.findById.", "java"))
+        assertNull(SpeculativePrefetchPlanner.planAfterInsertion("    service.compute(alpha, beta", 31, "compute(alpha, beta", "java"))
+        assertNull(SpeculativePrefetchPlanner.planAfterInsertion("    service.call(alpha, beta);", 23, "call(alpha", "java"))
     }
 }

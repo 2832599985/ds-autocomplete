@@ -4,12 +4,17 @@ const http = require("http");
 const https = require("https");
 const { StringDecoder } = require("string_decoder");
 const {
+  DEFAULT_FIM_URL,
   BRACE_LANGS,
   RE_DSML_TAIL,
   RE_EARLY_BOUNDARY,
   RE_DOUBLENEWLINE_END,
   RE_ANNOTATION_LINE,
   RE_PY_BLOCK_LINE,
+  RE_INCOMPLETE_TAIL,
+  RE_EARLY_COLON_CASE,
+  isCommentLine,
+  findBlockCommentStart,
   resolveThinkingConfig,
   resolveEffectiveMultiLine,
 } = require("./constants");
@@ -17,24 +22,32 @@ const { state } = require("./state");
 const { config, getApiKey } = require("./config");
 const { statBump, recordTtft } = require("./stats");
 const { scanCodeBrackets, analyzeCursorBraceContext } = require("./lexer");
-const { isCommentLine, findBlockCommentStart } = require("./contextEngine");
+const {
+  CompletionGranularity,
+  shouldEarlyStopScopeStream,
+  trimCompletionToScope,
+} = require("./scopePlanner");
 
 // ══════════════════════════════════════════════════════════════════════
 // DeepSeek HTTP/SSE Transport — FIM 流式 + 早停 + Chat API + 429/5xx 重试
 // ══════════════════════════════════════════════════════════════════════
 
-const DEFAULT_FIM_URL = "https://api.deepseek.com/beta/completions";
-const RE_EARLY_COLON_CASE = /(?:^|\n)[ \t]*(?:case\b[^:\n]*|default):$/;
-const RE_INCOMPLETE_TAIL = /(?:[=+\-*/%<>!&|^~?.\\:]|\b(?:return|await|throw|typeof|yield|new|case|delete|void|in|instanceof|of|else|and|or|not|const|let|var|val|mut|func|fn|def|class|struct|enum|trait|impl|type|interface|import|from|export|async|if|elif|for|while|with|match|switch|catch))$/;
+const WARMUP_COOLDOWN_MS = 30000;
+const WARMUP_TIMEOUT_MS = 1500;
+const activeChannelReqs = { autocomplete: new Set(), command: new Set() };
 
 // 顺替指定通道在途请求: 标记 _superseded 后 destroy, 其 finish 会 resolve(null) 而不是 reject "socket hang up"
 function supersedeChannel(channel) {
   const ch = channel === "command" ? "command" : "autocomplete";
   const prev = state.activeRequests && state.activeRequests[ch];
-  if (!prev) return;
-  state.activeRequests[ch] = null;
-  prev._superseded = true;
-  try { prev.destroy(); } catch {}
+  if (state.activeRequests) state.activeRequests[ch] = null;
+  const toCancel = new Set(activeChannelReqs[ch]);
+  activeChannelReqs[ch].clear();
+  if (prev) toCancel.add(prev);
+  for (const r of toCancel) {
+    r._superseded = true;
+    try { r.destroy(); } catch {}
+  }
 }
 
 // 停用或全局重置: 同时清空双通道在途请求并销毁连接池，防止句柄泄漏
@@ -264,9 +277,29 @@ function isStreamBracketsUnclosed(accumulated, languageId, multiLine, braceCtx) 
   return false;
 }
 
-function tryEarlyStopStream({ accumulated, tokenCount, languageId, multiLine, multiLineMode, braceCtx, beforeOnLine }) {
+function tryEarlyStopStream({
+  accumulated,
+  tokenCount,
+  languageId,
+  multiLine,
+  multiLineMode,
+  braceCtx,
+  beforeOnLine,
+  scopePlan = null,
+}) {
   if (!multiLine && accumulated.includes("\n")) {
     return accumulated.split("\n")[0];
+  }
+
+  // "auto" mode with an explicit scopePlan delegates directly to scopePlanner
+  if (multiLineMode === "auto" && scopePlan) {
+    if (scopePlan.granularity === CompletionGranularity.FULL_BLOCK) return null;
+    return shouldEarlyStopScopeStream({
+      accumulated,
+      languageId,
+      braceCtx,
+      scopePlan,
+    });
   }
 
   // Non-"auto" modes ("always" / "never") preserve original early-stop behavior verbatim
@@ -389,12 +422,25 @@ function tryEarlyStopStream({ accumulated, tokenCount, languageId, multiLine, mu
 }
 
 // Shared SSE POST transport used by both requestFIM and requestChat
-function sendSseStream({ url, apiKey, body, timeoutMs, cancelToken, channel = "autocomplete", onJson, getAccumulated, transformResult }) {
+function sendSseStream({
+  url,
+  apiKey,
+  body,
+  timeoutMs,
+  cancelToken,
+  channel = "autocomplete",
+  supersedePrevious = true,
+  onJson,
+  getAccumulated,
+  transformResult,
+}) {
   if (cancelToken && cancelToken.isCancellationRequested) return Promise.resolve(null);
   return new Promise((resolve, reject) => {
     const ch = channel === "command" ? "command" : "autocomplete";
-    // 新请求顶替同通道旧请求: 先标记 superseded 再 destroy
-    supersedeChannel(ch);
+    if (supersedePrevious !== false) {
+      // 新请求顶替同通道旧请求: 先标记 superseded 再 destroy
+      supersedeChannel(ch);
+    }
 
     let done = false;
     let buffer = "";
@@ -404,6 +450,7 @@ function sendSseStream({ url, apiKey, body, timeoutMs, cancelToken, channel = "a
     const finish = (value, isError) => {
       if (done) return;
       done = true;
+      activeChannelReqs[ch].delete(req);
       if (state.activeRequests && state.activeRequests[ch] === req) state.activeRequests[ch] = null;
       if (isError && req && req._superseded) { resolve(null); return; }
       if (isError) reject(value);
@@ -484,7 +531,10 @@ function sendSseStream({ url, apiKey, body, timeoutMs, cancelToken, channel = "a
       finish(makeTimeoutError(), true);
     });
 
-    if (state.activeRequests) state.activeRequests[ch] = req;
+    activeChannelReqs[ch].add(req);
+    if (state.activeRequests && (supersedePrevious !== false || !state.activeRequests[ch])) {
+      state.activeRequests[ch] = req;
+    }
 
     if (cancelToken) {
       cancelToken.onCancellationRequested(() => {
@@ -498,17 +548,23 @@ function sendSseStream({ url, apiKey, body, timeoutMs, cancelToken, channel = "a
   });
 }
 
-function requestFIM(prompt, suffix, cancelToken, languageId = "", braceCtx = null) {
+function requestFIM(prompt, suffix, cancelToken, languageId = "", braceCtx = null, opts = null) {
   const cfg = config();
   const key = getApiKey();
   if (!key) return Promise.reject(new Error("No API key"));
 
-  const { multiLine, multiLineMode } = resolveEffectiveMultiLine(cfg);
+  const supersedePrevious = !opts || opts.supersedePrevious !== false;
+  const scopePlan = opts && opts.scopePlan ? opts.scopePlan : null;
+  const cfgMulti = resolveEffectiveMultiLine(cfg);
+  const multiLine = scopePlan ? Boolean(scopePlan.multiLine) : cfgMulti.multiLine;
+  const multiLineMode = cfgMulti.multiLineMode;
   const rawMaxTokens = cfg.get("maxTokens");
   const effectiveMaxTokens =
-    languageId === "java" && multiLine && (rawMaxTokens || 80) <= 80
-      ? Math.max(rawMaxTokens || 80, 180)
-      : rawMaxTokens;
+    scopePlan && typeof scopePlan.maxTokens === "number" && scopePlan.maxTokens > 0
+      ? scopePlan.maxTokens
+      : languageId === "java" && multiLine && (rawMaxTokens || 80) <= 80
+        ? Math.max(rawMaxTokens || 80, 180)
+        : rawMaxTokens;
   const stops = multiLine ? ["\n\n\n"] : ["\n"];
   const extraStops = cfg.get("stopTokens") || [];
   const promptStr = String(prompt || "");
@@ -521,6 +577,9 @@ function requestFIM(prompt, suffix, cancelToken, languageId = "", braceCtx = nul
 
   let chatFimSystemPrompt =
     "You are a code completion engine. Given code with a <CURSOR> marker, output ONLY the exact new code to insert at <CURSOR>. Preserve leading newlines and indentation if the completion starts on a new line. Never repeat lines or code that already appear before or immediately after <CURSOR>, do not wrap in markdown fences, and do not add explanations.";
+  if (isChatFim && scopePlan && scopePlan.promptScopeHint) {
+    chatFimSystemPrompt += " " + scopePlan.promptScopeHint;
+  }
   if (isChatFim && braceCtx && braceCtx.isBraceLang && braceCtx.inCodeContext) {
     if (braceCtx.immediateSuffixStartsClose && braceCtx.docNetBefore <= 0) {
       chatFimSystemPrompt +=
@@ -572,7 +631,21 @@ function requestFIM(prompt, suffix, cancelToken, languageId = "", braceCtx = nul
     body,
     timeoutMs: cfg.get("requestTimeoutMs"),
     cancelToken,
+    supersedePrevious,
     getAccumulated: () => accumulated,
+    transformResult: (val) => {
+      if (typeof val !== "string" || !val) return val;
+      if (multiLineMode === "auto" && scopePlan) {
+        return trimCompletionToScope({
+          text: val,
+          scopePlan,
+          languageId,
+          beforeOnLine,
+          braceCtx,
+        });
+      }
+      return val;
+    },
     onJson: (j, { req, finish }) => {
       const delta = isChatFim
         ? (j.choices?.[0]?.delta?.content ?? "")
@@ -593,6 +666,7 @@ function requestFIM(prompt, suffix, cancelToken, languageId = "", braceCtx = nul
           multiLineMode,
           braceCtx,
           beforeOnLine,
+          scopePlan,
         });
         if (earlyResult !== null) {
           req.destroy();
@@ -623,11 +697,11 @@ function cancellableSleep(ms, cancelToken) {
   });
 }
 
-async function evaluateFIM(prompt, suffix, cancelToken, languageId = "", braceCtx = null) {
+async function evaluateFIM(prompt, suffix, cancelToken, languageId = "", braceCtx = null, opts = null) {
   const maxRetry = 1;
   for (let attempt = 0; attempt <= maxRetry; attempt++) {
     try {
-      return await requestFIM(prompt, suffix, cancelToken, languageId, braceCtx);
+      return await requestFIM(prompt, suffix, cancelToken, languageId, braceCtx, opts);
     } catch (err) {
       const retryable =
         err.statusCode === 429 ||
@@ -723,7 +797,23 @@ function requestCommentToCode(document, position, cancelToken, braceCtx = null) 
   return requestChat(systemMsg, userMsg, cancelToken);
 }
 
-function requestChat(systemMsg, userMsg, cancelToken, opts = {}) {
+function requestChat(systemMsgArg, userMsgArg, cancelTokenArg, optsArg) {
+  let systemMsg = systemMsgArg;
+  let userMsg = userMsgArg;
+  let cancelToken = cancelTokenArg;
+  let opts = optsArg || {};
+  if (
+    typeof userMsgArg === "object" &&
+    userMsgArg !== null &&
+    cancelTokenArg === undefined &&
+    optsArg === undefined
+  ) {
+    opts = userMsgArg;
+    systemMsg = opts.systemMsg || "";
+    userMsg = systemMsgArg;
+    cancelToken = opts.cancelToken || null;
+  }
+
   if (cancelToken && cancelToken.isCancellationRequested) return Promise.resolve(null);
   const cfg = config();
   const key = getApiKey();
@@ -745,7 +835,7 @@ function requestChat(systemMsg, userMsg, cancelToken, opts = {}) {
   const bodyObj = {
     model: cfg.get("model"),
     messages: [
-      { role: "system", content: systemMsg },
+      ...(systemMsg ? [{ role: "system", content: systemMsg }] : []),
       { role: "user", content: userMsg },
     ],
     stream: true,
@@ -762,7 +852,28 @@ function requestChat(systemMsg, userMsg, cancelToken, opts = {}) {
 
   const reqStart = Date.now();
   let ttftRecorded = false;
+  let ttftMs = 0;
   let accumulated = "";
+  let lastProgressAt = 0;
+  let pendingProgressChunk = "";
+  const onProgress = typeof opts.onProgress === "function" ? opts.onProgress : null;
+  const progressThrottleMs =
+    typeof opts.progressThrottleMs === "number" && opts.progressThrottleMs >= 0
+      ? opts.progressThrottleMs
+      : 50;
+  const emitProgress = (force, chunkText) => {
+    if (!onProgress) return;
+    const now = Date.now();
+    if (chunkText) pendingProgressChunk += chunkText;
+    if (!force && now - lastProgressAt < progressThrottleMs) return;
+    if (!pendingProgressChunk && !force) return;
+    const chunkToSend = pendingProgressChunk;
+    pendingProgressChunk = "";
+    lastProgressAt = now;
+    try {
+      onProgress({ ttftMs, chars: accumulated.length, chunk: chunkToSend });
+    } catch {}
+  };
   const chatUrl = resolveChatUrl(cfg.get("apiBase"));
 
   return sendSseStream({
@@ -772,15 +883,26 @@ function requestChat(systemMsg, userMsg, cancelToken, opts = {}) {
     timeoutMs,
     cancelToken,
     channel: opts.channel || "autocomplete",
+    supersedePrevious: opts.supersedePrevious !== false,
     getAccumulated: () => accumulated,
-    transformResult: (value) => (typeof value === "string" ? value.replace(RE_DSML_TAIL, "") : value),
+    transformResult: (value) => {
+      if (pendingProgressChunk) emitProgress(true, "");
+      return typeof value === "string" ? value.replace(RE_DSML_TAIL, "") : value;
+    },
     onJson: (j, { req, finish }) => {
       const delta = j.choices?.[0]?.delta?.content ?? "";
-      if (delta && !ttftRecorded) {
-        ttftRecorded = true;
-        recordTtft(Date.now() - reqStart);
+      if (delta) {
+        if (!ttftRecorded) {
+          ttftRecorded = true;
+          ttftMs = Math.max(0, Date.now() - reqStart);
+          recordTtft(ttftMs);
+          accumulated += delta;
+          emitProgress(true, delta);
+        } else {
+          accumulated += delta;
+          emitProgress(false, delta);
+        }
       }
-      accumulated += delta;
       // Stop at a natural break — 并掐断流, 不让服务端白白继续生成
       if (!disableStop && accumulated.includes("\n\n\n")) {
         req.destroy();
@@ -789,6 +911,85 @@ function requestChat(systemMsg, userMsg, cancelToken, opts = {}) {
       }
       return false;
     },
+  });
+}
+
+/**
+ * Performs a non-blocking TCP/TLS keep-alive preconnect (HEAD) against the configured
+ * API endpoint using the shared agent pool, respecting cooldown and catching errors silently.
+ */
+function warmUpConnection(cfgOrBase, apiKey) {
+  let rawBase = "";
+  if (typeof cfgOrBase === "string") {
+    rawBase = cfgOrBase;
+  } else if (cfgOrBase && typeof cfgOrBase.get === "function") {
+    rawBase = cfgOrBase.get("apiBase");
+  } else if (cfgOrBase && typeof cfgOrBase.apiBase === "string") {
+    rawBase = cfgOrBase.apiBase;
+  } else {
+    try { rawBase = config().get("apiBase"); } catch {}
+  }
+
+  const baseTrim = String(rawBase || "").trim();
+  const resolvedKey = apiKey !== undefined ? apiKey : getApiKey();
+  const key = String(resolvedKey || "").trim();
+  if (!baseTrim && !key) return Promise.resolve(false);
+
+  const candidateUrl = baseTrim ? resolveModelsUrl(baseTrim) : resolveModelsUrl(DEFAULT_FIM_URL);
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(candidateUrl);
+  } catch {
+    return Promise.resolve(false);
+  }
+  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+    return Promise.resolve(false);
+  }
+
+  const now = Date.now();
+  if (state.lastWarmUpAt && now - state.lastWarmUpAt < WARMUP_COOLDOWN_MS) {
+    return Promise.resolve(false);
+  }
+  state.lastWarmUpAt = now;
+
+  return new Promise((resolve) => {
+    let done = false;
+    let req = null;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      resolve(Boolean(ok));
+    };
+
+    try {
+      const url = parsedUrl.toString();
+      const isHttp = isHttpUrl(url);
+      const transportMod = isHttp ? http : https;
+      const agent = getKeepAliveAgent(transportMod, isHttp);
+      const headers = { Accept: "application/json" };
+      if (key) headers.Authorization = "Bearer " + key;
+      const reqOpts = {
+        method: "HEAD",
+        headers,
+        timeout: WARMUP_TIMEOUT_MS,
+      };
+      if (agent !== undefined) reqOpts.agent = agent;
+
+      req = transportMod.request(url, reqOpts, (res) => {
+        if (res && typeof res.resume === "function") {
+          try { res.resume(); } catch {}
+        }
+        finish(true);
+      });
+      req.on("error", () => finish(false));
+      req.on("timeout", () => {
+        try { req.destroy(); } catch {}
+        finish(false);
+      });
+      req.end();
+    } catch {
+      finish(false);
+    }
   });
 }
 
@@ -805,6 +1006,7 @@ module.exports = {
   requestTransport,
   getKeepAliveAgent,
   fetchRemoteModels,
+  warmUpConnection,
   isStreamBracketsUnclosed,
   tryEarlyStopStream,
   isRetryableNetworkError,

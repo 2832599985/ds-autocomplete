@@ -61,8 +61,8 @@ class DsSettingsConfigurable : SearchableConfigurable {
     private val timeoutSpinner = JSpinner(SpinnerNumberModel(20000, 1000, 120000, 1000))
     private val chatMaxTokensSpinner = JSpinner(SpinnerNumberModel(0, 0, 32000, 500))
     private val maxPrefixCharsSpinner = JSpinner(SpinnerNumberModel(8000, 1000, 32000, 500))
-    private val maxSuffixCharsSpinner = JSpinner(SpinnerNumberModel(4000, 500, 16000, 500))
-    private val wholeFileMaxCharsSpinner = JSpinner(SpinnerNumberModel(24000, 4000, 64000, 1000))
+    private val maxSuffixCharsSpinner = JSpinner(SpinnerNumberModel(2500, 500, 16000, 500))
+    private val wholeFileMaxCharsSpinner = JSpinner(SpinnerNumberModel(12000, 4000, 64000, 1000))
     private val disabledLanguagesField = JBTextField()
 
     private val testConnectionBtn = JButton("测试连接")
@@ -403,9 +403,9 @@ class DsSettingsConfigurable : SearchableConfigurable {
         debounceSpinner.value = state.debounceMs.coerceIn(0, 2000)
         timeoutSpinner.value = state.requestTimeoutMs.coerceIn(1000, 120000)
         chatMaxTokensSpinner.value = state.chatMaxTokens.coerceIn(0, 32000)
-        maxPrefixCharsSpinner.value = state.maxPrefixChars.coerceIn(1000, 32000)
-        maxSuffixCharsSpinner.value = state.maxSuffixChars.coerceIn(500, 16000)
-        wholeFileMaxCharsSpinner.value = state.wholeFileMaxChars.coerceIn(4000, 64000)
+        maxPrefixCharsSpinner.value = (if (state.maxPrefixChars > 0) state.maxPrefixChars else 8000).coerceIn(1000, 32000)
+        maxSuffixCharsSpinner.value = (if (state.maxSuffixChars > 0) state.maxSuffixChars else 2500).coerceIn(500, 16000)
+        wholeFileMaxCharsSpinner.value = (if (state.wholeFileMaxChars > 0) state.wholeFileMaxChars else 12000).coerceIn(4000, 64000)
         disabledLanguagesField.text = state.disabledLanguages ?: ""
 
         val cachedKey = DsCredentialStore.getCachedSafeKey()?.takeIf { it.isNotEmpty() }

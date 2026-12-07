@@ -5,9 +5,10 @@
 // and pure position/text helpers.
 // ══════════════════════════════════════════════════════════════════════
 
-const EXTENSION_VERSION = "1.11.0";
+const EXTENSION_VERSION = "1.12.0";
 
 const DEFAULT_MODEL = "deepseek-v4.1-flash";
+const DEFAULT_FIM_URL = "https://api.deepseek.com/beta/completions";
 
 const _availableModels = [
   { label: "DeepSeek V4.1 Flash", description: "v4.1 · fast · cheap · default", value: "deepseek-v4.1-flash" },
@@ -71,6 +72,8 @@ const RE_ANNOTATION_LINE = /^\s*@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\s*\([^()\n]*
 const RE_PY_BLOCK_LINE = /^\s*(?:(?:async\s+)?(?:def|for|with)|class|if|elif|else|while|try|except|finally|match|case)\b.*:\s*$/;
 // 补全首行"像代码语句"(用于注释行尾: 模型直接吐下一行代码却没带换行)
 const RE_CODE_STATEMENT_START = /^(?:(?:return|import|from|def|class|const|let|var|function|if|for|while|async|await|print|func|fn|pub|package|try|with|raise|throw|yield|export|public|private|static|protected|final|switch)\b|[A-Za-z_$][\w$.<>\[\]?, ]*\s+[A-Za-z_$][\w$]*\s*(?:=|;)|[A-Za-z_$][\w$.]*\s*(?:[-+*/]?=(?!=)|\())/;
+const RE_INCOMPLETE_TAIL = /(?:[=*/%<!&|^~?.\\:]|(?<!\+)\+|(?<!-)-|(?<!<\/[A-Za-z0-9_.:-]{0,64}|<[A-Za-z_][A-Za-z0-9_.:-]{0,64}(?:\s[^<>|&\n]{0,64})?|\/)>|=>|->|\b(?:return|await|throw|typeof|yield|new|case|delete|void|in|instanceof|of|else|and|or|not|const|let|var|val|mut|func|fn|def|class|struct|enum|trait|impl|type|interface|import|from|export|async|if|elif|for|while|with|match|switch|catch))$/;
+const RE_EARLY_COLON_CASE = /(?:^|\n)[ \t]*(?:case\b[^:\n]*|default):$/;
 
 const RE_JAVADOC_INLINE_CODE = /\{@(?:code|literal)(\s+)((?:[^{}]|\{[^{}]*\})*)\}/g;
 const RE_JAVADOC_LINK = /\{@link(?:plain)?\s+(?:[^#}\s(<]*#)?([^}\s(<]+(?:<[^>\n]*>)?(?:\([^)\n]*\))?)(?:\s+([^}]*?))?\s*\}/g;
@@ -95,7 +98,126 @@ const HASH_COMMENT_LANGS = new Set([
 const SLASH_LINE_EXTRA_LANGS = new Set(["scss", "less", "jsonc", "proto", "solidity", "zig"]);
 const SLASH_BLOCK_EXTRA_LANGS = new Set(["css", "scss", "less", "jsonc", "proto", "solidity", "zig"]);
 const DASH_COMMENT_LANGS = new Set(["sql", "lua", "haskell"]);
+const SEMICOLON_STMT_LANGS = new Set([
+  "java", "javascript", "typescript", "javascriptreact", "typescriptreact",
+  "c", "cpp", "csharp", "rust",
+]);
 const EDITABLE_URI_SCHEMES = new Set(["file", "untitled", "vscode-userdata"]);
+
+const LANGUAGE_ALIASES = {
+  java: "java",
+  kotlin: "kotlin",
+  kt: "kotlin",
+  kts: "kotlin",
+  python: "python",
+  py: "python",
+  pyi: "python",
+  pyw: "python",
+  typescript: "typescript",
+  ts: "typescript",
+  mts: "typescript",
+  cts: "typescript",
+  "typescript jsx": "typescriptreact",
+  typescriptreact: "typescriptreact",
+  tsx: "typescriptreact",
+  javascript: "javascript",
+  "ecmascript 6": "javascript",
+  es6: "javascript",
+  js: "javascript",
+  mjs: "javascript",
+  cjs: "javascript",
+  "javascript jsx": "javascriptreact",
+  "jsx harmony": "javascriptreact",
+  javascriptreact: "javascriptreact",
+  jsx: "javascriptreact",
+  go: "go",
+  golang: "go",
+  rust: "rust",
+  rs: "rust",
+  "c++": "cpp",
+  cpp: "cpp",
+  cc: "cpp",
+  cxx: "cpp",
+  hpp: "cpp",
+  hxx: "cpp",
+  hh: "cpp",
+  objectivec: "cpp",
+  "objective-c": "cpp",
+  "objectivec++": "cpp",
+  objc: "cpp",
+  c: "c",
+  h: "c",
+  "c#": "csharp",
+  csharp: "csharp",
+  cs: "csharp",
+  scala: "scala",
+  sc: "scala",
+  groovy: "groovy",
+  gradle: "groovy",
+  swift: "swift",
+  dart: "dart",
+  php: "php",
+  ruby: "ruby",
+  rb: "ruby",
+  json: "json",
+  json5: "jsonc",
+  jsonc: "jsonc",
+  yaml: "yaml",
+  yml: "yaml",
+  toml: "toml",
+  sql: "sql",
+  mysql: "sql",
+  postgresql: "sql",
+  sqlite: "sql",
+  tsql: "sql",
+  "pl/sql": "sql",
+  oracle: "sql",
+  "shell script": "shellscript",
+  shellscript: "shellscript",
+  bash: "shellscript",
+  sh: "shellscript",
+  zsh: "shellscript",
+  powershell: "powershell",
+  ps1: "powershell",
+  psm1: "powershell",
+  xml: "xml",
+  xhtml: "xml",
+  html: "html",
+  htm: "html",
+  svg: "svg",
+  vue: "vue",
+  svelte: "svelte",
+  css: "css",
+  scss: "scss",
+  less: "less",
+  markdown: "markdown",
+  md: "markdown",
+  dockerfile: "dockerfile",
+  makefile: "makefile",
+  "gnu makefile": "makefile",
+  lua: "lua",
+  haskell: "haskell",
+  hs: "haskell",
+  perl: "perl",
+  pl: "perl",
+  r: "r",
+  proto: "proto",
+  protobuf: "proto",
+  solidity: "solidity",
+  sol: "solidity",
+  zig: "zig",
+  elixir: "elixir",
+  ex: "elixir",
+  exs: "elixir",
+  nim: "nim",
+  julia: "julia",
+  jl: "julia",
+  coffeescript: "coffeescript",
+  coffee: "coffeescript",
+  plain_text: "plaintext",
+  text: "plaintext",
+  txt: "plaintext",
+};
 
 const REGEX_PREFIX_TOKENS = new Set([
   "=", "(", "[", "{", ",", ":", ";", "!", "&", "|", "?", "+", "-", "*", "%", "~", "^", "<", ">",
@@ -109,10 +231,66 @@ const RECENT_EDITS_BUDGET = 300;
 
 // ── Pure helpers ────────────────────────────────────────────────────────
 
+function normalizeLanguageId(langOrExtension) {
+  const raw = String(langOrExtension || "").trim().toLowerCase();
+  if (!raw) return "";
+  if (Object.prototype.hasOwnProperty.call(LANGUAGE_ALIASES, raw)) {
+    return LANGUAGE_ALIASES[raw];
+  }
+  const dotIdx = raw.lastIndexOf(".");
+  if (dotIdx >= 0 && dotIdx + 1 < raw.length) {
+    const ext = raw.substring(dotIdx + 1);
+    if (Object.prototype.hasOwnProperty.call(LANGUAGE_ALIASES, ext)) {
+      return LANGUAGE_ALIASES[ext];
+    }
+  }
+  return raw;
+}
+
 function commentPrefix(languageId) {
-  if (C_FAMILY_LANGS.has(languageId)) return "//";
-  if (DASH_COMMENT_LANGS.has(languageId)) return "--";
+  const lang = normalizeLanguageId(languageId);
+  if (C_FAMILY_LANGS.has(lang)) return "//";
+  if (DASH_COMMENT_LANGS.has(lang)) return "--";
   return "#";
+}
+
+// 单行注释识别: # (Python/Shell/Ruby) | // (C 系/JS/TS/Go/Rust) | -- (SQL/Lua/Haskell)
+function isCommentLine(s, languageId) {
+  const str = String(s || "");
+  if (languageId) {
+    const lang = normalizeLanguageId(languageId);
+    if (C_FAMILY_LANGS.has(lang) && !HASH_COMMENT_LANGS.has(lang)) {
+      return /^\s*\/\//.test(str);
+    }
+    if (DASH_COMMENT_LANGS.has(lang)) {
+      return /^\s*--(?:\s|$)/.test(str);
+    }
+    if (HASH_COMMENT_LANGS.has(lang)) {
+      return /^\s*#/.test(str);
+    }
+  }
+  return /^\s*(?:#|\/\/|--(?:\s|$))/.test(str);
+}
+
+// 检查行 idx 是否闭合了一个纯注释 /* ... */ 或 /** ... */ 块(闭合后无代码, 开头前也无代码)
+function findBlockCommentStart(lineGetter, idx) {
+  const raw = lineGetter(idx);
+  const closePos = raw.lastIndexOf("*/");
+  if (closePos < 0 || raw.slice(closePos + 2).trim() !== "") return -1;
+  const openSame = raw.lastIndexOf("/*", closePos);
+  if (openSame >= 0) {
+    return raw.slice(0, openSame).trim() === "" ? idx : -1;
+  }
+  const minIdx = Math.max(0, idx - 60);
+  for (let k = idx - 1; k >= minIdx; k--) {
+    const line = lineGetter(k);
+    if (line.includes("*/")) return -1;
+    const openPos = line.lastIndexOf("/*");
+    if (openPos >= 0) {
+      return line.slice(0, openPos).trim() === "" ? k : -1;
+    }
+  }
+  return -1;
 }
 
 // 缩进列宽: 每个 \t 记 tabCols 列, 每个空格记 1 列(tab/空格混用也能正确比较深浅)
@@ -161,13 +339,14 @@ function resolveEffectiveMultiLine(cfg) {
   const rawMode = cfg && typeof cfg.get === "function" ? cfg.get("multiLineMode") : "always";
   const norm = String(rawMode || "always").trim().toLowerCase();
   if (norm === "never") return { multiLine: false, multiLineMode: "never" };
-  if (norm === "auto") return { multiLine: true, multiLineMode: "auto" };
+  if (norm === "auto" || norm === "smart") return { multiLine: true, multiLineMode: "auto" };
   return { multiLine: true, multiLineMode: "always" };
 }
 
 module.exports = {
   EXTENSION_VERSION,
   DEFAULT_MODEL,
+  DEFAULT_FIM_URL,
   _availableModels,
   _thinkingLevels,
   _thinkingAliases,
@@ -191,6 +370,8 @@ module.exports = {
   RE_ANNOTATION_LINE,
   RE_PY_BLOCK_LINE,
   RE_CODE_STATEMENT_START,
+  RE_INCOMPLETE_TAIL,
+  RE_EARLY_COLON_CASE,
   RE_JAVADOC_INLINE_CODE,
   RE_JAVADOC_LINK,
   RE_JAVADOC_HTML_TAG,
@@ -200,12 +381,16 @@ module.exports = {
   SLASH_LINE_EXTRA_LANGS,
   SLASH_BLOCK_EXTRA_LANGS,
   DASH_COMMENT_LANGS,
+  SEMICOLON_STMT_LANGS,
   EDITABLE_URI_SCHEMES,
   REGEX_PREFIX_TOKENS,
   RECENT_EDITS_MAX,
   RECENT_EDITS_TTL_MS,
   RECENT_EDITS_BUDGET,
+  normalizeLanguageId,
   commentPrefix,
+  isCommentLine,
+  findBlockCommentStart,
   indentWidth,
   safeLineAt,
   comparePos,

@@ -325,10 +325,33 @@ async function withProgressHelper(title, task) {
     const location = (vscode.ProgressLocation && vscode.ProgressLocation.Notification) || 15;
     return vscode.window.withProgress(
       { location, title, cancellable: true },
-      (_progress, token) => task(token)
+      (progress, token) => task(token, progress)
     );
   }
-  return task(null);
+  return task(null, null);
+}
+
+/**
+ * Throttles streamed progress reporting (>=120ms) for inline edit and comment generation
+ * without causing UI notification flicker, safely ignoring absent/mocked progress objects.
+ */
+function createTransformProgressReporter(progress) {
+  if (!progress || typeof progress.report !== "function") return undefined;
+  let lastReportAt = 0;
+  let hasReported = false;
+  return ({ ttftMs, chars } = {}) => {
+    const now = Date.now();
+    const charCount = typeof chars === "number" && Number.isFinite(chars) ? chars : 0;
+    if (hasReported && now - lastReportAt < 120) return;
+    hasReported = true;
+    lastReportAt = now;
+    const msg = typeof ttftMs === "number" && Number.isFinite(ttftMs)
+      ? `首字 ${Math.round(ttftMs)}ms · 已生成 ${charCount} 字符...`
+      : `已生成 ${charCount} 字符...`;
+    try {
+      progress.report({ message: msg });
+    } catch {}
+  };
 }
 
 function isTransformCommentLine(trimmed) {
@@ -524,6 +547,12 @@ async function applyTransformEdit(editor, targetRange, originalText, finalCode, 
   state.pendingNextEdit = null;
   state.pendingRemainder = null;
 
+  if (finalCode === originalText) {
+    clearSelectionHint(editor);
+    showStatus("DS: 代码无需修改（输出与原文一致）", "$(check)", 4000);
+    return false;
+  }
+
   state.partialAcceptInFlight = true;
   let applied = false;
   try {
@@ -647,8 +676,12 @@ async function inlineEditCommand(presetInstruction) {
   const releaseActiveTransform = acquireActiveTransformEditor(docUri);
   showStatus("DS: AI 修改中…", "$(sync~spin)");
   try {
-    const raw = await withProgressHelper("DS: AI 正在修改选中代码…", (token) =>
-      requestChat(systemMsg, userMsg, token, reqOpts)
+    const raw = await withProgressHelper("DS: AI 正在修改选中代码…", (token, progress) =>
+      requestChat(systemMsg, userMsg, token, {
+        ...reqOpts,
+        onProgress: createTransformProgressReporter(progress),
+        progressThrottleMs: 120,
+      })
     );
     if (raw === null) {
       updateStatusBarModel();
@@ -784,7 +817,12 @@ async function runCommentGeneration(editor, targetRange, isWholeFile) {
   try {
     const raw = await withProgressHelper(
       isWholeFile ? "DS: 正在为当前文件生成注释…" : "DS: 正在为选中代码生成注释…",
-      (token) => requestChat(systemMsg, userMsg, token, reqOpts)
+      (token, progress) =>
+        requestChat(systemMsg, userMsg, token, {
+          ...reqOpts,
+          onProgress: createTransformProgressReporter(progress),
+          progressThrottleMs: 120,
+        })
     );
     if (raw === null) {
       updateStatusBarModel();

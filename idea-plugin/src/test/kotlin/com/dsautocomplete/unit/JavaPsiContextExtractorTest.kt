@@ -17,6 +17,8 @@ import com.intellij.pom.java.LanguageLevel
 import com.intellij.psi.FileViewProvider
 import com.intellij.psi.JavaTokenType
 import com.intellij.psi.PsiAnnotation
+import com.intellij.psi.PsiAnnotationMemberValue
+import com.intellij.psi.PsiAnnotationParameterList
 import com.intellij.psi.PsiAnonymousClass
 import com.intellij.psi.PsiClass
 import com.intellij.psi.PsiClassType
@@ -41,6 +43,8 @@ import com.intellij.psi.PsiManager
 import com.intellij.psi.PsiMethod
 import com.intellij.psi.PsiMethodCallExpression
 import com.intellij.psi.PsiModifier
+import com.intellij.psi.PsiModifierList
+import com.intellij.psi.PsiNameValuePair
 import com.intellij.psi.PsiParameter
 import com.intellij.psi.PsiParameterList
 import com.intellij.psi.PsiParenthesizedExpression
@@ -254,6 +258,64 @@ class JavaPsiContextExtractorTest {
         return st to makeProxy(st)
     }
 
+    private fun mockAnnotation(
+        qualifiedName: String? = null,
+        refName: String? = null,
+        rawText: String? = null,
+        valueArgText: String? = null,
+    ): PsiAnnotation {
+        val st = NodeState("Ann(${qualifiedName ?: refName ?: rawText})")
+        if (qualifiedName != null) {
+            st.handlers["getQualifiedName"] = { qualifiedName }
+        }
+        if (refName != null) {
+            val refState = NodeState("AnnRef($refName)")
+            refState.handlers["getReferenceName"] = { refName.substringAfterLast('.') }
+            refState.handlers["getQualifiedName"] = { refName }
+            val refProxy = makeProxy<PsiJavaCodeReferenceElement>(refState)
+            st.handlers["getNameReferenceElement"] = { refProxy }
+        }
+        if (rawText != null) {
+            st.handlers["getText"] = { rawText }
+        }
+        if (valueArgText != null) {
+            val valState = NodeState("AnnVal($valueArgText)")
+            valState.handlers["getText"] = { valueArgText }
+            val valProxy = makeProxy<PsiAnnotationMemberValue>(valState)
+            st.handlers["findDeclaredAttributeValue"] = { args -> if (args?.getOrNull(0) == "value") valProxy else null }
+            st.handlers["findAttributeValue"] = { args -> if (args?.getOrNull(0) == "value") valProxy else null }
+            val nvpState = NodeState("Nvp(value=$valueArgText)")
+            nvpState.handlers["getName"] = { "value" }
+            nvpState.handlers["getValue"] = { valProxy }
+            val nvpProxy = makeProxy<PsiNameValuePair>(nvpState)
+            val plState = NodeState("AnnParams")
+            plState.handlers["getAttributes"] = { arrayOf(nvpProxy) }
+            val plProxy = makeProxy<PsiAnnotationParameterList>(plState)
+            st.handlers["getParameterList"] = { plProxy }
+        }
+        return makeProxy(st)
+    }
+
+    private fun mockField(
+        name: String,
+        type: PsiType,
+        modifiers: Set<String> = setOf(PsiModifier.PRIVATE),
+        hasInitializer: Boolean = false,
+        annotations: List<PsiAnnotation> = emptyList(),
+    ): PsiField {
+        val st = NodeState("Field($name)")
+        st.handlers["getName"] = { name }
+        st.handlers["getType"] = { type }
+        st.handlers["hasModifierProperty"] = { args -> args?.getOrNull(0) in modifiers }
+        st.handlers["hasInitializer"] = { hasInitializer }
+        st.handlers["getAnnotations"] = { annotations.toTypedArray() }
+        val modState = NodeState("ModList(Field:$name)")
+        modState.handlers["getAnnotations"] = { annotations.toTypedArray() }
+        val modProxy = makeProxy<PsiModifierList>(modState)
+        st.handlers["getModifierList"] = { modProxy }
+        return makeProxy(st)
+    }
+
     private fun mockClass(
         name: String,
         qualifiedName: String = "com.acme.$name",
@@ -265,6 +327,11 @@ class JavaPsiContextExtractorTest {
         methods: List<PsiMethod> = emptyList(),
         ctors: List<PsiMethod> = emptyList(),
         supers: List<PsiClass> = emptyList(),
+        annotations: List<PsiAnnotation> = emptyList(),
+        interfaces: List<PsiClass> = emptyList(),
+        superClass: PsiClass? = null,
+        extendsListTypes: List<PsiClassType> = emptyList(),
+        implementsListTypes: List<PsiClassType> = emptyList(),
     ): Pair<NodeState, PsiClass> {
         val st = NodeState("Class($name)")
         st.handlers["getName"] = { name }
@@ -277,6 +344,15 @@ class JavaPsiContextExtractorTest {
         st.handlers["getMethods"] = { methods.toTypedArray() }
         st.handlers["getConstructors"] = { ctors.toTypedArray() }
         st.handlers["getSupers"] = { supers.toTypedArray() }
+        st.handlers["getInterfaces"] = { interfaces.toTypedArray() }
+        st.handlers["getSuperClass"] = { superClass }
+        st.handlers["getExtendsListTypes"] = { extendsListTypes.toTypedArray() }
+        st.handlers["getImplementsListTypes"] = { implementsListTypes.toTypedArray() }
+        st.handlers["getAnnotations"] = { annotations.toTypedArray() }
+        val modState = NodeState("ModList(Class:$name)")
+        modState.handlers["getAnnotations"] = { annotations.toTypedArray() }
+        val modProxy = makeProxy<PsiModifierList>(modState)
+        st.handlers["getModifierList"] = { modProxy }
         st.handlers["getRecordComponents"] = { emptyArray<PsiRecordComponent>() }
         return st to makeProxy(st)
     }
@@ -732,5 +808,296 @@ class JavaPsiContextExtractorTest {
 
         assertTrue(richSummary.contains("void m1()") && richSummary.contains("void m4()"), richSummary)
         assertFalse(richSummary.contains("String id()"), "Subclass with >= 4 methods should not pull supertype methods: $richSummary")
+    }
+
+    @Test
+    fun lombokDataBuilderConstructorsAccessLevelNoneAndLoggersEnrichOutlineAndRelatedTypes() {
+        val longType = simpleType("java.lang.Long", "Long")
+        val strType = simpleType("java.lang.String", "String")
+        val boolType = simpleType("boolean", "boolean")
+        val voidType = simpleType("void", "void")
+
+        val (_, dtoCls) = mockClass(
+            name = "OrderDto",
+            qualifiedName = "com.acme.OrderDto",
+            annotations = listOf(
+                mockAnnotation(qualifiedName = "lombok.Data"),
+                mockAnnotation(refName = "Builder"),
+                mockAnnotation(qualifiedName = "lombok.AllArgsConstructor"),
+                mockAnnotation(rawText = "@lombok.NoArgsConstructor"),
+            ),
+            fields = listOf(
+                mockField("id", longType),
+                mockField("active", boolType),
+                mockField(
+                    "secretToken",
+                    strType,
+                    annotations = listOf(
+                        mockAnnotation(qualifiedName = "lombok.Getter", valueArgText = "AccessLevel.NONE"),
+                        mockAnnotation(refName = "Setter", valueArgText = "lombok.AccessLevel.NONE"),
+                    ),
+                ),
+                mockField("serialVersionUID", longType, modifiers = setOf(PsiModifier.PRIVATE, PsiModifier.STATIC, PsiModifier.FINAL)),
+            ),
+        )
+
+        val (_, valueCls) = mockClass(
+            name = "Money",
+            qualifiedName = "com.acme.Money",
+            annotations = listOf(
+                mockAnnotation(qualifiedName = "lombok.Value"),
+                mockAnnotation(qualifiedName = "lombok.Builder"),
+            ),
+            fields = listOf(
+                mockField("currency", strType, modifiers = setOf(PsiModifier.PRIVATE)),
+                mockField("cents", longType, modifiers = setOf(PsiModifier.PRIVATE)),
+            ),
+        )
+
+        val (_, cmdCls) = mockClass(
+            name = "PayCommand",
+            qualifiedName = "com.acme.PayCommand",
+            annotations = listOf(
+                mockAnnotation(refName = "RequiredArgsConstructor"),
+            ),
+            fields = listOf(
+                mockField("orderId", longType, modifiers = setOf(PsiModifier.PRIVATE, PsiModifier.FINAL)),
+                mockField(
+                    "note",
+                    strType,
+                    annotations = listOf(
+                        mockAnnotation(qualifiedName = "lombok.Getter"),
+                        mockAnnotation(qualifiedName = "lombok.Setter"),
+                    ),
+                ),
+                mockField("internalFlag", boolType),
+            ),
+        )
+
+        val dtoType = simpleType("com.acme.OrderDto", "OrderDto", resolved = dtoCls)
+        val moneyType = simpleType("com.acme.Money", "Money", resolved = valueCls)
+        val cmdType = simpleType("com.acme.PayCommand", "PayCommand", resolved = cmdCls)
+
+        val leafState = NodeState("Leaf")
+        val leaf = makeProxy<PsiElement>(leafState)
+        val (handleState, handleMethod) = mockMethod(
+            name = "handle",
+            retType = voidType,
+            params = listOf("dto" to dtoType, "amount" to moneyType, "cmd" to cmdType),
+        )
+        val (svcState, svcCls) = mockClass(
+            name = "OrderService",
+            qualifiedName = "com.acme.OrderService",
+            annotations = listOf(
+                mockAnnotation(qualifiedName = "lombok.extern.slf4j.Slf4j"),
+                mockAnnotation(refName = "RequiredArgsConstructor"),
+            ),
+            fields = listOf(
+                mockField("repo", strType, modifiers = setOf(PsiModifier.PRIVATE, PsiModifier.FINAL)),
+                mockField(
+                    "tenant",
+                    strType,
+                    annotations = listOf(mockAnnotation(qualifiedName = "lombok.NonNull")),
+                ),
+            ),
+            methods = listOf(handleMethod),
+        )
+        val fileState = NodeState("File(OrderService.java)")
+        fileState.handlers["getTextLength"] = { 300 }
+        fileState.handlers["findElementAt"] = { leaf }
+        fileState.handlers["getClasses"] = { arrayOf(svcCls) }
+        val psiFile = makeProxy<PsiJavaFile>(fileState)
+        linkChild(fileState, psiFile, svcState, svcCls)
+        linkChild(svcState, svcCls, handleState, handleMethod)
+        linkChild(handleState, handleMethod, leafState, leaf)
+
+        val ctx = JavaPsiContextExtractor.extract(psiFile, 120, maxRelatedChars = 900)
+        assertTrue(ctx.classOutline.contains("final Logger log"), ctx.classOutline)
+        assertTrue(ctx.classOutline.contains("OrderService(String repo, String tenant)"), ctx.classOutline)
+        assertTrue(ctx.scopeChain.contains("final Logger log"), ctx.scopeChain)
+
+        val relatedParts = ctx.relatedTypesLine.split("; ")
+        val dtoSummary = relatedParts.firstOrNull { it.startsWith("OrderDto:") } ?: ""
+        val moneySummary = relatedParts.firstOrNull { it.startsWith("Money:") } ?: ""
+        val cmdSummary = relatedParts.firstOrNull { it.startsWith("PayCommand:") } ?: ""
+
+        assertTrue(dtoSummary.contains("OrderDto()"), dtoSummary)
+        assertTrue(dtoSummary.contains("OrderDto.builder().id(...).active(...).secretToken(...).build()"), dtoSummary)
+        assertTrue(dtoSummary.contains("Long getId()"), dtoSummary)
+        assertTrue(dtoSummary.contains("void setId(Long)"), dtoSummary)
+        assertTrue(dtoSummary.contains("boolean isActive()"), dtoSummary)
+        assertTrue(dtoSummary.contains("void setActive(boolean)"), dtoSummary)
+        assertFalse(dtoSummary.contains("getSecretToken"), "AccessLevel.NONE must suppress getter: $dtoSummary")
+        assertFalse(dtoSummary.contains("setSecretToken"), "AccessLevel.NONE must suppress setter: $dtoSummary")
+        assertFalse(dtoSummary.contains("getSerialVersionUID"), "Static fields must not get accessors: $dtoSummary")
+
+        assertTrue(moneySummary.contains("Money(String currency, Long cents)"), moneySummary)
+        assertTrue(moneySummary.contains("Money.builder().currency(...).cents(...).build()"), moneySummary)
+        assertTrue(moneySummary.contains("String getCurrency()"), moneySummary)
+        assertFalse(moneySummary.contains("setCurrency"), "@Value must not generate setters: $moneySummary")
+
+        assertTrue(cmdSummary.contains("PayCommand(Long orderId)"), cmdSummary)
+        assertTrue(cmdSummary.contains("String getNote()"), cmdSummary)
+        assertTrue(cmdSummary.contains("void setNote(String)"), cmdSummary)
+        assertFalse(cmdSummary.contains("isInternalFlag"), "Unannotated field without class @Getter must not emit getter: $cmdSummary")
+    }
+
+    @Test
+    fun lombokLoggersAndClassGetterSetterAreDetectedAcrossVariants() {
+        val strType = simpleType("java.lang.String", "String")
+        val voidType = simpleType("void", "void")
+
+        fun extractForClass(clsName: String, clsAnns: List<PsiAnnotation>, fields: List<PsiField> = emptyList()): JavaPsiContextExtractor.JavaPsiContext {
+            val leafState = NodeState("Leaf")
+            val leaf = makeProxy<PsiElement>(leafState)
+            val (mState, m) = mockMethod("run", voidType)
+            val (cState, cls) = mockClass(
+                name = clsName,
+                annotations = clsAnns,
+                fields = fields,
+                methods = listOf(m),
+            )
+            val fState = NodeState("File($clsName.java)")
+            fState.handlers["getTextLength"] = { 100 }
+            fState.handlers["findElementAt"] = { leaf }
+            fState.handlers["getClasses"] = { arrayOf(cls) }
+            val psiFile = makeProxy<PsiJavaFile>(fState)
+            linkChild(fState, psiFile, cState, cls)
+            linkChild(cState, cls, mState, m)
+            linkChild(mState, m, leafState, leaf)
+            return JavaPsiContextExtractor.extract(psiFile, 40)
+        }
+
+        val log4j2Ctx = extractForClass(
+            "AuditWorker",
+            listOf(
+                mockAnnotation(qualifiedName = "lombok.extern.log4j.Log4j2"),
+                mockAnnotation(refName = "Getter"),
+                mockAnnotation(refName = "Setter"),
+            ),
+            fields = listOf(mockField("traceId", strType)),
+        )
+        assertTrue(log4j2Ctx.classOutline.contains("final Logger log"), log4j2Ctx.classOutline)
+        assertTrue(log4j2Ctx.classOutline.contains("String getTraceId()"), log4j2Ctx.classOutline)
+        assertTrue(log4j2Ctx.classOutline.contains("void setTraceId(String)"), log4j2Ctx.classOutline)
+        assertTrue(log4j2Ctx.scopeChain.contains("final Logger log"), log4j2Ctx.scopeChain)
+
+        val julLogCtx = extractForClass(
+            "JulWorker",
+            listOf(mockAnnotation(qualifiedName = "lombok.extern.java.Log")),
+        )
+        assertTrue(julLogCtx.classOutline.contains("final Logger log"), julLogCtx.classOutline)
+
+        val log4jCtx = extractForClass(
+            "Log4jWorker",
+            listOf(mockAnnotation(refName = "Log4j")),
+        )
+        assertTrue(log4jCtx.classOutline.contains("final Logger log"), log4jCtx.classOutline)
+
+        val commonsCtx = extractForClass(
+            "LegacyWorker",
+            listOf(mockAnnotation(refName = "CommonsLog")),
+        )
+        assertTrue(commonsCtx.classOutline.contains("final Log log"), commonsCtx.classOutline)
+    }
+
+    @Test
+    fun enclosingClassOutlineIncludesNonJdkSupertypesAndInterfacesWhileExcludingJdkAndDuplicates() {
+        val strType = simpleType("java.lang.String", "String")
+        val voidType = simpleType("void", "void")
+
+        val (_, objToString) = mockMethod("toString", strType)
+        val (_, objectCls) = mockClass(
+            name = "Object",
+            qualifiedName = "java.lang.Object",
+            methods = listOf(objToString),
+        )
+        val (_, servletInit) = mockMethod("doGet", voidType)
+        val (_, servletCls) = mockClass(
+            name = "HttpServlet",
+            qualifiedName = "jakarta.servlet.http.HttpServlet",
+            methods = listOf(servletInit),
+        )
+
+        val (_, rootSave) = mockMethod("save", strType, params = listOf("entity" to strType))
+        val (_, rootRepoCls) = mockClass(
+            name = "CrudRepository",
+            qualifiedName = "org.springframework.data.repository.CrudRepository",
+            isInterface = true,
+            methods = listOf(rootSave),
+        )
+
+        val (_, auditStamp) = mockMethod("touch", voidType)
+        val (_, auditIface) = mockClass(
+            name = "Auditable",
+            qualifiedName = "com.acme.Auditable",
+            isInterface = true,
+            methods = listOf(auditStamp),
+            supers = listOf(rootRepoCls),
+        )
+
+        val (_, baseExecute) = mockMethod("execute", voidType)
+        val (_, baseValidate) = mockMethod("validate", voidType)
+        val (_, baseService) = mockClass(
+            name = "BaseService",
+            qualifiedName = "com.acme.BaseService",
+            methods = listOf(baseExecute, baseValidate),
+            supers = listOf(objectCls),
+        )
+
+        val (_, ownExecute) = mockMethod("execute", voidType)
+        val (createState, ownCreate) = mockMethod("createOrder", voidType)
+        val unresolvedRepoType = simpleType(
+            canonical = "org.springframework.data.jpa.repository.JpaRepository<com.acme.Order, java.lang.Long>",
+            presentable = "JpaRepository<Order, Long>",
+            resolved = null,
+        )
+
+        val leafState = NodeState("Leaf")
+        val leaf = makeProxy<PsiElement>(leafState)
+        val (clsState, implCls) = mockClass(
+            name = "OrderServiceImpl",
+            qualifiedName = "com.acme.OrderServiceImpl",
+            methods = listOf(ownExecute, ownCreate),
+            supers = listOf(baseService, auditIface, servletCls, objectCls),
+            implementsListTypes = listOf(unresolvedRepoType),
+        )
+        val fileState = NodeState("File(OrderServiceImpl.java)")
+        fileState.handlers["getTextLength"] = { 200 }
+        fileState.handlers["findElementAt"] = { leaf }
+        fileState.handlers["getClasses"] = { arrayOf(implCls) }
+        val psiFile = makeProxy<PsiJavaFile>(fileState)
+        linkChild(fileState, psiFile, clsState, implCls)
+        linkChild(clsState, implCls, createState, ownCreate)
+        linkChild(createState, ownCreate, leafState, leaf)
+
+        val outline = JavaPsiContextExtractor.extract(psiFile, 80).classOutline
+        assertTrue(outline.contains("void createOrder()"), outline)
+        assertTrue(outline.contains("void validate()"), outline)
+        assertTrue(outline.contains("void touch()"), outline)
+        assertTrue(outline.contains("String save(String entity)"), outline)
+        assertFalse(outline.contains("toString"), "java.lang.Object must be excluded: $outline")
+        assertFalse(outline.contains("doGet"), "jakarta.servlet.* must be excluded: $outline")
+        assertEquals(1, Regex("void execute\\(\\)").findAll(outline).count(), "Overridden execute() must not duplicate: $outline")
+
+        val (repoClsState, repoCls) = mockClass(
+            name = "OrderRepository",
+            qualifiedName = "com.acme.OrderRepository",
+            isInterface = true,
+            implementsListTypes = listOf(unresolvedRepoType),
+        )
+        val repoLeafState = NodeState("RepoLeaf")
+        val repoLeaf = makeProxy<PsiElement>(repoLeafState)
+        linkChild(repoClsState, repoCls, repoLeafState, repoLeaf)
+        val repoFileState = NodeState("File(OrderRepository.java)")
+        repoFileState.handlers["getTextLength"] = { 100 }
+        repoFileState.handlers["findElementAt"] = { repoLeaf }
+        repoFileState.handlers["getClasses"] = { arrayOf(repoCls) }
+        val repoFile = makeProxy<PsiJavaFile>(repoFileState)
+        linkChild(repoFileState, repoFile, repoClsState, repoCls)
+
+        val repoOutline = JavaPsiContextExtractor.extract(repoFile, 20).classOutline
+        assertTrue(repoOutline.contains("interface OrderRepository"), repoOutline)
+        assertTrue(repoOutline.contains("JpaRepository<Order, Long>"), repoOutline)
     }
 }

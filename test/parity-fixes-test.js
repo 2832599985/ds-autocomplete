@@ -4,7 +4,9 @@
 "use strict";
 
 const assert = require("assert");
+const { EventEmitter } = require("events");
 const http = require("http");
+const https = require("https");
 const Module = require("module");
 const path = require("path");
 const fs = require("fs");
@@ -384,6 +386,12 @@ const configMod = origRequire.call(module, path.join(ROOT, "src", "config.js"));
 const cacheMod = origRequire.call(module, path.join(ROOT, "src", "cache.js"));
 const transportMod = origRequire.call(module, path.join(ROOT, "src", "transport.js"));
 const contextMod = origRequire.call(module, path.join(ROOT, "src", "contextEngine.js"));
+const constantsMod = origRequire.call(module, path.join(ROOT, "src", "constants.js"));
+const lexerMod = origRequire.call(module, path.join(ROOT, "src", "lexer.js"));
+const scopePlannerMod = origRequire.call(module, path.join(ROOT, "src", "scopePlanner.js"));
+const postProcessMod = origRequire.call(module, path.join(ROOT, "src", "postProcess.js"));
+const completionProviderMod = origRequire.call(module, path.join(ROOT, "src", "completionProvider.js"));
+const uiMod = origRequire.call(module, path.join(ROOT, "src", "ui.js"));
 const { state } = stateMod;
 
 let server = null;
@@ -961,6 +969,642 @@ test("PF-08", "cache partitioning + config invalidation, remoteModels in switchM
   const pkg = JSON.parse(pkgRaw);
   assert.strictEqual(pkg.contributes.configuration.properties["dsAutocomplete.model"].default, "deepseek-v4.1-flash");
   assert(!UI_EMOJI_RE.test(pkgRaw));
+});
+
+test("PF-09", "scopePlanner auto/smart/never/always modes, early stream stop, and lexical scope trimming", () => {
+  const { CompletionGranularity, planCompletionScope, shouldEarlyStopScopeStream, trimCompletionToScope } = scopePlannerMod;
+
+  const stmtDoc = new FakeDocument("function run(a, b) {\n  const total = \n}\n", "javascript");
+  const stmtPos = new Position(1, 16);
+
+  const neverPlan = planCompletionScope({ document: stmtDoc, position: stmtPos, mode: "never", userMaxTokens: 200 });
+  assert.strictEqual(neverPlan.granularity, CompletionGranularity.SINGLE_LINE);
+  assert.strictEqual(neverPlan.multiLine, false);
+  assert(neverPlan.maxTokens <= 48, `never maxTokens=${neverPlan.maxTokens}`);
+
+  const alwaysPlan = planCompletionScope({ document: stmtDoc, position: stmtPos, mode: "always", userMaxTokens: 200 });
+  assert.strictEqual(alwaysPlan.granularity, CompletionGranularity.FULL_BLOCK);
+  assert.strictEqual(alwaysPlan.multiLine, true);
+  assert(alwaysPlan.maxTokens >= 120, `always maxTokens=${alwaysPlan.maxTokens}`);
+
+  const autoPlan = planCompletionScope({ document: stmtDoc, position: stmtPos, mode: "auto", userMaxTokens: 200 });
+  const smartPlan = planCompletionScope({ document: stmtDoc, position: stmtPos, mode: "smart", userMaxTokens: 200 });
+  assert.strictEqual(autoPlan.granularity, CompletionGranularity.INLINE_STATEMENT);
+  assert.strictEqual(smartPlan.granularity, autoPlan.granularity);
+  assert.strictEqual(autoPlan.multiLine, true);
+  assert.strictEqual(autoPlan.maxStatements, 1);
+  assert.strictEqual(autoPlan.stopOnBalancedStatement, true);
+  assert.strictEqual(smartPlan.maxTokens, autoPlan.maxTokens);
+
+  // Scoped method body line under auto should allow multi-line block WITHOUT unconstrained FULL_BLOCK
+  const javaDoc = new FakeDocument("class Demo {\n  public int add(int a, int b) {\n    \n  }\n}\n", "java");
+  const javaPlan = planCompletionScope({ document: javaDoc, position: new Position(2, 4), mode: "auto", userMaxTokens: 200 });
+  assert.strictEqual(javaPlan.multiLine, true);
+  assert.notStrictEqual(javaPlan.granularity, CompletionGranularity.FULL_BLOCK);
+
+  // shouldEarlyStopScopeStream: immediate ';' stop on mandatory-semicolon lang ('java'), balanced cut on multi-line 'javascript', skip incomplete / for-header
+  const stmtCtx = lexerMod.analyzeCursorBraceContext(stmtDoc, stmtPos);
+  const javaInlinePlan = planCompletionScope({
+    document: new FakeDocument("class Run {\n  void f() {\n    int total = \n  }\n}\n", "java"),
+    position: new Position(2, 16),
+    mode: "auto",
+    userMaxTokens: 200,
+  });
+  assert.strictEqual(shouldEarlyStopScopeStream("computeSum(a,", "java", stmtCtx, javaInlinePlan), null);
+  assert.strictEqual(shouldEarlyStopScopeStream("computeSum(a, b);", "java", stmtCtx, javaInlinePlan), "computeSum(a, b);");
+  assert.strictEqual(shouldEarlyStopScopeStream("computeSum(a, b);\nconst extra = 2;", "javascript", stmtCtx, autoPlan), "computeSum(a, b);");
+
+  const forDoc = new FakeDocument("for (", "javascript");
+  const forPos = new Position(0, 5);
+  const forPlan = planCompletionScope({ document: forDoc, position: forPos, mode: "auto", userMaxTokens: 200 });
+  const forCtx = lexerMod.analyzeCursorBraceContext(forDoc, forPos);
+  assert.strictEqual(shouldEarlyStopScopeStream("let i = 0;", "javascript", forCtx, forPlan), null);
+
+  // trimCompletionToScope clips trailing statements for INLINE_STATEMENT / SINGLE_LINE, preserves FULL_BLOCK
+  const noisy = "a + b;\nconst extra = 2;\n";
+  assert.strictEqual(trimCompletionToScope(noisy, autoPlan, "javascript", "const r = ", "", stmtCtx), "a + b;");
+  assert.strictEqual(trimCompletionToScope("x + 1\nextraLine()", neverPlan, "javascript", "const r = ", "", stmtCtx), "x + 1");
+  assert.strictEqual(trimCompletionToScope(noisy, alwaysPlan, "javascript", "const r = ", "", stmtCtx), noisy);
+});
+
+test("PF-10", "SHA-256 cacheKey collision immunity, cacheGetFastHit (exact/sliding/TTL), and InFlightCompletionCoalescer 350ms grace", async () => {
+  resetHarness({ debounceMs: 15, multiLineMode: "auto" });
+
+  // 1. SHA-256 cacheKey avoids middle-section collisions and separates mode/apiBase
+  const head = "a".repeat(1200);
+  const tail = "z".repeat(1200);
+  const kA = cacheMod.cacheKey(head + "MIDDLE_X" + tail, "suf", "deepseek-v4.1-flash", "ml:auto", "https://api.deepseek.com");
+  const kB = cacheMod.cacheKey(head + "MIDDLE_Y" + tail, "suf", "deepseek-v4.1-flash", "ml:auto", "https://api.deepseek.com");
+  const kMode = cacheMod.cacheKey(head + "MIDDLE_X" + tail, "suf", "deepseek-v4.1-flash", "ml:never", "https://api.deepseek.com");
+  const kBase = cacheMod.cacheKey(head + "MIDDLE_X" + tail, "suf", "deepseek-v4.1-flash", "ml:auto", "https://custom.api/v1");
+  assert.notStrictEqual(kA, kB);
+  assert.notStrictEqual(kA, kMode);
+  assert.notStrictEqual(kA, kBase);
+
+  // 2. cacheGetFastHit exact, sliding (1..40 chars), and 30s TTL expiry
+  state.cache.clear();
+  state.cacheFastIndex.clear();
+  const uri = "file:///fast-hit.js";
+  cacheMod.cacheSet(kA, "total + tax;", {
+    uri,
+    line: 3,
+    linePrefix: "const sum = ",
+    suffixHead: "return sum;",
+    model: "deepseek-v4.1-flash",
+    multiLineTag: "ml:auto",
+    apiBase: serverBaseUrl + "/beta/completions",
+  });
+  const exactHit = cacheMod.cacheGetFastHit("deepseek-v4.1-flash", uri, 3, "const sum = ", "return sum;");
+  assert.deepStrictEqual(exactHit, { text: "total + tax;", isExactLine: true });
+
+  const slidingHit = cacheMod.cacheGetFastHit("deepseek-v4.1-flash", uri, 3, "const sum = tot", "return sum;");
+  assert.deepStrictEqual(slidingHit, { text: "al + tax;", isExactLine: false });
+
+  // Expire fast cache TTL
+  const rawEntry = state.cache.get(kA);
+  rawEntry.time = Date.now() - cacheMod.FAST_CACHE_TTL - 100;
+  const expiredHit = cacheMod.cacheGetFastHit("deepseek-v4.1-flash", uri, 3, "const sum = ", "return sum;");
+  assert.strictEqual(expiredHit, null);
+
+  // 3. InFlightCompletionCoalescer: adopt + extraTyped + 350ms grace keepalive & expiry cleanup
+  const coalescer = cacheMod.InFlightCompletionCoalescer;
+  coalescer.clear();
+  let canceled1 = 0;
+  const slot1 = coalescer.register("deepseek-v4.1-flash", uri, 5, "const x = ", "", () => { canceled1++; });
+  const adopted1 = coalescer.tryAdopt("deepseek-v4.1-flash", uri, 5, "const x = ma", "");
+  assert(adopted1, "expected compatible adopt");
+  assert.strictEqual(adopted1.extraTyped, "ma");
+  adopted1.cancelAdopt();
+
+  // Detach with 350ms grace: remains alive before 350ms, and re-adoption cancels pending teardown
+  coalescer.detachWithGrace(slot1, 350);
+  await sleep(70);
+  assert.strictEqual(canceled1, 0, "slot should stay alive inside 350ms grace");
+  const adopted2 = coalescer.tryAdopt("deepseek-v4.1-flash", uri, 5, "const x = max", "");
+  assert(adopted2 && adopted2.extraTyped === "max", "expected re-adoption during grace");
+  slot1.complete("max(a, b);");
+  assert.strictEqual(await adopted2.promise, "max(a, b);");
+
+  // Grace timeout cleanup when nobody adopts within 350ms
+  let canceled2 = 0;
+  const slot2 = coalescer.register("deepseek-v4.1-flash", uri, 6, "const y = ", "", () => { canceled2++; });
+  coalescer.detachWithGrace(slot2, 350);
+  await sleep(80);
+  assert.strictEqual(canceled2, 0);
+  await sleep(340);
+  assert.strictEqual(canceled2, 1, "grace timer should cancel un-adopted orphan after ~350ms");
+  assert.strictEqual(state.coalescerSlot, null);
+
+  // End-to-end provider fast hit uses cached result with 0 extra HTTP requests
+  resetHarness({ debounceMs: 15, multiLineMode: "auto" });
+  serverRequests = [];
+  enqueueHandlers(makeFimSSE(["compute(a, b);"]));
+  const doc = new FakeDocument("function demo(a, b) {\n  const out = \n  return out;\n}\n", "javascript", uri);
+  const items1 = await capturedInlineProvider.provideInlineCompletionItems(
+    doc,
+    new Position(1, 16),
+    { triggerKind: mockVscode.InlineCompletionTriggerKind.Automatic },
+    makeCancelToken()
+  );
+  assert.strictEqual(items1.length, 1);
+  assert.strictEqual(serverRequests.length, 1);
+
+  // User types "comp" on the same line -> cacheGetFastHit serves sliding remainder with 0 HTTP calls
+  doc._setText("function demo(a, b) {\n  const out = comp\n  return out;\n}\n");
+  const items2 = await capturedInlineProvider.provideInlineCompletionItems(
+    doc,
+    new Position(1, 20),
+    { triggerKind: mockVscode.InlineCompletionTriggerKind.Automatic },
+    makeCancelToken()
+  );
+  assert.strictEqual(items2.length, 1);
+  assert.strictEqual(items2[0].insertText, "ute(a, b);");
+  assert.strictEqual(serverRequests.length, 1, "fast hit must avoid extra HTTP request");
+});
+
+test("PF-11", "healMissingStatementSemicolon & Step 1d single leading-space dedup in postProcessCompletion", () => {
+  const { healMissingStatementSemicolon, postProcessCompletion } = postProcessMod;
+
+  // Statement assignment / return / keyword healing
+  assert.strictEqual(healMissingStatementSemicolon("a + b", "const res = ", "", "javascript"), "a + b;");
+  assert.strictEqual(healMissingStatementSemicolon("foo()", "int x = ", "", "java"), "foo();");
+  assert.strictEqual(
+    healMissingStatementSemicolon("OrderDto.create(id)", "return ", "", "java", {
+      scopePlan: { granularity: "FULL_BLOCK" },
+      suffix: "\n}",
+    }),
+    "OrderDto.create(id);"
+  );
+  assert.strictEqual(
+    healMissingStatementSemicolon("a + b", "return ", "", "javascript", {
+      scopePlan: { granularity: "FULL_BLOCK" },
+      suffix: "\n}",
+    }),
+    "a + b"
+  );
+
+  // Guard rails: Python, for-header, incomplete tail, chained suffix line
+  assert.strictEqual(healMissingStatementSemicolon("a + b", "res = ", "", "python"), "a + b");
+  assert.strictEqual(
+    healMissingStatementSemicolon("0", "for (let i = ", "", "javascript", { prefixText: "for (let i = " }),
+    "0"
+  );
+  assert.strictEqual(healMissingStatementSemicolon("a +", "const res = ", "", "javascript"), "a +");
+  assert.strictEqual(
+    healMissingStatementSemicolon("fetch(url)", "const p = ", "", "javascript", { suffix: "\n  .then(r => r)" }),
+    "fetch(url)"
+  );
+
+  // Step 1d: dedup redundant single leading space when line before cursor ends with single space
+  const docSpace = new FakeDocument("function f() {\n  const val = \n}\n", "javascript");
+  const posSpace = new Position(1, 14);
+  const bCtxSpace = lexerMod.analyzeCursorBraceContext(docSpace, posSpace);
+  assert.strictEqual(postProcessCompletion(" compute();", docSpace, posSpace, bCtxSpace, { multiLine: false }), "compute();");
+  // Also verifies Step 1d + semicolon healing cooperate when ';' was omitted
+  assert.strictEqual(postProcessCompletion(" compute()", docSpace, posSpace, bCtxSpace, { multiLine: false }), "compute();");
+
+  // Must NOT strip multi-space indentation on blank indent-only line
+  const docIndent = new FakeDocument("function f() {\n  \n}\n", "javascript");
+  const posIndent = new Position(1, 2);
+  const bCtxIndent = lexerMod.analyzeCursorBraceContext(docIndent, posIndent);
+  const notStripped = postProcessCompletion("  const z = 1;", docIndent, posIndent, bCtxIndent, { multiLine: true });
+  assert.strictEqual(notStripped, "const z = 1;");
+
+  // Must NOT strip double leading spaces (Step 1d guards !cleaned.startsWith("  "), leaving Step 3 newline handling intact)
+  assert.strictEqual(postProcessCompletion("  compute();", docSpace, posSpace, bCtxSpace, { multiLine: false }), "\n  compute();");
+  // Must NOT strip single leading space inside comment lines
+  const docCmt = new FakeDocument("// header \n", "javascript");
+  const posCmt = new Position(0, 10);
+  const bCtxCmt = lexerMod.analyzeCursorBraceContext(docCmt, posCmt);
+  assert.strictEqual(postProcessCompletion(" details", docCmt, posCmt, bCtxCmt, { multiLine: false }), " details");
+});
+
+test("PF-12", "Adaptive debounce gives 0.45x speedup after '=' operator and enforces 70ms floor", () => {
+  resetHarness({ debounceMs: 200 });
+  state.lastKeystrokeAt = 0;
+
+  const eqDoc = new FakeDocument("const result =", "javascript");
+  const eqDelay = completionProviderMod.computeAdaptiveDebounce(eqDoc, new Position(0, 14));
+  assert.strictEqual(eqDelay, 90, `expected round(200*0.45)=90, got ${eqDelay}`);
+
+  // Floor at 70ms when base * 0.45 < 70 (150 * 0.45 = 67.5 -> 68 -> clamped 70)
+  settings.debounceMs = 150;
+  state.lastKeystrokeAt = 0;
+  const floorDelay = completionProviderMod.computeAdaptiveDebounce(eqDoc, new Position(0, 14));
+  assert.strictEqual(floorDelay, 70, `expected 70ms floor, got ${floorDelay}`);
+
+  // Normal identifier tail keeps full base debounceMs
+  settings.debounceMs = 200;
+  state.lastKeystrokeAt = 0;
+  const identDoc = new FakeDocument("const result", "javascript");
+  const normalDelay = completionProviderMod.computeAdaptiveDebounce(identDoc, new Position(0, 12));
+  assert.strictEqual(normalDelay, 200);
+});
+
+test("PF-13", "Delayed 280ms loading status avoids spinner flicker on fast hits and shows/clears spinner on slow requests", async () => {
+  const origCreateStatusBar = mockVscode.window.createStatusBarItem;
+  const recordedTexts = [];
+  mockVscode.window.createStatusBarItem = () => {
+    const item = origCreateStatusBar();
+    return {
+      show: () => item.show(),
+      dispose: () => item.dispose(),
+      set command(v) { item.command = v; },
+      set tooltip(v) { item.tooltip = v; },
+      get tooltip() { return item.tooltip; },
+      set text(v) {
+        recordedTexts.push(v);
+        item.text = v;
+      },
+      get text() { return item.text; },
+    };
+  };
+
+  try {
+    // 1. Fast SSE response (< 280ms) must NEVER flash "$(sync~spin)" or "DS…"
+    resetHarness({ debounceMs: 15, multiLineMode: "auto", model: "deepseek-v4.1-flash", chatThinking: "fast" });
+    recordedTexts.length = 0;
+    enqueueHandlers(makeFimSSE([" 42;"]));
+    const fastDoc = new FakeDocument("function a() {\n  const fastVal =\n}\n", "javascript", "file:///fast-ui.js");
+    const itemsFast = await capturedInlineProvider.provideInlineCompletionItems(
+      fastDoc,
+      new Position(1, 17),
+      { triggerKind: mockVscode.InlineCompletionTriggerKind.Automatic },
+      makeCancelToken()
+    );
+    assert.strictEqual(itemsFast.length, 1);
+    await sleep(320); // wait past 280ms to verify timer was cancelled cleanly
+    assert(
+      !recordedTexts.some((t) => String(t).includes("$(sync~spin)") || String(t) === "DS…"),
+      `unexpected spinner flicker on fast response: ${JSON.stringify(recordedTexts)}`
+    );
+
+    // 2. Slow SSE response (>= 280ms) MUST show spinner after 280ms and restore status text after finish
+    recordedTexts.length = 0;
+    enqueueHandlers(async (req, res) => {
+      await sleep(340);
+      await makeFimSSE([" 99;"])(req, res);
+    });
+    const slowDoc = new FakeDocument("function b() {\n  const slowVal =\n}\n", "javascript", "file:///slow-ui.js");
+    const itemsSlow = await capturedInlineProvider.provideInlineCompletionItems(
+      slowDoc,
+      new Position(1, 17),
+      { triggerKind: mockVscode.InlineCompletionTriggerKind.Automatic },
+      makeCancelToken()
+    );
+    assert.strictEqual(itemsSlow.length, 1);
+    assert(
+      recordedTexts.some((t) => String(t).includes("$(sync~spin)")),
+      `expected delayed $(sync~spin) after 280ms, saw: ${JSON.stringify(recordedTexts)}`
+    );
+    assert.strictEqual(statusBarText, "$(symbol-text) DS V4.1 Flash · Fast");
+  } finally {
+    mockVscode.window.createStatusBarItem = origCreateStatusBar;
+  }
+});
+
+test("PF-14", "planSpeculativePrefetch rules & E2E post-Tab speculative prefetch (cooldown, silent, fast-hit warmed)", async () => {
+  const { planSpeculativePrefetch } = completionProviderMod;
+
+  // 1. Completed ';' statement schedules virtual next line keeping base indentation
+  const text1 = "function demo(a, b) {\n  const x = computeSum(a, b);\n}\n";
+  const off1 = text1.indexOf("\n}\n");
+  const p1 = planSpeculativePrefetch(text1, off1, "computeSum(a, b);", "javascript", 2, false);
+  assert(p1 && !p1.alreadyOnNewLine);
+  assert.strictEqual(p1.line, 2);
+  assert.strictEqual(p1.linePrefix, "  ");
+
+  // 2. Opening '{' with auto-closed '}' expands next-line indentation cleanly
+  const text2 = "function demo(ok) {\n  if (ok) {}\n}\n";
+  const off2 = text2.indexOf("}\n}\n");
+  const p2 = planSpeculativePrefetch(text2, off2, "if (ok) {", "javascript", 2, false);
+  assert(p2 && !p2.alreadyOnNewLine);
+  assert.strictEqual(p2.linePrefix, "    ");
+  assert(p2.virtualDocumentText.includes("  if (ok) {\n    \n  }"), p2.virtualDocumentText);
+
+  // 3. Python ':' block header expands next-line indentation
+  const pyText = "def solve(x):\n";
+  const p3 = planSpeculativePrefetch(pyText, pyText.indexOf("\n"), "def solve(x):", "python", 4, false);
+  assert(p3 && p3.linePrefix === "    ");
+
+  // 4. Guards: comment-only, trivial punctuation, multiline unbalanced '{', trailing code on line
+  assert.strictEqual(planSpeculativePrefetch("const a = 1;\n// todo", 20, "// todo", "javascript"), null);
+  assert.strictEqual(planSpeculativePrefetch("const a = 1;", 12, ";", "javascript"), null);
+  assert.strictEqual(
+    planSpeculativePrefetch("if (ok) {\n  work();", 19, "if (ok) {\n  work();", "javascript"),
+    null
+  );
+  assert.strictEqual(planSpeculativePrefetch("const x = computeSum(a, b); extra()", 27, "computeSum(a, b);", "javascript"), null);
+
+  // 5. E2E post-Tab acceptance triggers quiet speculative prefetch + 1500ms cooldown
+  resetHarness({ debounceMs: 15, multiLineMode: "auto", chainedTab: false });
+  state.lastSpeculativeAt = 0;
+  serverRequests = [];
+
+  const docCode = "function calc(a, b) {\n  const x = computeSum(a, b);\n  const z = 1;\n  return x + z;\n}\n";
+  const doc = new FakeDocument(docCode, "javascript", "file:///spec.js");
+  const caretPos = new Position(1, 29);
+  const ed = new FakeEditor(doc, new Selection(caretPos, caretPos));
+  mockVscode.window.activeTextEditor = ed;
+  state.lastSuggestion = {
+    text: "computeSum(a, b);",
+    uri: doc.uri.toString(),
+    line: 1,
+    character: 12,
+  };
+  const expPlan = planSpeculativePrefetch(docCode, doc.offsetAt(caretPos), "computeSum(a, b);", "javascript", 4, false);
+  assert(expPlan, "expected valid speculative plan for E2E doc");
+
+  enqueueHandlers(makeFimSSE(["const y = x * 2;"]));
+  const statusBefore = statusBarText;
+  const infoBefore = infoMessages.length;
+  const warnBefore = warningMessages.length;
+  await commandHandlers["dsAutocomplete.onAccept"]();
+  await sleep(90);
+
+  assert.strictEqual(serverRequests.length, 1, "speculative prefetch should fire 1 background FIM request");
+  assert.strictEqual(statusBarText, statusBefore, "speculative prefetch must not flash status spinner");
+  assert.strictEqual(infoMessages.length, infoBefore);
+  assert.strictEqual(warningMessages.length, warnBefore);
+
+  const prefetched = cacheMod.cacheGetFastHit(
+    settings.model,
+    doc.uri.toString(),
+    expPlan.line,
+    expPlan.linePrefix,
+    expPlan.suffixHead
+  );
+  assert(prefetched && prefetched.text.includes("const y = x * 2;"), `expected cached speculative prefetch, got ${JSON.stringify(prefetched)}`);
+
+  // Immediate second accept within 1500ms cooldown must NOT issue another request
+  state.lastSuggestion = { text: "anotherCall();", uri: doc.uri.toString(), line: 1, character: 12 };
+  await commandHandlers["dsAutocomplete.onAccept"]();
+  await sleep(40);
+  assert.strictEqual(serverRequests.length, 1, "1500ms cooldown must block back-to-back speculative prefetch");
+});
+
+test("PF-15", "inlineTransform streams onProgress (TTFT + chars) and skips WorkspaceEdit/editor.edit on no-op output", async () => {
+  const origWithProgress = mockVscode.window.withProgress;
+  const reports = [];
+  mockVscode.window.withProgress = async (_opts, task) =>
+    task({ report: (p) => reports.push(p) }, makeCancelToken());
+
+  try {
+    // 1. inlineEditCommand reports TTFT + character progress over multi-chunk SSE
+    resetHarness({ chatThinking: "fast" });
+    reports.length = 0;
+    const doc1 = new FakeDocument("const a = 1;\n", "javascript", "file:///edit-prog.js");
+    const ed1 = new FakeEditor(doc1, new Selection(new Position(0, 0), new Position(0, 12)));
+    mockVscode.window.activeTextEditor = ed1;
+    enqueueHandlers(makeChatSSE(["const a = ", "20 ", "+ 30;"], { chunkDelayMs: 135 }));
+    await commandHandlers["dsAutocomplete.inlineEdit"]("set to 50");
+    assert.strictEqual(ed1.editCalls, 1);
+    assert(reports.length >= 1, "expected >=1 progress.report call in inlineEdit");
+    assert(reports.some((r) => r && typeof r.message === "string" && r.message.includes("字符") && !UI_EMOJI_RE.test(r.message)));
+
+    // 2. generateComments reports progress over multi-chunk SSE
+    reports.length = 0;
+    const doc2 = new FakeDocument("function add(a, b) {\n  return a + b;\n}\n", "javascript", "file:///comment-prog.js");
+    const ed2 = new FakeEditor(doc2);
+    mockVscode.window.activeTextEditor = ed2;
+    enqueueHandlers(makeChatSSE(["// sum ", "numbers\nfunction add(a, b) {\n  return a + b;\n}"], { chunkDelayMs: 135 }));
+    await commandHandlers["dsAutocomplete.generateComments"]();
+    assert.strictEqual(ed2.editCalls, 1);
+    assert(reports.length >= 1, "expected >=1 progress.report call in generateComments");
+
+    // 3. No-op skip when cleaned transform output === original text (inlineEdit & generateComments)
+    const noopCode = "const unchanged = 42;";
+    const doc3 = new FakeDocument(noopCode + "\n", "javascript", "file:///noop-edit.js");
+    const ed3 = new FakeEditor(doc3, new Selection(new Position(0, 0), new Position(0, noopCode.length)));
+    mockVscode.window.activeTextEditor = ed3;
+    enqueueHandlers(makeChatSSE(["```js\n" + noopCode + "\n```"]));
+    await commandHandlers["dsAutocomplete.inlineEdit"]("noop");
+    assert.strictEqual(ed3.editCalls, 0, "no-op inlineEdit output must skip editor.edit");
+    assert(statusBarText.includes("无需修改"), `unexpected status on no-op edit: ${statusBarText}`);
+
+    const noopFile = "function same() {\n  return 1;\n}\n";
+    const doc4 = new FakeDocument(noopFile, "javascript", "file:///noop-comment.js");
+    const ed4 = new FakeEditor(doc4);
+    mockVscode.window.activeTextEditor = ed4;
+    enqueueHandlers(makeChatSSE([noopFile]));
+    await commandHandlers["dsAutocomplete.generateComments"]();
+    assert.strictEqual(ed4.editCalls, 0, "no-op comment output must skip editor.edit");
+
+    // 4. Safe fallback if progress object lacks report()
+    mockVscode.window.withProgress = async (_opts, task) => task({}, makeCancelToken());
+    const doc5 = new FakeDocument("const k = 1;\n", "javascript", "file:///noprogress.js");
+    const ed5 = new FakeEditor(doc5, new Selection(new Position(0, 0), new Position(0, 12)));
+    mockVscode.window.activeTextEditor = ed5;
+    enqueueHandlers(makeChatSSE(["const k = 2;"]));
+    await commandHandlers["dsAutocomplete.inlineEdit"]("change to 2");
+    assert.strictEqual(ed5.editCalls, 1);
+  } finally {
+    mockVscode.window.withProgress = origWithProgress;
+  }
+});
+
+test("PF-16", "UI Control Center multiLineMode toggle (global/workspace scope, 0 emojis) & connection warm-up on activate/config change", async () => {
+  // 1. UI Control Center multiLineMode switch via switchModel QuickPick
+  const origGetConfig = mockVscode.workspace.getConfiguration;
+  const updateCalls = [];
+  let workspaceMultiLineMode = undefined;
+  mockVscode.workspace.getConfiguration = () => ({
+    get: (k) => settings[k],
+    inspect: (k) => (k === "multiLineMode" ? { workspaceValue: workspaceMultiLineMode } : {}),
+    update: async (k, v, target) => {
+      updateCalls.push({ k, v, target });
+      settings[k] = v;
+      if (k === "multiLineMode" && target === false) workspaceMultiLineMode = v;
+    },
+  });
+
+  try {
+    resetHarness({ multiLine: false, multiLineMode: "auto" });
+    let stage = 0;
+    showQuickPickHandler = (items) => {
+      stage++;
+      for (const it of items) {
+        assert(!UI_EMOJI_RE.test(it.label || ""), `emoji in QuickPick label: ${it.label}`);
+        assert(!UI_EMOJI_RE.test(it.description || ""), `emoji in QuickPick desc: ${it.description}`);
+      }
+      if (stage === 1) return items.find((i) => i.value === "__switchMultiLineMode");
+      return items.find((i) => i.value === "always");
+    };
+    await commandHandlers["dsAutocomplete.switchModel"]();
+    assert.strictEqual(settings.multiLineMode, "always");
+    assert.strictEqual(settings.multiLine, true, "enabling always should un-disable multiLine");
+    assert(updateCalls.some((c) => c.k === "multiLineMode" && c.v === "always" && c.target === true));
+    assert(statusBarTooltip.includes("Block"), `expected Block in statusBarTooltip: ${statusBarTooltip}`);
+
+    // When workspaceValue is already set, applyMultiLineMode updates workspace target (false)
+    updateCalls.length = 0;
+    workspaceMultiLineMode = "always";
+    await uiMod.applyMultiLineMode("never");
+    assert.strictEqual(settings.multiLineMode, "never");
+    assert(updateCalls.some((c) => c.k === "multiLineMode" && c.v === "never" && c.target === false));
+    assert(statusBarTooltip.includes("Line"), `expected Line in statusBarTooltip: ${statusBarTooltip}`);
+  } finally {
+    mockVscode.workspace.getConfiguration = origGetConfig;
+  }
+
+  // 2. Extension lifecycle warmUpConnection on activate (HTTPS remote) & apiBase config change + direct HTTP warmUpConnection
+  const origHttpsRequest = https.request;
+  const httpsCalls = [];
+  https.request = (url, opts, cb) => {
+    httpsCalls.push({ url: String(url), method: opts && opts.method, headers: opts && opts.headers });
+    const req = new EventEmitter();
+    req.end = () => {
+      const res = new EventEmitter();
+      res.statusCode = 200;
+      res.resume = () => {};
+      if (typeof cb === "function") cb(res);
+    };
+    req.destroy = () => {};
+    return req;
+  };
+
+  try {
+    state.lastWarmUpAt = 0;
+    resetHarness({ enabled: true, apiKey: "sk-warm-lifecycle", apiBase: "https://api.deepseek.com/beta/completions" });
+    await sleep(20);
+    assert.strictEqual(httpsCalls.length, 1, "activate should warm up remote https endpoint");
+    assert.strictEqual(httpsCalls[0].method, "HEAD");
+    assert.strictEqual(httpsCalls[0].url, "https://api.deepseek.com/v1/models");
+    assert.strictEqual(httpsCalls[0].headers.Authorization, "Bearer sk-warm-lifecycle");
+
+    // Changing apiBase resets cooldown and warms up the new host
+    settings.apiBase = "https://gw.example.org/v1/chat/completions";
+    fireConfigChange("dsAutocomplete.apiBase");
+    await sleep(20);
+    assert.strictEqual(httpsCalls.length, 2, "apiBase change should re-trigger warmup");
+    assert.strictEqual(httpsCalls[1].url, "https://gw.example.org/v1/models");
+  } finally {
+    https.request = origHttpsRequest;
+  }
+
+  // Direct transport.warmUpConnection against ephemeral mock HTTP server
+  state.lastWarmUpAt = 0;
+  serverRequests = [];
+  enqueueHandlers((_req, res) => {
+    res.writeHead(200);
+    res.end();
+  });
+  const ok = await transportMod.warmUpConnection(serverBaseUrl + "/beta/completions", "test-parity-key");
+  assert.strictEqual(ok, true);
+  assert.strictEqual(serverRequests.length, 1);
+  assert.strictEqual(serverRequests[0].method, "HEAD");
+  assert.strictEqual(serverRequests[0].url, "/v1/models");
+});
+
+test("PF-17", "Cache stores post-processed semicolon/space text so cacheGetSliding and cacheGetFastHit match insertText", async () => {
+  resetHarness({ debounceMs: 0, multiLine: false, commentToCode: false, model: "deepseek-v4.1-flash" });
+  const uri = "file:///pf17.js";
+  // Raw SSE omits ';' and adds a redundant leading space; postProcess strips space and heals ';'
+  enqueueHandlers(makeFimSSE([' userName + "!"']));
+  const doc = new FakeDocument("function greet(userName) {\n  const out = \n}\n", "javascript", { uriStr: uri });
+  const pos = new Position(1, 14);
+  const items1 = await capturedInlineProvider.provideInlineCompletionItems(
+    doc,
+    pos,
+    { triggerKind: mockVscode.InlineCompletionTriggerKind.Automatic },
+    makeCancelToken()
+  );
+  assert.strictEqual(items1.length, 1);
+  assert.strictEqual(items1[0].insertText, 'userName + "!";');
+
+  state.lastSuggestion = null;
+  state.recentSuggestions = [];
+  const prefixTyped = doc.lineAt(1).text.slice(0, 14) + "use";
+  const suffixHead = doc.getText().slice(doc.offsetAt(pos), doc.offsetAt(pos) + 200);
+  const directRem = cacheMod.cacheGetSliding({
+    model: settings.model,
+    uri,
+    line: 1,
+    linePrefix: prefixTyped,
+    suffixHead,
+  });
+  assert.strictEqual(directRem, 'rName + "!";', "cacheGetSliding must reflect post-processed healed text");
+
+  const fastRem = cacheMod.cacheGetFastHit(settings.model, uri, 1, prefixTyped, suffixHead);
+  assert.strictEqual(fastRem && fastRem.text, 'rName + "!";', "cacheGetFastHit must reflect post-processed healed text");
+});
+
+test("PF-18", "Concurrent command stream survives 4 rapid incompatible autocomplete FIM bursts", async () => {
+  resetHarness({ debounceMs: 5, chatThinking: "fast", multiLineMode: "auto" });
+  const docA = new FakeDocument("function sum(a, b) {\n  return a + b;\n}\n", "javascript", { uriStr: "file:///cmdA.js" });
+  mockVscode.window.activeTextEditor = new FakeEditor(docA, new Selection(new Position(0, 0), new Position(3, 0)));
+
+  let cmdAborted = false;
+  enqueueHandlers(
+    (_req, res) => {
+      res.on("close", () => {
+        if (!res.writableFinished) cmdAborted = true;
+      });
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write('data: {"choices":[{"delta":{"content":"```javascript\\n// sum helper\\n"}}]}\n\n');
+      setTimeout(() => {
+        res.write('data: {"choices":[{"delta":{"content":"function sum(a, b) {\\n  return a + b;\\n}\\n```"}}]}\n\n');
+        res.write("data: [DONE]\n\n");
+        res.end();
+      }, 120);
+    },
+    (_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      setTimeout(() => {
+        if (!res.writableEnded) {
+          res.write('data: {"choices":[{"delta":{"content":"0;"}}]}\n\n');
+          res.write("data: [DONE]\n\n");
+          res.end();
+        }
+      }, 200);
+    },
+    (_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      setTimeout(() => {
+        if (!res.writableEnded) {
+          res.write('data: {"choices":[{"delta":{"content":"1;"}}]}\n\n');
+          res.write("data: [DONE]\n\n");
+          res.end();
+        }
+      }, 200);
+    },
+    (_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      setTimeout(() => {
+        if (!res.writableEnded) {
+          res.write('data: {"choices":[{"delta":{"content":"2;"}}]}\n\n');
+          res.write("data: [DONE]\n\n");
+          res.end();
+        }
+      }, 200);
+    },
+    makeFimSSE(["name;"])
+  );
+
+  const cmdPromise = commandHandlers["dsAutocomplete.generateComments"]();
+  await sleep(25);
+  assert(state.activeRequests.command, "command channel should be active");
+
+  const autoPromises = [];
+  for (let i = 0; i < 4; i++) {
+    const docI = new FakeDocument(`export function g${i}(name: string) {\n  return \`Hi #${i}: \${\`;\n}\n`, "typescript", { uriStr: "file:///edB.ts" });
+    const posI = new Position(1, docI.lineAt(1).text.indexOf("${") + 2);
+    autoPromises.push(
+      capturedInlineProvider.provideInlineCompletionItems(
+        docI,
+        posI,
+        { triggerKind: mockVscode.InlineCompletionTriggerKind.Automatic },
+        makeCancelToken()
+      )
+    );
+    await sleep(18);
+  }
+
+  const [autoResults] = await Promise.all([Promise.all(autoPromises), cmdPromise]);
+  assert.strictEqual(cmdAborted, false, "command stream must not be aborted by rapid autocomplete bursts");
+  assert(docA.getText().includes("// sum helper"), "command output should be applied to EditorA");
+  const last = autoResults[autoResults.length - 1];
+  assert(last && last.length === 1 && last[0].insertText.includes("name"), `expected final autocomplete output, got ${JSON.stringify(last)}`);
 });
 
 async function main() {

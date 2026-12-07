@@ -1,4 +1,4 @@
-# DS Autocomplete for IntelliJ IDEA (v1.11.0)
+# DS Autocomplete for IntelliJ IDEA (v1.12.0)
 
 面向 IntelliJ IDEA（兼容 2025.3+ / 2026.3，Java 25）的纯原生 Kotlin/JVM DeepSeek V4 / V4.1 代码补全与内联重构插件。
 
@@ -7,17 +7,17 @@
 - **零外部进程依赖**：纯 Kotlin/JVM 构建，基于 `java.net.http.HttpClient` HTTP/1.1 Keep-Alive 长连接直连 DeepSeek FIM / Chat-FIM / Chat API（回环代理地址自动绕过系统代理）。
 - **双通道请求隔离**：`AUTOCOMPLETE`（行内补全/注释转代码）与 `COMMAND`（内联编辑/优化/修复/生成注释/下一处编辑）独立管控生命周期，快速打字并发顶替不会误杀正在执行的长耗时指令。
 - **IDEA 原生内联灰字补全**：接入 `com.intellij.inline.completion.provider`（`DebouncedInlineCompletionProvider`），原生支持 `Tab` 采纳、`Alt+Shift+\` 手动唤起与 `Esc` 取消，并通过 `DsLookupActionPromoter` 自动协调原生 Java 语法联想与 Live Template。
-- **极速零卡顿补全热路径**：启动时自动预热 Keep-Alive 连接池，内置精确回退/1~40 字符滑动缓存（0ms 响应）与 **在途前缀请求合并**（打字续写直接复用未完成的流式请求，不白白掐断重发）；前置 ReadAction 仅采集最小快照，PSI 上下文按光标偏移与修改计数智能缓存。
-- **Java PSI 跨类语义增强**：`JavaPsiContextExtractor` 优先解析点号链式调用接收者类型（如 `service.findOrder(id).orElseThrow().`），结合按距离优先的局部变量、父类签名与跨标签页邻居缓存生成高命中补全，并在输出阶段自动修复 Chat-FIM 语句末尾缺失分号与多余单空格。
+- **极速零卡顿补全热路径**：启动时自动预热 Keep-Alive 连接池，内置精确回退/1~40 字符滑动缓存（0ms 响应）、**在途前缀请求合并**（打字续写直接复用未完成的流式请求，350ms 孤儿宽限防误杀）与 **接受后（post-Tab）静默投机预取下一行**；结合实证调优的 Hybrid 上下文窗口（`12000 / 8000 / 2500`）显著降低中大型文件冷启动 TTFT；前置 ReadAction 仅采集最小快照，PSI 上下文按光标偏移与修改计数智能缓存。
+- **Java PSI 跨类语义 & Lombok 增强**：`JavaPsiContextExtractor` 优先解析点号链式调用接收者类型，支持识别 Lombok `@Data` / `@Getter` / `@Setter` / `@Value` / `@Builder` / `@AllArgsConstructor` / `@RequiredArgsConstructor` / `@NoArgsConstructor` / `@Slf4j` / `@Log4j2` 等合成成员，并在大纲中引入非 JDK 父类/接口方法签名，结合按距离优先的局部变量与跨标签页邻居缓存生成高命中补全，在输出阶段自动修复语句末尾缺失分号与多余单空格。
 - **词法级括号自愈 & 纯净注释护盾**：多语言词法扫描器（支持 Java 文本块、Kotlin/Rust 原始字符串、JS 模板字面量与正则）自动剥离外部已闭合括号并补齐未闭合内层块；生成注释后自动剥离 Javadoc `<p>`/`{@link}`/`{@code}` 标签，并通过 100% 非注释代码 Token 比对拦截逻辑篡改。
 - **IDEA Document 安全写入**：所有输出统一归一化为纯 LF（`\n`），杜绝 IntelliJ `Document` 因 `\r\n` 抛出换行符异常。
 
 ## 磁盘安装方法
 
-1. 构建或获取分发包：`idea-plugin/build/distributions/ds-autocomplete-idea-1.11.0.zip`
+1. 构建或获取分发包：`idea-plugin/build/distributions/ds-autocomplete-idea-1.12.0.zip`
 2. 在 IntelliJ IDEA 中打开 `Settings -> Plugins`
 3. 点击右上角齿轮图标 -> `Install Plugin from Disk...`
-4. 选择 `ds-autocomplete-idea-1.11.0.zip` 并点击 `OK / Apply`（如需重启 IDE 按提示确认即可）。
+4. 选择 `ds-autocomplete-idea-1.12.0.zip` 并点击 `OK / Apply`（如需重启 IDE 按提示确认即可）。
 
 ## 配置说明
 
@@ -52,6 +52,6 @@
 # 运行确定性 JUnit 5 单元测试套件并打包安装归档
 .\gradlew.bat test buildPlugin --no-daemon
 
-# 运行真机 DeepSeek V4.1 + JDK javac / Python py_compile 实测基准（需配置自己的接口地址与 Key，也可用 DS_API_BASE / DS_API_KEY / DS_MODEL 环境变量）
-.\gradlew.bat liveBenchmark "-Dds.apiBase=https://api.deepseek.com/beta/completions" "-Dds.apiKey=your-api-key" "-Dds.model=deepseek-v4.1-flash" --no-daemon
+# 运行真机 DeepSeek V4.1 + JDK javac / Python py_compile 实测基准与企业级 48 场景压测（需配置自己的接口地址与 Key，也可用 DS_API_BASE / DS_API_KEY / DS_MODEL 环境变量）
+.\gradlew.bat liveBenchmark liveStressBenchmark "-Dds.apiBase=https://api.deepseek.com/beta/completions" "-Dds.apiKey=your-api-key" "-Dds.model=deepseek-v4.1-flash" --no-daemon
 ```

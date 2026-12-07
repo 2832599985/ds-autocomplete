@@ -1,4 +1,4 @@
-// Comprehensive Live Production Benchmark for ds-autocomplete v1.11.0
+// Comprehensive Live Production Benchmark for ds-autocomplete v1.12.0
 // Exercises real extension.js + src/*.js modules against a configured API endpoint:
 //   DS_API_BASE (default: https://api.deepseek.com/beta/completions)
 //   DS_API_KEY  (required for live runs)
@@ -1158,7 +1158,7 @@ const V1_SPECS = [
         filler + "\n\n" +
         "    public OrderSummaryDto buildOrderSummary(CreateOrderRequest req) {\n" +
         "        Objects.requireNonNull(req, \"req\");\n" +
-        "        // Build and return OrderSummaryDto from req's order code and discounted net cents\n" +
+        "        // Build and return OrderSummaryDto from req's order code and inline arithmetic (gross * (100 - discountPct) / 100)\n" +
         "        return OrderSummaryDto.§\n" +
         "    }\n" +
         "}\n"
@@ -2230,14 +2230,19 @@ addCase("V3", "V3-01", "java", "Concurrent generateComments (command) + 4 rapid 
   const cmdRec = await cmdCallWait;
   assert(state.activeRequests.command, "command request should be active");
 
-  // Fire 4 rapid autocomplete calls on EditorB while command stream is active
+  // Fire 4 rapid incompatible autocomplete calls on EditorB while command stream is active
   const autoPromises = [];
   for (let i = 0; i < 4; i++) {
+    const { doc: docI, pos: posI } = mkDoc(
+      `export function greet${i}(name: string): string {\n  return \`Hello #${i}, \${§}\`;\n}\n`,
+      "typescript",
+      { name: "EditorB.ts" }
+    );
     const waitSent = waitForNextHttpSent((c) => c !== cmdRec);
     autoPromises.push(
       capturedInlineProvider.provideInlineCompletionItems(
-        docB,
-        posB,
+        docI,
+        posI,
         { triggerKind: mockVscode.InlineCompletionTriggerKind.Automatic },
         makeCancelToken()
       )
@@ -3109,7 +3114,7 @@ addCase("V5", "V5-05", "javascript", "Clear SecretStorage via setSecretApiKey(''
   return { preview: items[0].insertText };
 });
 
-addCase("V5", "V5-06", "multi", "switchModel QuickPick schema (2 sep, 5 thinking, 4 models, 4 actions, 0 emojis) + live thinking switch", async () => {
+addCase("V5", "V5-06", "multi", "switchModel QuickPick schema (2 sep, 5 thinking, 4 models, 5 actions, 0 emojis) + live thinking switch", async () => {
   await resetHarnessAsync({ model: LIVE_MODEL, chatThinking: "fast", enabled: true });
   showQuickPickHandler = (items) => {
     const seps = items.filter((i) => i.kind === mockVscode.QuickPickItemKind.Separator);
@@ -3121,7 +3126,7 @@ addCase("V5", "V5-06", "multi", "switchModel QuickPick schema (2 sep, 5 thinking
     assert.strictEqual(models.length, 4, `expected 4 models, got ${models.length}`);
     assert.deepStrictEqual(
       actions.map((a) => a.value),
-      ["__toggleEnabled", "__fetchModels", "__setApiKey", "__showStats"]
+      ["__toggleEnabled", "__switchMultiLineMode", "__fetchModels", "__setApiKey", "__showStats"]
     );
     for (const it of items) {
       assert(!UI_EMOJI_RE.test(it.label || ""), `emoji in label: ${it.label}`);
@@ -3168,7 +3173,7 @@ addCase("V5", "V5-07", "javascript", "dsAutocomplete.showStats displays requests
   await commandHandlers["dsAutocomplete.showStats"]();
   assert.strictEqual(infoMessages.length, infoBefore + 1);
   const msg = infoMessages[infoMessages.length - 1].msg;
-  assert(msg.includes("v1.11.0"), `expected v1.11.0 in showStats: ${msg}`);
+  assert(msg.includes("v1.12.0"), `expected v1.12.0 in showStats: ${msg}`);
   assert(msg.includes(`API 请求 ${state.stats.requests} 次`), `missing requests count in showStats: ${msg}`);
   assert(msg.includes(`缓存命中 ${state.stats.cacheHits}`), `missing cacheHits in showStats: ${msg}`);
   assert(msg.includes(`首字延迟 ${state.stats.lastTtftMs}ms (均值 ${state.stats.avgTtftMs}ms)`), `missing TTFT in showStats: ${msg}`);
@@ -3283,7 +3288,7 @@ async function main() {
   }
 
   console.log(
-    `=== DS Autocomplete v1.11.0 Comprehensive Live Benchmark ===\n` +
+    `=== DS Autocomplete v1.12.0 Comprehensive Live Benchmark ===\n` +
       `Endpoint : ${DEFAULT_SETTINGS.apiBase}\n` +
       `Model    : ${DEFAULT_SETTINGS.model}\n` +
       `Cases    : ${selected.length}/${CASES.length}\n` +
