@@ -3,6 +3,7 @@ package com.dsautocomplete.settings
 import com.dsautocomplete.core.cache.InFlightCompletionCoalescer
 import com.dsautocomplete.core.cache.PrefixSlidingCache
 import com.dsautocomplete.core.cache.RecentEditsTracker
+import com.dsautocomplete.core.context.DiscoveredFileMeta
 import com.dsautocomplete.core.context.JavaPsiContextExtractor
 import com.dsautocomplete.core.model.DsConstants
 import com.dsautocomplete.core.model.NeighborFileSnapshot
@@ -61,9 +62,21 @@ class DsRuntimeService : Disposable {
         val text: String,
     )
 
-    private data class CachedNeighborDoc(
+    private data class NeighborDocKey(
+        val uri: String,
         val modStamp: Long,
+        val length: Long,
+    )
+
+    private data class CachedNeighborDoc(
         val snapshot: NeighborFileSnapshot,
+    )
+
+    private data class CachedProjectScan(
+        val structureModCount: Long,
+        val rootModCount: Long,
+        val cachedAtMs: Long,
+        val entries: List<DiscoveredFileMeta>,
     )
 
     private data class PsiCacheKey(
@@ -74,16 +87,41 @@ class DsRuntimeService : Disposable {
     )
 
     /**
-     * Thread-safe bounded LRU cache for neighbor editor tab snapshots keyed by URI and document
-     * modification stamp, avoiding redundant full-document text copies on unmodified tabs.
+     * Thread-safe bounded LRU cache for neighbor file snapshots keyed by
+     * `(uri, modificationStamp, length)`, avoiding redundant text copies and disk reads on
+     * unmodified open or unopened neighbor files.
      */
     private class NeighborDocCache(
-        private val maxEntries: Int = 24,
+        private val maxEntries: Int = 32,
     ) {
         private val lock = Any()
-        private val entries = object : LinkedHashMap<String, CachedNeighborDoc>(maxEntries + 1, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedNeighborDoc>?): Boolean =
+        private val entries = object : LinkedHashMap<NeighborDocKey, CachedNeighborDoc>(maxEntries + 1, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<NeighborDocKey, CachedNeighborDoc>?): Boolean =
                 size > maxEntries
+        }
+
+        fun get(
+            uri: String,
+            modStamp: Long,
+            length: Long,
+        ): NeighborFileSnapshot? {
+            if (uri.isEmpty()) return null
+            val key = NeighborDocKey(uri = uri, modStamp = modStamp, length = length)
+            synchronized(lock) {
+                return entries[key]?.snapshot
+            }
+        }
+
+        fun put(
+            snapshot: NeighborFileSnapshot,
+            modStamp: Long,
+            length: Long,
+        ) {
+            if (snapshot.uri.isEmpty()) return
+            val key = NeighborDocKey(uri = snapshot.uri, modStamp = modStamp, length = length)
+            synchronized(lock) {
+                entries[key] = CachedNeighborDoc(snapshot = snapshot)
+            }
         }
 
         fun getOrCreate(
@@ -91,15 +129,16 @@ class DsRuntimeService : Disposable {
             fileName: String,
             languageId: String,
             modStamp: Long,
+            length: Long = -1L,
             textProvider: () -> String,
         ): NeighborFileSnapshot {
             if (uri.isEmpty()) {
                 return NeighborFileSnapshot(uri = uri, fileName = fileName, languageId = languageId, text = textProvider())
             }
+            val key = NeighborDocKey(uri = uri, modStamp = modStamp, length = length)
             synchronized(lock) {
-                val cached = entries[uri]
+                val cached = entries[key]
                 if (cached != null &&
-                    cached.modStamp == modStamp &&
                     cached.snapshot.fileName == fileName &&
                     cached.snapshot.languageId == languageId
                 ) {
@@ -113,16 +152,74 @@ class DsRuntimeService : Disposable {
                 text = textProvider(),
             )
             synchronized(lock) {
-                val existing = entries[uri]
+                val existing = entries[key]
                 if (existing != null &&
-                    existing.modStamp == modStamp &&
                     existing.snapshot.fileName == fileName &&
                     existing.snapshot.languageId == languageId
                 ) {
                     return existing.snapshot
                 }
-                entries[uri] = CachedNeighborDoc(modStamp = modStamp, snapshot = created)
+                entries[key] = CachedNeighborDoc(snapshot = created)
                 return created
+            }
+        }
+
+        fun clear() {
+            synchronized(lock) {
+                entries.clear()
+            }
+        }
+    }
+
+    /**
+     * Thread-safe bounded cache for per-project compatible-language file metadata scans,
+     * invalidated by VFS structure modification count, project root modification count, or TTL.
+     */
+    private class ProjectScanCache(
+        private val maxProjects: Int = 8,
+    ) {
+        private val lock = Any()
+        private val entries = object : LinkedHashMap<String, CachedProjectScan>(maxProjects + 1, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedProjectScan>?): Boolean =
+                size > maxProjects
+        }
+
+        fun get(
+            projectKey: String,
+            structureModCount: Long,
+            rootModCount: Long,
+            ttlMs: Long,
+            nowMs: Long,
+        ): List<DiscoveredFileMeta>? {
+            if (projectKey.isEmpty()) return null
+            synchronized(lock) {
+                val cached = entries[projectKey] ?: return null
+                if (cached.structureModCount != structureModCount ||
+                    cached.rootModCount != rootModCount ||
+                    (nowMs - cached.cachedAtMs) >= ttlMs
+                ) {
+                    entries.remove(projectKey)
+                    return null
+                }
+                return cached.entries
+            }
+        }
+
+        fun put(
+            projectKey: String,
+            structureModCount: Long,
+            rootModCount: Long,
+            nowMs: Long,
+            files: List<DiscoveredFileMeta>,
+        ) {
+            if (projectKey.isEmpty()) return
+            synchronized(lock) {
+                entries[projectKey] = CachedProjectScan(
+                    structureModCount = structureModCount,
+                    rootModCount = rootModCount,
+                    cachedAtMs = nowMs,
+                    entries = files.toList(),
+                )
             }
         }
 
@@ -214,7 +311,8 @@ class DsRuntimeService : Disposable {
     val coalescer: InFlightCompletionCoalescer = InFlightCompletionCoalescer()
     val recentEdits: RecentEditsTracker = RecentEditsTracker()
 
-    private val neighborDocCache = NeighborDocCache(maxEntries = 24)
+    private val neighborDocCache = NeighborDocCache(maxEntries = 32)
+    private val projectScanCache = ProjectScanCache(maxProjects = 8)
     private val javaPsiContextCache = JavaPsiContextCache(maxEntries = 16)
     private val remoteModelsState = AtomicReference<Pair<String, List<RemoteModelInfo>>?>(null)
     private val activeTransformingUris = ConcurrentHashMap<String, AtomicInteger>()
@@ -336,14 +434,76 @@ class DsRuntimeService : Disposable {
         fileName: String,
         languageId: String,
         modStamp: Long,
+        length: Long = -1L,
         textProvider: () -> String,
     ): NeighborFileSnapshot = neighborDocCache.getOrCreate(
         uri = uri,
         fileName = fileName,
         languageId = languageId,
         modStamp = modStamp,
+        length = length,
         textProvider = textProvider,
     )
+
+    fun getCachedNeighborSnapshot(
+        uri: String,
+        modStamp: Long,
+        length: Long,
+    ): NeighborFileSnapshot? = neighborDocCache.get(
+        uri = uri,
+        modStamp = modStamp,
+        length = length,
+    )
+
+    fun putCachedNeighborSnapshot(
+        snapshot: NeighborFileSnapshot,
+        modStamp: Long,
+        length: Long,
+    ) {
+        neighborDocCache.put(
+            snapshot = snapshot,
+            modStamp = modStamp,
+            length = length,
+        )
+    }
+
+    fun clearNeighborDocCache() {
+        neighborDocCache.clear()
+    }
+
+    fun getCachedProjectScan(
+        projectKey: String,
+        structureModCount: Long,
+        rootModCount: Long,
+        ttlMs: Long = 8_000L,
+        nowMs: Long = System.currentTimeMillis(),
+    ): List<DiscoveredFileMeta>? = projectScanCache.get(
+        projectKey = projectKey,
+        structureModCount = structureModCount,
+        rootModCount = rootModCount,
+        ttlMs = ttlMs,
+        nowMs = nowMs,
+    )
+
+    fun putCachedProjectScan(
+        projectKey: String,
+        structureModCount: Long,
+        rootModCount: Long,
+        nowMs: Long = System.currentTimeMillis(),
+        entries: List<DiscoveredFileMeta>,
+    ) {
+        projectScanCache.put(
+            projectKey = projectKey,
+            structureModCount = structureModCount,
+            rootModCount = rootModCount,
+            nowMs = nowMs,
+            files = entries,
+        )
+    }
+
+    fun clearProjectScanCache() {
+        projectScanCache.clear()
+    }
 
     fun getCachedPsiContext(
         uri: String,
@@ -473,6 +633,7 @@ class DsRuntimeService : Disposable {
         transport.supersedeAll()
         cache.clear()
         neighborDocCache.clear()
+        projectScanCache.clear()
         javaPsiContextCache.clear()
         lastSpeculativePrefetchAtMs.set(0L)
         remoteModelsState.set(null)

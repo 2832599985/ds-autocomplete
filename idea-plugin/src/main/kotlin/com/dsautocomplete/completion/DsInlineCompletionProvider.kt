@@ -4,7 +4,9 @@ import com.dsautocomplete.core.cache.AdaptiveDebounce
 import com.dsautocomplete.core.cache.InFlightCompletionCoalescer
 import com.dsautocomplete.core.context.CompletionScopePlanner
 import com.dsautocomplete.core.context.ContextOptions
+import com.dsautocomplete.core.context.IdeaCrossFileBridge
 import com.dsautocomplete.core.context.JavaPsiContextExtractor
+import com.dsautocomplete.core.context.PhaseAResult
 import com.dsautocomplete.core.context.PolyglotContextEngine
 import com.dsautocomplete.core.lexer.BraceReconciler
 import com.dsautocomplete.core.lexer.CodeLexer
@@ -13,7 +15,6 @@ import com.dsautocomplete.core.model.CompletionLengthMode
 import com.dsautocomplete.core.model.CompletionScopePlan
 import com.dsautocomplete.core.model.DocumentSnapshot
 import com.dsautocomplete.core.model.DsConstants
-import com.dsautocomplete.core.model.NeighborFileSnapshot
 import com.dsautocomplete.core.model.PostProcessOptions
 import com.dsautocomplete.core.model.RecentEdit
 import com.dsautocomplete.core.postprocess.PostProcessor
@@ -43,8 +44,6 @@ import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.application.readAction
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.editor.Editor
-import com.intellij.openapi.fileEditor.FileDocumentManager
-import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.project.Project
@@ -344,7 +343,16 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
             val linePrefix = if ('\r' in beforeOnLine) beforeOnLine.replace("\r\n", "\n").replace('\r', '\n') else beforeOnLine
             val rawSuffixHead = docText.substring(caretOffset, minOf(docText.length, caretOffset + 200))
             val suffixHead = if ('\r' in rawSuffixHead) rawSuffixHead.replace("\r\n", "\n").replace('\r', '\n') else rawSuffixHead
-            val neighbors = collectNeighborSnapshots(editor.project, vf, runtime)
+            val neighborPhaseA = IdeaCrossFileBridge.discoverPhaseA(
+                project = editor.project,
+                currentFile = vf,
+                currentUri = uri,
+                currentFileName = fileName,
+                currentLanguageId = languageId,
+                currentText = docText,
+                caretOffset = caretOffset,
+                runtime = runtime,
+            )
 
             InitialReadSnapshot(
                 snapshot = DocumentSnapshot(uri = uri, fileName = fileName, text = docText, languageId = languageId),
@@ -355,7 +363,7 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                 beforeOnLine = beforeOnLine,
                 linePrefix = linePrefix,
                 suffixHead = suffixHead,
-                neighbors = neighbors,
+                neighborPhaseA = neighborPhaseA,
             )
         } ?: return InlineCompletionSuggestion.Empty
 
@@ -504,12 +512,25 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
             JavaPsiContextExtractor.JavaPsiContext()
         }
 
+        val callerCtx = currentCoroutineContext()
+        val isCancelled: () -> Boolean = { !callerCtx.isActive }
+        if (isCancelled()) return InlineCompletionSuggestion.Empty
+
+        val neighbors = withContext(Dispatchers.IO) {
+            IdeaCrossFileBridge.loadPhaseB(
+                phaseA = initial.neighborPhaseA,
+                runtime = runtime,
+                isCancelled = isCancelled,
+            )
+        }
+        if (isCancelled()) return InlineCompletionSuggestion.Empty
+
         val recentEdits = runtime.recentEdits.getRecentForFile(initial.snapshot.uri)
         val fimPayload = PolyglotContextEngine.buildFIM(
             doc = initial.snapshot,
             caretOffset = initial.caretOffset,
             opts = contextOpts,
-            neighbors = initial.neighbors,
+            neighbors = neighbors,
             recentEdits = recentEdits,
             psiTypeContext = psiCtx.relatedTypesLine,
             psiScopeOverride = psiCtx.scopeChain.ifBlank { null },
@@ -551,9 +572,6 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
             precedingCommentIndent = precedingCommentIndent,
             scopePlan = scopePlan,
         )
-
-        val callerCtx = currentCoroutineContext()
-        val isCancelled: () -> Boolean = { !callerCtx.isActive }
 
         try {
             val apiKey = withContext(Dispatchers.IO) {
@@ -956,36 +974,6 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
         }
     }
 
-    private fun collectNeighborSnapshots(
-        project: Project?,
-        currentFile: VirtualFile?,
-        runtime: DsRuntimeService,
-    ): List<NeighborFileSnapshot> {
-        if (project == null || project.isDisposed) return emptyList()
-        val openFiles = FileEditorManager.getInstance(project).openFiles
-        if (openFiles.isEmpty()) return emptyList()
-
-        val docManager = FileDocumentManager.getInstance()
-        val result = ArrayList<NeighborFileSnapshot>(4)
-        for (vf in openFiles) {
-            if (vf == currentFile || !vf.isValid || vf.isDirectory) continue
-            if (vf.length > 200_000L) continue
-            val doc = docManager.getCachedDocument(vf) ?: continue
-            val langId = DsEditorSupport.resolveLanguageId(null, vf)
-            result.add(
-                runtime.getOrCreateNeighborSnapshot(
-                    uri = vf.url,
-                    fileName = vf.name,
-                    languageId = langId,
-                    modStamp = doc.modificationStamp,
-                    textProvider = { doc.text },
-                ),
-            )
-            if (result.size >= 6) break
-        }
-        return result
-    }
-
     private fun triggerSpeculativePrefetch(
         environment: InlineCompletionInsertEnvironment,
         elements: List<InlineCompletionElement>,
@@ -1089,6 +1077,8 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                 uri = uri,
                 fileName = DsEditorSupport.resolveFileName(vf, psiFile),
                 languageId = languageId,
+                project = project,
+                virtualFile = vf,
                 plan = plan,
                 cacheModelKey = cacheModelKey,
                 lengthMode = lengthMode,
@@ -1097,7 +1087,6 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                 userMaxTokens = settings.maxTokens,
                 multiLine = settings.multiLine,
                 apiKeyFallback = fallbackKey,
-                neighbors = collectNeighborSnapshots(project, vf, runtime),
                 recentEdits = runtime.recentEdits.getRecentForFile(uri),
                 psiCtx = psiCtx,
             )
@@ -1166,11 +1155,42 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                         userMaxTokens = taskSnapshot.userMaxTokens,
                         multiLineEnabled = taskSnapshot.multiLine,
                     )
+                    val phaseA = taskSnapshot.project?.let { proj ->
+                        runReadActionBlocking {
+                            if (cancelRequested.get() || proj.isDisposed) {
+                                null
+                            } else {
+                                val safeVf = taskSnapshot.virtualFile?.takeIf { it.isValid }
+                                IdeaCrossFileBridge.discoverPhaseA(
+                                    project = proj,
+                                    currentFile = safeVf,
+                                    currentUri = taskSnapshot.uri,
+                                    currentFileName = taskSnapshot.fileName,
+                                    currentLanguageId = taskSnapshot.languageId,
+                                    currentText = virtualSnapshot.text,
+                                    caretOffset = virtualOffset,
+                                    runtime = runtime,
+                                )
+                            }
+                        }
+                    }
+                    if (cancelRequested.get()) return@execute
+                    val neighbors = if (phaseA != null) {
+                        IdeaCrossFileBridge.loadPhaseB(
+                            phaseA = phaseA,
+                            runtime = runtime,
+                            isCancelled = { cancelRequested.get() },
+                        )
+                    } else {
+                        emptyList()
+                    }
+                    if (cancelRequested.get()) return@execute
+
                     val fimPayload = PolyglotContextEngine.buildFIM(
                         doc = virtualSnapshot,
                         caretOffset = virtualOffset,
                         opts = taskSnapshot.contextOpts,
-                        neighbors = taskSnapshot.neighbors,
+                        neighbors = neighbors,
                         recentEdits = taskSnapshot.recentEdits,
                         psiTypeContext = taskSnapshot.psiCtx.relatedTypesLine,
                         psiScopeOverride = taskSnapshot.psiCtx.scopeChain.ifBlank { null },
@@ -1274,7 +1294,7 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
         val beforeOnLine: String,
         val linePrefix: String,
         val suffixHead: String,
-        val neighbors: List<NeighborFileSnapshot>,
+        val neighborPhaseA: PhaseAResult,
     )
 
     private data class CompletionReadSnapshot(
@@ -1294,6 +1314,8 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
         val uri: String,
         val fileName: String,
         val languageId: String,
+        val project: Project?,
+        val virtualFile: VirtualFile?,
         val plan: SpeculativePrefetchPlan,
         val cacheModelKey: String,
         val lengthMode: CompletionLengthMode,
@@ -1302,7 +1324,6 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
         val userMaxTokens: Int,
         val multiLine: Boolean,
         val apiKeyFallback: String,
-        val neighbors: List<NeighborFileSnapshot>,
         val recentEdits: List<RecentEdit>,
         val psiCtx: JavaPsiContextExtractor.JavaPsiContext,
     )

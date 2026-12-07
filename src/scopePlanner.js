@@ -62,6 +62,37 @@ const RE_CSHARP_ATTR_LINE = /^\s*\[[^\]\n]+\]\s*$/;
 const RE_PY_MEMBER_HEAD = /^\s*(?:(?:async\s+)?def|class)\s+[A-Za-z_]\w*/;
 const RE_LEADING_AT_ANN = /^@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*/;
 
+const ENTRY_POINT_MAIN_LANGS = new Set([
+  "java",
+  "kotlin",
+  "csharp",
+  "go",
+  "rust",
+  "c",
+  "cpp",
+  "python",
+]);
+const SUPPRESS_MAIN_HINT =
+  "Note: this file already defines a main() entry point; do NOT generate another main() method here — suggest a field, constructor, or helper method appropriate for this class instead.";
+const RE_MAIN_SUBSTR_WORD = /\b(?:main|Main)\b|__main__/;
+const RE_EXPLICIT_MAIN_INTENT =
+  /\bmain\b|\bvoid\s+m\w*|\bfun\s+m\w*|\bfunc\s+m\w*|\bfn\s+m\w*|\bMain\b|__name__/;
+const RE_PSVM_INTENT = /\bpsvm\b/i;
+const RE_MAIN_COMMENT_INTENT = /\bmain\b|主方法|入口/i;
+
+const RE_JAVA_STATIC_MAIN =
+  /^(?:(?:public|protected|private|final|strictfp|synchronized)\s+)*static\s+(?:(?:public|protected|private|final|strictfp|synchronized)\s+)*void\s+main\s*\(/;
+const RE_JAVA_INSTANCE_MAIN =
+  /^(?:(?:public|protected|private|final)\s+)?void\s+main\s*\(\s*(?:(?:final\s+)?String\s*(?:\[\s*\]|\.\.\.)\s*[A-Za-z_]\w*|(?:final\s+)?String\s+[A-Za-z_]\w*\s*\[\s*\])?\s*\)/;
+const RE_KOTLIN_MAIN =
+  /^(?:(?:public|private|internal)\s+)?(?:suspend\s+)?fun\s+main\s*\(/;
+const RE_CSHARP_MAIN =
+  /^(?:(?:public|private|internal|async)\s+)*static\s+(?:(?:public|private|internal|async)\s+)*(?:void|int|Task(?:\s*<\s*int\s*>)?)\s+Main\s*\(/;
+const RE_GO_MAIN = /^func\s+main\s*\(\s*\)/;
+const RE_RUST_MAIN = /^(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?fn\s+main\s*\(\s*\)/;
+const RE_C_MAIN = /^(?:int|void)\s+main\s*\(/;
+const RE_PYTHON_MAIN = /^if\s+__name__\s*==\s*['"]__main__['"]\s*:/;
+
 function leadingWhitespace(line) {
   const m = String(line || "").match(/^[ \t]*/);
   return m ? m[0] : "";
@@ -134,18 +165,25 @@ function buildSnapshot(opts = {}) {
   for (let i = 0; i < line; i++) caretOffset += lines[i].length + 1;
   caretOffset += character;
 
+  const offsetAt = (p) => {
+    const ln = clamp((p && p.line) || 0, 0, Math.max(0, lines.length - 1));
+    const ch = clamp((p && p.character) || 0, 0, (lines[ln] || "").length);
+    let off = 0;
+    for (let i = 0; i < ln; i++) off += lines[i].length + 1;
+    return off + ch;
+  };
+
   const mockDoc = {
     languageId: lang,
     lineCount: lines.length,
-    getText: () => normalizedText,
-    lineAt: (idx) => ({ text: idx >= 0 && idx < lines.length ? lines[idx] : "" }),
-    offsetAt: (p) => {
-      const ln = clamp((p && p.line) || 0, 0, Math.max(0, lines.length - 1));
-      const ch = clamp((p && p.character) || 0, 0, (lines[ln] || "").length);
-      let off = 0;
-      for (let i = 0; i < ln; i++) off += lines[i].length + 1;
-      return off + ch;
+    getText: (range) => {
+      if (!range || !range.start || !range.end) return normalizedText;
+      const startOff = offsetAt(range.start);
+      const endOff = offsetAt(range.end);
+      return normalizedText.slice(Math.max(0, startOff), Math.max(startOff, endOff));
     },
+    lineAt: (idx) => ({ text: idx >= 0 && idx < lines.length ? lines[idx] : "" }),
+    offsetAt,
     positionAt: (offset) => {
       const clamped = clamp(offset || 0, 0, normalizedText.length);
       let off = 0;
@@ -1461,6 +1499,148 @@ function findScopeCutLineIndex(text, normLang, braceCtx, plan, forStreaming, cur
   return -1;
 }
 
+function hasPossibleMainToken(text) {
+  return (
+    typeof text === "string" &&
+    (text.includes("main") || text.includes("Main") || text.includes("__main__"))
+  );
+}
+
+function matchesEntryPointDeclLine(declHead, lang) {
+  switch (lang) {
+    case "java":
+      return RE_JAVA_STATIC_MAIN.test(declHead) || RE_JAVA_INSTANCE_MAIN.test(declHead);
+    case "kotlin":
+      return RE_KOTLIN_MAIN.test(declHead);
+    case "csharp":
+      return RE_CSHARP_MAIN.test(declHead);
+    case "go":
+      return RE_GO_MAIN.test(declHead);
+    case "rust":
+      return RE_RUST_MAIN.test(declHead);
+    case "c":
+    case "cpp":
+      return RE_C_MAIN.test(declHead);
+    case "python":
+      return RE_PYTHON_MAIN.test(declHead);
+    default:
+      return false;
+  }
+}
+
+/** Checks whether source or completion text declares a language entry-point main method. */
+function containsEntryPointMainDecl(text, normLang, opts = null) {
+  const lang = normalizeLanguageId(normLang);
+  if (!text || !ENTRY_POINT_MAIN_LANGS.has(lang)) return false;
+
+  const normalized = normalizeTextLF(text);
+  if (!hasPossibleMainToken(normalized) || !RE_MAIN_SUBSTR_WORD.test(normalized)) {
+    return false;
+  }
+
+  const skipLine = opts && typeof opts.skipLine === "number" ? opts.skipLine : -1;
+  const lines = normalized.split("\n");
+  let lexState = null;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const prevState = lexState;
+    lexState = scanCodeBrackets(line, lang, prevState).endState;
+
+    if (i === skipLine) continue;
+    if (
+      prevState &&
+      (prevState.inTextBlock ||
+        prevState.inTripleSingle ||
+        prevState.rawCloseDelim ||
+        prevState.inCsharpVerbatim ||
+        prevState.inTemplate)
+    ) {
+      continue;
+    }
+
+    const codeOnly = stripCommentsOnLineWithState(line, lang, prevState).trim();
+    if (!codeOnly) continue;
+    const declHead = stripLeadingDecoratorsForHeader(codeOnly, lang);
+    if (!declHead) continue;
+
+    if (matchesEntryPointDeclLine(declHead, lang)) {
+      return true;
+    }
+    if (lang !== "python" && TYPE_CONTAINER_DECL.test(declHead)) {
+      const openBrace = declHead.indexOf("{");
+      if (openBrace >= 0) {
+        const afterBrace = stripLeadingDecoratorsForHeader(
+          declHead.slice(openBrace + 1).trim(),
+          lang
+        );
+        if (afterBrace && matchesEntryPointDeclLine(afterBrace, lang)) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+function hasDirectMainCommentAbove(snap, caretLine, normLang) {
+  if (!snap || caretLine <= 0) return false;
+  let idx = caretLine - 1;
+  let blanks = 0;
+  while (idx >= 0 && !snap.lineAt(idx).trim() && blanks < 3) {
+    idx--;
+    blanks++;
+  }
+  while (idx >= 0 && isAttrOrAnnotation(snap.lineAt(idx), normLang)) {
+    idx--;
+  }
+  if (idx < 0 || !snap.lineAt(idx).trim()) return false;
+
+  if (isCommentLine(snap.lineAt(idx), normLang)) {
+    let steps = 0;
+    while (idx >= 0 && steps < 10 && isCommentLine(snap.lineAt(idx), normLang)) {
+      if (RE_MAIN_COMMENT_INTENT.test(snap.lineAt(idx))) return true;
+      idx--;
+      steps++;
+    }
+    return false;
+  }
+
+  const blockStart = findBlockCommentStart((k) => snap.lineAt(k), idx);
+  if (blockStart >= 0) {
+    for (let k = blockStart; k <= idx; k++) {
+      if (RE_MAIN_COMMENT_INTENT.test(snap.lineAt(k))) return true;
+    }
+  }
+  return false;
+}
+
+/** Determines whether duplicate main() generation should be suppressed at the current cursor. */
+function detectSuppressDuplicateMain(snap, beforeOnLine, normLang, scopeInfo) {
+  if (!snap || !scopeInfo || !scopeInfo.isMemberOrTopLevel) return false;
+  const lang = normalizeLanguageId(normLang || snap.normLang || "");
+  if (!ENTRY_POINT_MAIN_LANGS.has(lang)) return false;
+
+  const text = snap.normalizedText || "";
+  if (!hasPossibleMainToken(text) || !RE_MAIN_SUBSTR_WORD.test(text)) {
+    return false;
+  }
+
+  const before = String(beforeOnLine || "");
+  if (RE_EXPLICIT_MAIN_INTENT.test(before) || RE_PSVM_INTENT.test(before)) {
+    return false;
+  }
+  if (isCommentLine(before, lang) && RE_MAIN_COMMENT_INTENT.test(before)) {
+    return false;
+  }
+  if (hasDirectMainCommentAbove(snap, snap.line, lang)) {
+    return false;
+  }
+
+  return containsEntryPointMainDecl(text, lang, { skipLine: snap.line });
+}
+
 /**
  * Classifies cursor context into a concise completion granularity scope plan.
  */
@@ -1480,8 +1660,43 @@ function planCompletionScope(opts = {}) {
     .toLowerCase();
   const multiLineExplicitFalse = opts.multiLine === false || rawMode === "never";
 
-  if (multiLineExplicitFalse) {
+  const curLine = snap.lineAt(snap.line);
+  const charIdx = clamp(snap.character, 0, curLine.length);
+  const beforeOnLine = curLine.slice(0, charIdx);
+  const afterOnLine = curLine.slice(charIdx);
+  const beforeTrim = beforeOnLine.trim();
+  const afterTrim = afterOnLine.trim();
+  const isComment = Boolean(opts.isComment);
+  const hasCandidateMainToken =
+    ENTRY_POINT_MAIN_LANGS.has(normLang) &&
+    hasPossibleMainToken(snap.normalizedText) &&
+    RE_MAIN_SUBSTR_WORD.test(snap.normalizedText);
+
+  const finalizePlan = (plan, knownScopeInfo = null, knownBraceCtx = null) => {
+    let suppressDuplicateMain = false;
+    if (hasCandidateMainToken) {
+      const resolvedBCtx =
+        knownBraceCtx || opts.braceCtx || analyzeCursorBraceContext(snap.document, snap.position);
+      if (!(resolvedBCtx && resolvedBCtx.isBraceLang && !resolvedBCtx.inCodeContext && !isComment)) {
+        const resolvedScope = knownScopeInfo || analyzeEnclosingScope(snap, normLang, resolvedBCtx);
+        suppressDuplicateMain = detectSuppressDuplicateMain(snap, beforeOnLine, normLang, resolvedScope);
+      }
+    }
+    let promptScopeHint = plan.promptScopeHint || "";
+    if (suppressDuplicateMain) {
+      promptScopeHint = promptScopeHint
+        ? `${promptScopeHint} ${SUPPRESS_MAIN_HINT}`
+        : SUPPRESS_MAIN_HINT;
+    }
     return {
+      ...plan,
+      promptScopeHint,
+      suppressDuplicateMain,
+    };
+  };
+
+  if (multiLineExplicitFalse) {
+    return finalizePlan({
       granularity: CompletionGranularity.SINGLE_LINE,
       maxTokens: Math.max(16, Math.min(safeUserMax, 48)),
       multiLine: false,
@@ -1495,7 +1710,7 @@ function planCompletionScope(opts = {}) {
       forHeaderParenDepthBeforeCaret: 0,
       insideForHeaderBeforeCaret: false,
       wholeFileMode: Boolean(opts.wholeFileMode),
-    };
+    });
   }
 
   const prefixText = snap.normalizedText.slice(0, snap.caretOffset);
@@ -1507,7 +1722,7 @@ function planCompletionScope(opts = {}) {
       normLang === "java" && safeUserMax <= 128
         ? Math.max(safeUserMax, 180)
         : Math.max(safeUserMax, 120);
-    return {
+    return finalizePlan({
       granularity: CompletionGranularity.FULL_BLOCK,
       maxTokens: maxTok,
       multiLine: true,
@@ -1521,16 +1736,10 @@ function planCompletionScope(opts = {}) {
       forHeaderParenDepthBeforeCaret,
       insideForHeaderBeforeCaret,
       wholeFileMode: Boolean(opts.wholeFileMode),
-    };
+    });
   }
 
   const bCtx = opts.braceCtx || analyzeCursorBraceContext(snap.document, snap.position);
-  const curLine = snap.lineAt(snap.line);
-  const charIdx = clamp(snap.character, 0, curLine.length);
-  const beforeOnLine = curLine.slice(0, charIdx);
-  const afterOnLine = curLine.slice(charIdx);
-  const beforeTrim = beforeOnLine.trim();
-  const afterTrim = afterOnLine.trim();
 
   if (rawMode === "line") {
     const isParenOrDotContinuation =
@@ -1547,84 +1756,99 @@ function planCompletionScope(opts = {}) {
       !RE_PY_BLOCK_LINE.test(beforeOnLine);
     const stmtTerminatorNote =
       SCOPE_SEMICOLON_LANGS.has(normLang) && !afterTrim ? " including its terminating ';'" : "";
-    return {
-      granularity: isUnfinishedInline
-        ? CompletionGranularity.INLINE_STATEMENT
-        : CompletionGranularity.SINGLE_LINE,
-      maxTokens: Math.max(24, Math.min(safeUserMax, 56)),
-      multiLine: isParenOrDotContinuation,
-      maxStatements: 1,
-      maxNonEmptyLines: isParenOrDotContinuation ? 2 : 1,
-      stopOnBalancedStatement: true,
-      stopOnBalancedDoubleNewline: true,
-      singleMemberBlock: false,
-      promptScopeHint: `Output ONLY 1 concise statement at <CURSOR>${stmtTerminatorNote} and stop immediately.`,
-      normLang,
-      forHeaderParenDepthBeforeCaret,
-      insideForHeaderBeforeCaret,
-      wholeFileMode: Boolean(opts.wholeFileMode),
-    };
+    return finalizePlan(
+      {
+        granularity: isUnfinishedInline
+          ? CompletionGranularity.INLINE_STATEMENT
+          : CompletionGranularity.SINGLE_LINE,
+        maxTokens: Math.max(24, Math.min(safeUserMax, 56)),
+        multiLine: isParenOrDotContinuation,
+        maxStatements: 1,
+        maxNonEmptyLines: isParenOrDotContinuation ? 2 : 1,
+        stopOnBalancedStatement: true,
+        stopOnBalancedDoubleNewline: true,
+        singleMemberBlock: false,
+        promptScopeHint: `Output ONLY 1 concise statement at <CURSOR>${stmtTerminatorNote} and stop immediately.`,
+        normLang,
+        forHeaderParenDepthBeforeCaret,
+        insideForHeaderBeforeCaret,
+        wholeFileMode: Boolean(opts.wholeFileMode),
+      },
+      null,
+      bCtx
+    );
   }
 
   // SMART / AUTO mode: classify inline statements, populated blocks, empty blocks, comments, and members
   const scopeInfo = analyzeEnclosingScope(snap, normLang, bCtx);
-  const isComment = Boolean(opts.isComment);
 
   if (bCtx && bCtx.isBraceLang && !bCtx.inCodeContext && !isComment) {
-    return {
-      granularity: CompletionGranularity.SHORT_STATEMENT,
-      maxTokens: Math.max(32, Math.min(safeUserMax, 64)),
-      multiLine: true,
-      maxStatements: 0,
-      maxNonEmptyLines: 3,
-      stopOnBalancedStatement: false,
-      stopOnBalancedDoubleNewline: true,
-      singleMemberBlock: false,
-      promptScopeHint: "Complete ONLY 1-3 concise lines inside the current literal/block at <CURSOR>.",
-      normLang,
-      forHeaderParenDepthBeforeCaret,
-      insideForHeaderBeforeCaret,
-      wholeFileMode: Boolean(opts.wholeFileMode),
-    };
+    return finalizePlan(
+      {
+        granularity: CompletionGranularity.SHORT_STATEMENT,
+        maxTokens: Math.max(32, Math.min(safeUserMax, 64)),
+        multiLine: true,
+        maxStatements: 0,
+        maxNonEmptyLines: 3,
+        stopOnBalancedStatement: false,
+        stopOnBalancedDoubleNewline: true,
+        singleMemberBlock: false,
+        promptScopeHint: "Complete ONLY 1-3 concise lines inside the current literal/block at <CURSOR>.",
+        normLang,
+        forHeaderParenDepthBeforeCaret,
+        insideForHeaderBeforeCaret,
+        wholeFileMode: Boolean(opts.wholeFileMode),
+      },
+      scopeInfo,
+      bCtx
+    );
   }
 
   if (isComment) {
-    return {
-      granularity: CompletionGranularity.SINGLE_BLOCK,
-      maxTokens: Math.min(Math.max(safeUserMax, 112), 160),
-      multiLine: true,
-      maxStatements: 0,
-      maxNonEmptyLines: 0,
-      stopOnBalancedStatement: false,
-      stopOnBalancedDoubleNewline: true,
-      singleMemberBlock: scopeInfo.isMemberOrTopLevel && !scopeInfo.enclosingBlockIsSwitch,
-      promptScopeHint: scopeInfo.isMemberOrTopLevel
-        ? "Implement ONLY the single method or member requested at <CURSOR>; never emit extra sibling methods."
-        : "Implement ONLY the concise block requested by the comment right above <CURSOR> and stop.",
-      normLang,
-      forHeaderParenDepthBeforeCaret,
-      insideForHeaderBeforeCaret,
-      wholeFileMode: Boolean(opts.wholeFileMode),
-    };
+    return finalizePlan(
+      {
+        granularity: CompletionGranularity.SINGLE_BLOCK,
+        maxTokens: Math.min(Math.max(safeUserMax, 112), 160),
+        multiLine: true,
+        maxStatements: 0,
+        maxNonEmptyLines: 0,
+        stopOnBalancedStatement: false,
+        stopOnBalancedDoubleNewline: true,
+        singleMemberBlock: scopeInfo.isMemberOrTopLevel && !scopeInfo.enclosingBlockIsSwitch,
+        promptScopeHint: scopeInfo.isMemberOrTopLevel
+          ? "Implement ONLY the single method or member requested at <CURSOR>; never emit extra sibling methods."
+          : "Implement ONLY the concise block requested by the comment right above <CURSOR> and stop.",
+        normLang,
+        forHeaderParenDepthBeforeCaret,
+        insideForHeaderBeforeCaret,
+        wholeFileMode: Boolean(opts.wholeFileMode),
+      },
+      scopeInfo,
+      bCtx
+    );
   }
 
   if (isMemberHeaderOrAnnotation(beforeOnLine, beforeTrim, normLang, scopeInfo, bCtx)) {
-    return {
-      granularity: CompletionGranularity.SINGLE_BLOCK,
-      maxTokens: Math.min(Math.max(safeUserMax, 112), 144),
-      multiLine: true,
-      maxStatements: 0,
-      maxNonEmptyLines: 0,
-      stopOnBalancedStatement: false,
-      stopOnBalancedDoubleNewline: true,
-      singleMemberBlock: true,
-      promptScopeHint:
-        "Complete ONLY this single annotated or declared member/method at <CURSOR> and stop immediately; do NOT generate additional methods.",
-      normLang,
-      forHeaderParenDepthBeforeCaret,
-      insideForHeaderBeforeCaret,
-      wholeFileMode: Boolean(opts.wholeFileMode),
-    };
+    return finalizePlan(
+      {
+        granularity: CompletionGranularity.SINGLE_BLOCK,
+        maxTokens: Math.min(Math.max(safeUserMax, 112), 144),
+        multiLine: true,
+        maxStatements: 0,
+        maxNonEmptyLines: 0,
+        stopOnBalancedStatement: false,
+        stopOnBalancedDoubleNewline: true,
+        singleMemberBlock: true,
+        promptScopeHint:
+          "Complete ONLY this single annotated or declared member/method at <CURSOR> and stop immediately; do NOT generate additional methods.",
+        normLang,
+        forHeaderParenDepthBeforeCaret,
+        insideForHeaderBeforeCaret,
+        wholeFileMode: Boolean(opts.wholeFileMode),
+      },
+      scopeInfo,
+      bCtx
+    );
   }
 
   const opensBlockOnCurLine =
@@ -1635,133 +1859,161 @@ function planCompletionScope(opts = {}) {
 
   if (opensBlockOnCurLine) {
     if (beforeTrim.endsWith("{") && afterTrim.startsWith("}")) {
-      return {
-        granularity: CompletionGranularity.INLINE_STATEMENT,
-        maxTokens: Math.max(32, Math.min(safeUserMax, 64)),
+      return finalizePlan(
+        {
+          granularity: CompletionGranularity.INLINE_STATEMENT,
+          maxTokens: Math.max(32, Math.min(safeUserMax, 64)),
+          multiLine: true,
+          maxStatements: 1,
+          maxNonEmptyLines: 3,
+          stopOnBalancedStatement: true,
+          stopOnBalancedDoubleNewline: true,
+          singleMemberBlock: false,
+          promptScopeHint: "Complete ONLY the initializer/body inside the braces on this line and stop.",
+          normLang,
+          forHeaderParenDepthBeforeCaret,
+          insideForHeaderBeforeCaret,
+          wholeFileMode: Boolean(opts.wholeFileMode),
+        },
+        scopeInfo,
+        bCtx
+      );
+    }
+    return finalizePlan(
+      {
+        granularity: CompletionGranularity.SINGLE_BLOCK,
+        maxTokens: Math.min(Math.max(safeUserMax, 96), 128),
         multiLine: true,
-        maxStatements: 1,
-        maxNonEmptyLines: 3,
-        stopOnBalancedStatement: true,
+        maxStatements: 0,
+        maxNonEmptyLines: 0,
+        stopOnBalancedStatement: false,
         stopOnBalancedDoubleNewline: true,
-        singleMemberBlock: false,
-        promptScopeHint: "Complete ONLY the initializer/body inside the braces on this line and stop.",
+        singleMemberBlock: scopeInfo.isMemberOrTopLevel && !scopeInfo.enclosingBlockIsSwitch,
+        promptScopeHint: "Complete ONLY the body of the opened block at <CURSOR> concisely and stop.",
         normLang,
         forHeaderParenDepthBeforeCaret,
         insideForHeaderBeforeCaret,
         wholeFileMode: Boolean(opts.wholeFileMode),
-      };
-    }
-    return {
-      granularity: CompletionGranularity.SINGLE_BLOCK,
-      maxTokens: Math.min(Math.max(safeUserMax, 96), 128),
-      multiLine: true,
-      maxStatements: 0,
-      maxNonEmptyLines: 0,
-      stopOnBalancedStatement: false,
-      stopOnBalancedDoubleNewline: true,
-      singleMemberBlock: scopeInfo.isMemberOrTopLevel && !scopeInfo.enclosingBlockIsSwitch,
-      promptScopeHint: "Complete ONLY the body of the opened block at <CURSOR> concisely and stop.",
-      normLang,
-      forHeaderParenDepthBeforeCaret,
-      insideForHeaderBeforeCaret,
-      wholeFileMode: Boolean(opts.wholeFileMode),
-    };
+      },
+      scopeInfo,
+      bCtx
+    );
   }
 
   const hasDirectCommentAbove = hasDirectCommentAboveLine(snap, snap.line, normLang);
 
   if (beforeTrim) {
     if (hasDirectCommentAbove && !afterTrim) {
-      return {
-        granularity: CompletionGranularity.SHORT_STATEMENT,
-        maxTokens: Math.min(Math.max(safeUserMax, 80), 104),
-        multiLine: true,
-        maxStatements: 2,
-        maxNonEmptyLines: 4,
-        stopOnBalancedStatement: false,
-        stopOnBalancedDoubleNewline: true,
-        singleMemberBlock: false,
-        promptScopeHint:
-          "Complete ONLY the current statement (and at most 1 immediate follow-up statement required by the comment right above), then stop.",
-        normLang,
-        forHeaderParenDepthBeforeCaret,
-        insideForHeaderBeforeCaret,
-        wholeFileMode: Boolean(opts.wholeFileMode),
-      };
+      return finalizePlan(
+        {
+          granularity: CompletionGranularity.SHORT_STATEMENT,
+          maxTokens: Math.min(Math.max(safeUserMax, 80), 104),
+          multiLine: true,
+          maxStatements: 2,
+          maxNonEmptyLines: 4,
+          stopOnBalancedStatement: false,
+          stopOnBalancedDoubleNewline: true,
+          singleMemberBlock: false,
+          promptScopeHint:
+            "Complete ONLY the current statement (and at most 1 immediate follow-up statement required by the comment right above), then stop.",
+          normLang,
+          forHeaderParenDepthBeforeCaret,
+          insideForHeaderBeforeCaret,
+          wholeFileMode: Boolean(opts.wholeFileMode),
+        },
+        scopeInfo,
+        bCtx
+      );
     }
     const stmtTerminatorNote =
       SCOPE_SEMICOLON_LANGS.has(normLang) && !afterTrim
         ? ", including its terminating ';' (since none follows on this line)"
         : "";
-    return {
-      granularity: CompletionGranularity.INLINE_STATEMENT,
-      maxTokens: Math.max(32, Math.min(safeUserMax, 64)),
-      multiLine: true,
-      maxStatements: 1,
-      maxNonEmptyLines: 4,
-      stopOnBalancedStatement: true,
-      stopOnBalancedDoubleNewline: true,
-      singleMemberBlock: false,
-      promptScopeHint: `Complete ONLY the current unfinished expression or statement at <CURSOR> (1 statement${stmtTerminatorNote}), then stop immediately; do NOT add extra statements.`,
-      normLang,
-      forHeaderParenDepthBeforeCaret,
-      insideForHeaderBeforeCaret,
-      wholeFileMode: Boolean(opts.wholeFileMode),
-    };
+    return finalizePlan(
+      {
+        granularity: CompletionGranularity.INLINE_STATEMENT,
+        maxTokens: Math.max(32, Math.min(safeUserMax, 64)),
+        multiLine: true,
+        maxStatements: 1,
+        maxNonEmptyLines: 4,
+        stopOnBalancedStatement: true,
+        stopOnBalancedDoubleNewline: true,
+        singleMemberBlock: false,
+        promptScopeHint: `Complete ONLY the current unfinished expression or statement at <CURSOR> (1 statement${stmtTerminatorNote}), then stop immediately; do NOT add extra statements.`,
+        normLang,
+        forHeaderParenDepthBeforeCaret,
+        insideForHeaderBeforeCaret,
+        wholeFileMode: Boolean(opts.wholeFileMode),
+      },
+      scopeInfo,
+      bCtx
+    );
   }
 
   // Blank / indented line
   if (scopeInfo.isMemberOrTopLevel) {
-    return {
-      granularity: CompletionGranularity.SINGLE_BLOCK,
-      maxTokens: Math.min(Math.max(safeUserMax, 112), 144),
-      multiLine: true,
-      maxStatements: 0,
-      maxNonEmptyLines: 0,
-      stopOnBalancedStatement: false,
-      stopOnBalancedDoubleNewline: true,
-      singleMemberBlock: true,
-      promptScopeHint: "Complete ONLY ONE class member or method at <CURSOR> and stop; never output multiple methods.",
-      normLang,
-      forHeaderParenDepthBeforeCaret,
-      insideForHeaderBeforeCaret,
-      wholeFileMode: Boolean(opts.wholeFileMode),
-    };
+    return finalizePlan(
+      {
+        granularity: CompletionGranularity.SINGLE_BLOCK,
+        maxTokens: Math.min(Math.max(safeUserMax, 112), 144),
+        multiLine: true,
+        maxStatements: 0,
+        maxNonEmptyLines: 0,
+        stopOnBalancedStatement: false,
+        stopOnBalancedDoubleNewline: true,
+        singleMemberBlock: true,
+        promptScopeHint: "Complete ONLY ONE class member or method at <CURSOR> and stop; never output multiple methods.",
+        normLang,
+        forHeaderParenDepthBeforeCaret,
+        insideForHeaderBeforeCaret,
+        wholeFileMode: Boolean(opts.wholeFileMode),
+      },
+      scopeInfo,
+      bCtx
+    );
   }
 
   if (!scopeInfo.hasExecutableCodeAboveInBlock) {
-    return {
-      granularity: CompletionGranularity.SINGLE_BLOCK,
-      maxTokens: Math.min(Math.max(safeUserMax, 96), 128),
+    return finalizePlan(
+      {
+        granularity: CompletionGranularity.SINGLE_BLOCK,
+        maxTokens: Math.min(Math.max(safeUserMax, 96), 128),
+        multiLine: true,
+        maxStatements: 0,
+        maxNonEmptyLines: 0,
+        stopOnBalancedStatement: false,
+        stopOnBalancedDoubleNewline: true,
+        singleMemberBlock: false,
+        promptScopeHint: "Complete ONLY the concise body of this block at <CURSOR> and stop.",
+        normLang,
+        forHeaderParenDepthBeforeCaret,
+        insideForHeaderBeforeCaret,
+        wholeFileMode: Boolean(opts.wholeFileMode),
+      },
+      scopeInfo,
+      bCtx
+    );
+  }
+
+  return finalizePlan(
+    {
+      granularity: CompletionGranularity.SHORT_STATEMENT,
+      maxTokens: Math.max(32, Math.min(safeUserMax, 64)),
       multiLine: true,
-      maxStatements: 0,
-      maxNonEmptyLines: 0,
+      maxStatements: 2,
+      maxNonEmptyLines: 4,
       stopOnBalancedStatement: false,
       stopOnBalancedDoubleNewline: true,
       singleMemberBlock: false,
-      promptScopeHint: "Complete ONLY the concise body of this block at <CURSOR> and stop.",
+      promptScopeHint: "Output ONLY the next 1-2 concise statements (at most 4 lines) needed at <CURSOR>; do NOT generate a long multi-step block.",
       normLang,
       forHeaderParenDepthBeforeCaret,
       insideForHeaderBeforeCaret,
       wholeFileMode: Boolean(opts.wholeFileMode),
-    };
-  }
-
-  return {
-    granularity: CompletionGranularity.SHORT_STATEMENT,
-    maxTokens: Math.max(32, Math.min(safeUserMax, 64)),
-    multiLine: true,
-    maxStatements: 2,
-    maxNonEmptyLines: 4,
-    stopOnBalancedStatement: false,
-    stopOnBalancedDoubleNewline: true,
-    singleMemberBlock: false,
-    promptScopeHint: "Output ONLY the next 1-2 concise statements (at most 4 lines) needed at <CURSOR>; do NOT generate a long multi-step block.",
-    normLang,
-    forHeaderParenDepthBeforeCaret,
-    insideForHeaderBeforeCaret,
-    wholeFileMode: Boolean(opts.wholeFileMode),
-  };
+    },
+    scopeInfo,
+    bCtx
+  );
 }
 
 /**
@@ -1917,6 +2169,8 @@ module.exports = {
   CompletionGranularity,
   SCOPE_SEMICOLON_LANGS,
   computeForHeaderParenDepthBeforeCaret,
+  containsEntryPointMainDecl,
+  detectSuppressDuplicateMain,
   planCompletionScope,
   shouldEarlyStopScopeStream,
   trimCompletionToScope,

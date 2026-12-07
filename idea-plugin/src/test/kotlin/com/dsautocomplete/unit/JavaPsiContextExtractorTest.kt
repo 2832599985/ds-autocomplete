@@ -1100,4 +1100,132 @@ class JavaPsiContextExtractorTest {
         assertTrue(repoOutline.contains("interface OrderRepository"), repoOutline)
         assertTrue(repoOutline.contains("JpaRepository<Order, Long>"), repoOutline)
     }
+
+    @Test
+    fun multiClassFileIncludesSiblingTopLevelClassesAndRespectsCapsAndBudget() {
+        val voidType = simpleType("void", "void")
+        val strType = simpleType("java.lang.String", "String")
+        val strArrType = simpleType("java.lang.String[]", "String[]")
+
+        // 1. ArrayListDemo2 (with main + helper) + sibling mod2 (caret inside mod2)
+        val (_, mainMethod) = mockMethod(
+            name = "main",
+            retType = voidType,
+            params = listOf("args" to strArrType),
+        )
+        val (_, summaryMethod) = mockMethod(
+            name = "printSummary",
+            retType = voidType,
+            params = listOf("title" to strType),
+        )
+        val (demoState, demoCls) = mockClass(
+            name = "ArrayListDemo2",
+            visibility = PsiModifier.PUBLIC,
+            methods = listOf(mainMethod, summaryMethod),
+        )
+        val (mod2State, mod2Cls) = mockClass(
+            name = "mod2",
+            visibility = "",
+        )
+        val mod2LeafState = NodeState("Mod2Leaf")
+        val mod2Leaf = makeProxy<PsiElement>(mod2LeafState)
+        linkChild(mod2State, mod2Cls, mod2LeafState, mod2Leaf)
+
+        val multiFileState = NodeState("File(ArrayListDemo2.java)")
+        multiFileState.handlers["getTextLength"] = { 240 }
+        multiFileState.handlers["findElementAt"] = { mod2Leaf }
+        multiFileState.handlers["getClasses"] = { arrayOf(demoCls, mod2Cls) }
+        val multiFile = makeProxy<PsiJavaFile>(multiFileState)
+        linkChild(multiFileState, multiFile, demoState, demoCls)
+        linkChild(multiFileState, multiFile, mod2State, mod2Cls)
+
+        val mod2Ctx = JavaPsiContextExtractor.extract(multiFile, 180)
+        assertTrue(mod2Ctx.classOutline.contains("class mod2"), mod2Ctx.classOutline)
+        assertTrue(
+            mod2Ctx.classOutline.contains("sibling public class ArrayListDemo2 (void main(String[] args), void printSummary(String title))"),
+            mod2Ctx.classOutline,
+        )
+        assertTrue(mod2Ctx.classOutline.length <= 900, mod2Ctx.classOutline)
+
+        // 2. Sibling kinds (interface/enum/record), ctor filtering, 4-method cap, 3-sibling cap, and 900-char budget
+        val longTargetMethods = (1..16).map { idx ->
+            mockMethod(
+                name = "computeVeryDetailedDomainMetric$idx",
+                retType = strType,
+                params = listOf("accountIdentifier$idx" to strType, "tenantKey$idx" to strType),
+            ).second
+        }
+        val (bigTargetState, bigTargetCls) = mockClass(
+            name = "BigTargetService",
+            visibility = PsiModifier.PUBLIC,
+            methods = longTargetMethods,
+        )
+        val bigLeafState = NodeState("BigTargetLeaf")
+        val bigLeaf = makeProxy<PsiElement>(bigLeafState)
+        linkChild(bigTargetState, bigTargetCls, bigLeafState, bigLeaf)
+
+        val (_, sibCtor) = mockMethod("ContractApi", null, isCtor = true)
+        val sibMethods5 = (1..5).map { i -> mockMethod("op$i", voidType).second }
+        val (_, ifaceSib) = mockClass(
+            name = "ContractApi",
+            isInterface = true,
+            visibility = PsiModifier.PUBLIC,
+            methods = listOf(sibCtor) + sibMethods5,
+        )
+        val (_, enumSib) = mockClass(
+            name = "ModeKind",
+            isEnum = true,
+            visibility = "",
+            methods = listOf(mockMethod("label", strType).second),
+        )
+        val (_, recordSib) = mockClass(
+            name = "PairItem",
+            isRecord = true,
+            visibility = "",
+            methods = listOf(mockMethod("render", strType).second),
+        )
+        val (_, fourthSib) = mockClass(
+            name = "IgnoredFourthSibling",
+            visibility = "",
+            methods = listOf(mockMethod("skipMe", voidType).second),
+        )
+
+        val cappedFileState = NodeState("File(BigTargetService.java)")
+        cappedFileState.handlers["getTextLength"] = { 500 }
+        cappedFileState.handlers["findElementAt"] = { bigLeaf }
+        cappedFileState.handlers["getClasses"] = { arrayOf(bigTargetCls, ifaceSib, enumSib, recordSib, fourthSib) }
+        val cappedFile = makeProxy<PsiJavaFile>(cappedFileState)
+        linkChild(cappedFileState, cappedFile, bigTargetState, bigTargetCls)
+
+        val cappedOutline = JavaPsiContextExtractor.extract(cappedFile, 120).classOutline
+        assertTrue(cappedOutline.length <= 900, "Outline exceeded 900 chars (${cappedOutline.length}): $cappedOutline")
+        assertTrue(
+            cappedOutline.contains("sibling public interface ContractApi (void op1(), void op2(), void op3(), void op4())"),
+            cappedOutline,
+        )
+        assertTrue(cappedOutline.contains("sibling enum ModeKind (String label())"), cappedOutline)
+        assertTrue(cappedOutline.contains("sibling record PairItem (String render())"), cappedOutline)
+        assertFalse(cappedOutline.contains("ContractApi()"), "Constructors must be excluded from sibling summary: $cappedOutline")
+        assertFalse(cappedOutline.contains("op5()"), "Sibling methods must be capped at 4: $cappedOutline")
+        assertFalse(cappedOutline.contains("IgnoredFourthSibling"), "At most 3 siblings should be included: $cappedOutline")
+
+        // 3. ProcessCanceledException during sibling inspection must propagate
+        val (pceTargetState, pceTargetCls) = mockClass(name = "MainTarget", visibility = "")
+        val pceLeafState = NodeState("PceLeaf")
+        val pceLeaf = makeProxy<PsiElement>(pceLeafState)
+        linkChild(pceTargetState, pceTargetCls, pceLeafState, pceLeaf)
+        val pceSibState = NodeState("Class(CancelledSib)")
+        pceSibState.handlers["getName"] = { "CancelledSib" }
+        pceSibState.handlers["getMethods"] = { throw ProcessCanceledException() }
+        val pceSib = makeProxy<PsiClass>(pceSibState)
+        val pceFileState = NodeState("File(PceSib.java)")
+        pceFileState.handlers["getTextLength"] = { 100 }
+        pceFileState.handlers["findElementAt"] = { pceLeaf }
+        pceFileState.handlers["getClasses"] = { arrayOf(pceTargetCls, pceSib) }
+        val pceFile = makeProxy<PsiJavaFile>(pceFileState)
+        linkChild(pceFileState, pceFile, pceTargetState, pceTargetCls)
+        assertThrows(ProcessCanceledException::class.java) {
+            JavaPsiContextExtractor.extract(pceFile, 50)
+        }
+    }
 }

@@ -35,6 +35,7 @@ const {
 } = require("./cache");
 const { analyzeCursorBraceContext, scanCodeBrackets, stripTrailingLineComment } = require("./lexer");
 const { shouldSkip, trackEdit, isCommentBlock, getPrecedingCommentIndent, buildFIM } = require("./contextEngine");
+const { collectWorkspaceNeighbors } = require("./workspaceNeighbors");
 const { planCompletionScope } = require("./scopePlanner");
 const {
   cleanCompletion,
@@ -477,7 +478,9 @@ function scheduleSpeculativePrefetch(document, caretOffset, insertedText) {
           multiLine: effMultiLine,
           userMaxTokens: liveCfg.get("maxTokens"),
         });
-        const { prompt, suffix } = buildFIM(virtualDoc, virtualPos);
+        const extraNeighbors = await collectWorkspaceNeighbors(virtualDoc, virtualPos, null);
+        if (state.activeTransformEditors && state.activeTransformEditors.has(docUri)) return;
+        const { prompt, suffix } = buildFIM(virtualDoc, virtualPos, { extraNeighbors });
         const cKey = cacheKey(prompt, suffix, model, multiLineTag, apiBase);
         if (cacheGet(cKey)) return;
         if (InFlightCompletionCoalescer.hasCompatibleInFlight(coalesceModel, docUri, plan.line, plan.linePrefix, plan.suffixHead)) {
@@ -1060,7 +1063,10 @@ class DeepSeekCompletionProvider {
         }
         if (token && token.isCancellationRequested) { safeResolve([]); return; }
 
-        const { prompt, suffix } = buildFIM(document, position);
+        const extraNeighbors = await collectWorkspaceNeighbors(document, position, token);
+        if (token && token.isCancellationRequested) { safeResolve([]); return; }
+
+        const { prompt, suffix } = buildFIM(document, position, { extraNeighbors });
         const cKey = cacheKey(prompt, suffix, model, multiLineTag, apiBase);
         const curLine = safeLineAt(document, position.line).text;
         const linePrefix = curLine.slice(0, position.character);

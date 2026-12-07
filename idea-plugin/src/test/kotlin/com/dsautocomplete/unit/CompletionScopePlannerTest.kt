@@ -592,4 +592,144 @@ class CompletionScopePlannerTest {
         val sqlPlan = CompletionScopePlanner.plan(sqlDoc, sqlCaret)
         assertFalse(sqlPlan.singleMemberBlock)
     }
+
+    @Test
+    fun duplicateMainProtectionGuardsSiblingClassesAcrossModesAndHonorsEscapeHatches() {
+        val template = """
+            import java.util.ArrayList;
+
+            public class ArrayListDemo2 {
+                public static void main(String[] args) {
+                    ArrayList<String> list = new ArrayList<>();
+                    list.add("a");
+                }
+            }
+
+            class mod2 {
+                §
+            }
+        """.trimIndent()
+
+        // 1. Blank line inside sibling class mod2 across SMART, BLOCK, direct-call, LINE, and multiLineEnabled=false
+        val (blankDoc, blankCaret) = docWithCursor(template, "ArrayListDemo2.java", "java")
+        val smartBlankPlan = CompletionScopePlanner.plan(blankDoc, blankCaret)
+        assertTrue(smartBlankPlan.suppressDuplicateMain)
+        assertTrue(smartBlankPlan.promptScopeHint.contains("do NOT generate another main()"), smartBlankPlan.promptScopeHint)
+
+        val blockPlan = CompletionScopePlanner.plan(blankDoc, blankCaret, mode = CompletionLengthMode.BLOCK)
+        assertTrue(blockPlan.suppressDuplicateMain)
+        assertTrue(blockPlan.promptScopeHint.contains("do NOT generate another main()"), blockPlan.promptScopeHint)
+
+        val directPlan = CompletionScopePlanner.plan(blankDoc, blankCaret, isDirectCall = true)
+        assertTrue(directPlan.suppressDuplicateMain)
+        assertTrue(directPlan.promptScopeHint.contains("do NOT generate another main()"), directPlan.promptScopeHint)
+
+        val linePlan = CompletionScopePlanner.plan(blankDoc, blankCaret, mode = CompletionLengthMode.LINE)
+        assertTrue(linePlan.suppressDuplicateMain)
+        assertTrue(linePlan.promptScopeHint.contains("do NOT generate another main()"), linePlan.promptScopeHint)
+
+        val singleLineSettingPlan = CompletionScopePlanner.plan(blankDoc, blankCaret, multiLineEnabled = false)
+        assertTrue(singleLineSettingPlan.suppressDuplicateMain)
+        assertTrue(singleLineSettingPlan.promptScopeHint.contains("do NOT generate another main()"), singleLineSettingPlan.promptScopeHint)
+
+        // 2. Partial modifier / prefix inside mod2 ("public ", "p", "private ") still suppresses duplicate main
+        for (prefix in listOf("public §", "p§", "private §")) {
+            val (prefDoc, prefCaret) = docWithCursor(template.replace("    §", "    $prefix"), "ArrayListDemo2.java", "java")
+            val prefPlan = CompletionScopePlanner.plan(prefDoc, prefCaret)
+            assertTrue(prefPlan.suppressDuplicateMain, "Expected suppressDuplicateMain=true for prefix '$prefix'")
+        }
+
+        // 3. Explicit intent escape hatches in prefix or nearby comments allow main()
+        val escapePrefixes = listOf(
+            "void ma§",
+            "public static void m§",
+            "main§",
+            "psvm§",
+            "// main\n    §",
+            "// 添加主方法\n\n    §",
+            "/* 程序入口 */\n    §",
+        )
+        for (esc in escapePrefixes) {
+            val (escDoc, escCaret) = docWithCursor(template.replace("    §", "    $esc"), "ArrayListDemo2.java", "java")
+            val escPlan = CompletionScopePlanner.plan(escDoc, escCaret)
+            assertFalse(escPlan.suppressDuplicateMain, "Expected escape hatch for '$esc'")
+        }
+
+        // 4. Inside main() method body -> false
+        val (insideBodyDoc, insideBodyCaret) = docWithCursor(
+            """
+            public class ArrayListDemo2 {
+                public static void main(String[] args) {
+                    §
+                }
+            }
+            """.trimIndent(),
+            "ArrayListDemo2.java",
+            "java",
+        )
+        assertFalse(CompletionScopePlanner.plan(insideBodyDoc, insideBodyCaret).suppressDuplicateMain)
+
+        // 5. File with NO main() or main only inside comments/text blocks -> false
+        val (noMainDoc, noMainCaret) = docWithCursor(
+            """
+            public class ArrayListDemo2 {
+                /*
+                 * public static void main(String[] args) {}
+                 */
+                String doc = ""${'"'}
+                    public static void main(String[] args) {}
+                    ""${'"'};
+            }
+            class mod2 {
+                §
+            }
+            """.trimIndent(),
+            "ArrayListDemo2.java",
+            "java",
+        )
+        assertFalse(CompletionScopePlanner.plan(noMainDoc, noMainCaret).suppressDuplicateMain)
+    }
+
+    @Test
+    fun containsEntryPointMainDeclDetectsPolyglotEntryPointsAndIgnoresComments() {
+        // Java (static variants + Java 21 instance main)
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("public static void main(String[] args) {}", "java"))
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("static public final synchronized void main(String... args) {", "java"))
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("void main() {}", "java"))
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("void main(String[] args) {}", "java"))
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("void main(String... args) {}", "java"))
+        assertFalse(CompletionScopePlanner.containsEntryPointMainDecl("// public static void main(String[] args) {}", "java"))
+        assertFalse(CompletionScopePlanner.containsEntryPointMainDecl("/* void main() {} */", "java"))
+        assertFalse(CompletionScopePlanner.containsEntryPointMainDecl("public void mainHelper() {}", "java"))
+        assertFalse(CompletionScopePlanner.containsEntryPointMainDecl("void main(int count) {}", "java"))
+
+        // Kotlin
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("fun main() {}", "kotlin"))
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("private suspend fun main(args: Array<String>) {}", "kotlin"))
+        assertFalse(CompletionScopePlanner.containsEntryPointMainDecl("fun mainLoop() {}", "kotlin"))
+
+        // C#
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("public static void Main(string[] args) {}", "csharp"))
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("static async Task<int> Main() {", "csharp"))
+        assertFalse(CompletionScopePlanner.containsEntryPointMainDecl("public void Main() {}", "csharp"))
+
+        // Go
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("func main() {", "go"))
+        assertFalse(CompletionScopePlanner.containsEntryPointMainDecl("func (s *App) main() {", "go"))
+
+        // Rust
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("pub async fn main() {", "rust"))
+        assertFalse(CompletionScopePlanner.containsEntryPointMainDecl("fn main_worker() {}", "rust"))
+
+        // C / C++
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("int main(int argc, char** argv) {", "cpp"))
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("void main() {", "c"))
+
+        // Python
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("if __name__ == '__main__':\n    run()", "python"))
+        assertTrue(CompletionScopePlanner.containsEntryPointMainDecl("if __name__ == \"__main__\":\n    run()", "python"))
+        assertFalse(CompletionScopePlanner.containsEntryPointMainDecl("def main():\n    pass", "python"))
+        assertFalse(CompletionScopePlanner.containsEntryPointMainDecl("# if __name__ == '__main__':", "python"))
+        assertFalse(CompletionScopePlanner.containsEntryPointMainDecl("\"\"\"\nif __name__ == '__main__':\n\"\"\"", "python"))
+    }
 }

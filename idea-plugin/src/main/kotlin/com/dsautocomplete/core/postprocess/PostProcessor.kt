@@ -774,6 +774,16 @@ object PostProcessor {
             scopePlan = scopePlan,
         )
 
+        if (scopePlan?.suppressDuplicateMain == true) {
+            val hitsMainDecl = CompletionScopePlanner.containsEntryPointMainDecl(beforeOnLineCur + out, langId) ||
+                (options.replacePartialWord &&
+                    !CodeLexer.isCommentLine(beforeOnLineCur, langId) &&
+                    CompletionScopePlanner.containsEntryPointMainDecl(out, langId))
+            if (hitsMainDecl) {
+                return ""
+            }
+        }
+
         return out
     }
 

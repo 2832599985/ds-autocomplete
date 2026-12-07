@@ -49,6 +49,8 @@ const state = {
   importCache: { uri: "", version: -1, imports: "" },
   outlineCache: { uri: "", version: -1, text: "" },
   neighborSummaryCache: new Map(), // uri -> { version, languageId, text }
+  workspaceFileIndexCache: { rootKey: "", ts: 0, files: [] },
+  workspaceNeighborCache: new Map(), // uri -> { mtimeMs, size, languageId, text }
   recentEdits: [], // { uri, filename, line, text, ts }
 
   // Warm-up, speculative prefetch, and suggestion lifecycle
@@ -111,6 +113,8 @@ function clearCaches() {
   state.importCache = { uri: "", version: -1, imports: "" };
   state.outlineCache = { uri: "", version: -1, text: "" };
   state.neighborSummaryCache.clear();
+  state.workspaceFileIndexCache = { rootKey: "", ts: 0, files: [] };
+  state.workspaceNeighborCache.clear();
   state.recentEdits = [];
   state.recentSuggestions = [];
 }

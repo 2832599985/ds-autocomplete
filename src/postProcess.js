@@ -29,6 +29,7 @@ const { config, dbg } = require("./config");
 const { scanCodeBrackets, analyzeCursorBraceContext } = require("./lexer");
 const {
   computeForHeaderParenDepthBeforeCaret,
+  containsEntryPointMainDecl,
   trimCompletionToScope,
 } = require("./scopePlanner");
 
@@ -1092,6 +1093,13 @@ function postProcessCompletion(cleaned, document, position, braceCtx = null, opt
     suffix,
     prefixText: prefixToCaret,
   });
+
+  // 6. Anti-duplicate-main guard when the file already defines an entry point elsewhere
+  if (scopePlan && scopePlan.suppressDuplicateMain) {
+    if (containsEntryPointMainDecl(beforeOnLineCur + cleaned, langId)) {
+      return "";
+    }
+  }
 
   return cleaned;
 }

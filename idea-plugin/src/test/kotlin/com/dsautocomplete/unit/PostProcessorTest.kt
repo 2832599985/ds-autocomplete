@@ -751,4 +751,136 @@ class PostProcessorTest {
             PostProcessor.postProcessCompletion(" x +\n            1;", retDoc, retCaret),
         )
     }
+
+    @Test
+    fun postProcessCompletionSuppressesDuplicateMainWithoutDroppingDomainMethodsOrComments() {
+        val (blankDoc, blankCaret) = docWithCaret(
+            """
+            import java.util.ArrayList;
+
+            public class ArrayListDemo2 {
+                public static void main(String[] args) {
+                    ArrayList<String> list = new ArrayList<>();
+                }
+            }
+
+            class mod2 {
+                §
+            }
+            """.trimIndent(),
+            "java",
+            "ArrayListDemo2.java",
+        )
+        val blankPlan = CompletionScopePlanner.plan(blankDoc, blankCaret)
+        assertTrue(blankPlan.suppressDuplicateMain)
+
+        // Duplicate main() entry-point variants are suppressed to empty string
+        assertEquals(
+            "",
+            PostProcessor.postProcessCompletion(
+                "public static void main(String[] args) {\n        System.out.println(\"dup\");\n    }",
+                blankDoc,
+                blankCaret,
+                PostProcessOptions(scopePlan = blankPlan),
+            ),
+        )
+        assertEquals(
+            "",
+            PostProcessor.postProcessCompletion(
+                "static void main(String[] args) {\n    }",
+                blankDoc,
+                blankCaret,
+                PostProcessOptions(scopePlan = blankPlan),
+            ),
+        )
+        assertEquals(
+            "",
+            PostProcessor.postProcessCompletion(
+                "void main() {\n        System.out.println();\n    }",
+                blankDoc,
+                blankCaret,
+                PostProcessOptions(scopePlan = blankPlan),
+            ),
+        )
+
+        // Normal domain methods and comment lines mentioning main are preserved
+        val domainMethod = "public void show(java.util.List<String> list) {\n        System.out.println(list);\n    }"
+        assertEquals(
+            domainMethod,
+            PostProcessor.postProcessCompletion(
+                domainMethod,
+                blankDoc,
+                blankCaret,
+                PostProcessOptions(scopePlan = blankPlan),
+            ),
+        )
+        val mainComment = "// See ArrayListDemo2.main(args) for usage"
+        assertEquals(
+            mainComment,
+            PostProcessor.postProcessCompletion(
+                mainComment,
+                blankDoc,
+                blankCaret,
+                PostProcessOptions(scopePlan = blankPlan),
+            ),
+        )
+        val blockComment = "/* public static void main(String[] args) {} */"
+        assertEquals(
+            blockComment,
+            PostProcessor.postProcessCompletion(
+                blockComment,
+                blankDoc,
+                blankCaret,
+                PostProcessOptions(scopePlan = blankPlan),
+            ),
+        )
+
+        // Partial prefix "p" + "ublic static void main(String[] args) {...}" is suppressed cleanly
+        val (partialDoc, partialCaret) = docWithCaret(
+            """
+            public class ArrayListDemo2 {
+                public static void main(String[] args) {
+                }
+            }
+
+            class mod2 {
+                p§
+            }
+            """.trimIndent(),
+            "java",
+            "ArrayListDemo2.java",
+        )
+        val partialPlan = CompletionScopePlanner.plan(partialDoc, partialCaret)
+        assertTrue(partialPlan.suppressDuplicateMain)
+        assertEquals(
+            "",
+            PostProcessor.postProcessCompletion(
+                "ublic static void main(String[] args) {\n        System.out.println();\n    }",
+                partialDoc,
+                partialCaret,
+                PostProcessOptions(scopePlan = partialPlan),
+            ),
+        )
+        assertEquals(
+            "rivate final java.util.List<String> items = new java.util.ArrayList<>();",
+            PostProcessor.postProcessCompletion(
+                "rivate final java.util.List<String> items = new java.util.ArrayList<>();",
+                partialDoc,
+                partialCaret,
+                PostProcessOptions(scopePlan = partialPlan),
+            ),
+        )
+
+        // When suppressDuplicateMain is false (e.g. escape hatch), main() is not suppressed
+        val allowedOut = "public static void main(String[] args) {\n        System.out.println();\n    }"
+        assertEquals(
+            allowedOut,
+            PostProcessor.postProcessCompletion(
+                allowedOut,
+                blankDoc,
+                blankCaret,
+                PostProcessOptions(scopePlan = blankPlan.copy(suppressDuplicateMain = false)),
+            ),
+        )
+    }
 }
