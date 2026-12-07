@@ -1,5 +1,6 @@
 package com.dsautocomplete.ui
 
+import com.dsautocomplete.core.model.CompletionLengthMode
 import com.dsautocomplete.core.model.DsConstants
 import com.dsautocomplete.core.model.ThinkingLevel
 import com.dsautocomplete.settings.DsCredentialStore
@@ -84,6 +85,7 @@ object DsControlCenter {
     fun createControlCenterPopup(project: Project?): ListPopup {
         val settings = DsSettingsService.getInstance().state
         val runtime = DsRuntimeService.getInstance()
+        val curLengthMode = settings.effectiveCompletionLengthMode()
         val curThink = settings.effectiveThinkingLevel()
         val curModel = settings.effectiveModel()
 
@@ -105,6 +107,17 @@ object DsControlCenter {
                 action = { togglePreferIdeLookupOnTab(project) },
             ),
         )
+
+        CompletionLengthMode.entries.forEachIndexed { idx, mode ->
+            val tag = if (mode == curLengthMode) " [当前]" else ""
+            items.add(
+                ControlItem(
+                    text = "${mode.label}$tag - ${mode.description}",
+                    separatorTitle = if (idx == 0) "补全长度" else null,
+                    action = { applyCompletionLengthMode(project, mode) },
+                ),
+            )
+        }
 
         ThinkingLevel.entries.forEachIndexed { idx, level ->
             val tag = if (level == curThink) " [当前]" else ""
@@ -217,6 +230,16 @@ object DsControlCenter {
                 "Tab 优先级已切换: 优先采纳 AI 行内补全"
             },
         )
+    }
+
+    fun applyCompletionLengthMode(project: Project?, mode: CompletionLengthMode) {
+        val state = DsSettingsService.getInstance().state
+        state.completionLengthMode = mode.value
+        if (!state.multiLine && mode != CompletionLengthMode.LINE) {
+            state.multiLine = true
+        }
+        DsRuntimeService.getInstance().notifyStatusChanged()
+        DsEditorSupport.notify(project, "补全长度策略已切换为: ${mode.label}")
     }
 
     fun applyThinkingLevel(project: Project?, level: ThinkingLevel) {

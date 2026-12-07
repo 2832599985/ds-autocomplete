@@ -92,6 +92,7 @@ class DsStatusBarWidgetFactory : StatusBarWidgetFactory {
             val runtime = DsRuntimeService.getInstance()
             val settings = DsSettingsService.getInstance().state
             val model = settings.effectiveModel()
+            val lengthMode = settings.effectiveCompletionLengthMode()
             val thinking = settings.effectiveThinkingLevel()
             val activeLang = activeEditorLanguageId()
             val stats = runtime.telemetry.snapshot()
@@ -106,7 +107,7 @@ class DsStatusBarWidgetFactory : StatusBarWidgetFactory {
                 activeLang.isNotEmpty() && settings.isLanguageDisabled(activeLang) -> " · 当前语言已禁用"
                 else -> ""
             }
-            return "DeepSeek: $model$statusPart · 思考: ${thinking.label}$langPart$ttftPart (点击打开控制中心)"
+            return "DeepSeek: $model$statusPart · 粒度: ${lengthMode.shortLabel} · 思考: ${thinking.label}$langPart$ttftPart (点击打开控制中心)"
         }
 
         override fun getAlignment(): Float = Component.CENTER_ALIGNMENT

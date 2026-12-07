@@ -1,11 +1,13 @@
 package com.dsautocomplete.completion
 
 import com.dsautocomplete.core.cache.AdaptiveDebounce
+import com.dsautocomplete.core.context.CompletionScopePlanner
 import com.dsautocomplete.core.context.ContextOptions
 import com.dsautocomplete.core.context.JavaPsiContextExtractor
 import com.dsautocomplete.core.context.PolyglotContextEngine
 import com.dsautocomplete.core.lexer.BraceReconciler
 import com.dsautocomplete.core.model.BraceContext
+import com.dsautocomplete.core.model.CompletionScopePlan
 import com.dsautocomplete.core.model.DocumentSnapshot
 import com.dsautocomplete.core.model.DsConstants
 import com.dsautocomplete.core.model.NeighborFileSnapshot
@@ -115,6 +117,7 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
         val isPostLookup = request.event is DsPostLookupInlineEvent
         val gapMs = if (isPostLookup) 200L else runtime.recordKeystrokeAndGetGapMs()
         val model = settings.effectiveModel()
+        val cacheModelKey = "$model:${settings.effectiveCompletionLengthMode().value}"
 
         val probe = readAction {
             val editor = request.editor
@@ -164,7 +167,7 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
         if (probe.skipImmediate) return Duration.ZERO
 
         val slidingHit = runtime.cache.getSliding(
-            model = model,
+            model = cacheModelKey,
             uri = probe.uri,
             line = probe.line,
             linePrefix = probe.linePrefix,
@@ -188,11 +191,9 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
 
         val runtime = DsRuntimeService.getInstance()
         val contextOpts = settings.toContextOptions()
-        val postProcessOpts = PostProcessOptions(
-            multiLine = settings.multiLine,
-            replacePartialWord = settings.replacePartialWord,
-        )
         val effectiveModel = settings.effectiveModel()
+        val lengthMode = settings.effectiveCompletionLengthMode()
+        val cacheModelKey = "$effectiveModel:${lengthMode.value}"
 
         val isDirectManualCall = request.event is InlineCompletionEvent.DirectCall
         val snap = readAction {
@@ -254,6 +255,16 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
             } else {
                 ""
             }
+            val scopePlan = CompletionScopePlanner.plan(
+                doc = snapshot,
+                caretOffset = caretOffset,
+                braceCtx = braceCtx,
+                isComment = isComment,
+                isDirectCall = isDirectManualCall,
+                mode = lengthMode,
+                userMaxTokens = settings.maxTokens,
+                multiLineEnabled = settings.multiLine,
+            )
             val lineNumber = if (doc.lineCount > 0) doc.getLineNumber(caretOffset) else 0
             val lineStart = if (doc.lineCount > 0) doc.getLineStartOffset(lineNumber) else 0
             val lineEnd = if (doc.lineCount > 0) doc.getLineEndOffset(lineNumber) else docText.length
@@ -270,20 +281,27 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                 fimPayload = fimPayload,
                 isComment = isComment,
                 precedingCommentIndent = precedingCommentIndent,
+                scopePlan = scopePlan,
             )
         } ?: return InlineCompletionSuggestion.Empty
+
+        val postProcessOpts = PostProcessOptions(
+            multiLine = snap.scopePlan.multiLine,
+            replacePartialWord = settings.replacePartialWord,
+            scopePlan = snap.scopePlan,
+        )
 
         val cacheKey = runtime.cache.cacheKey(
             snap.fimPayload.prompt,
             snap.fimPayload.suffix,
-            effectiveModel,
+            cacheModelKey,
         )
 
-        if (!snap.isComment) {
+        if (!snap.isComment && !isDirectManualCall) {
             val exact = runtime.cache.getExact(cacheKey)
             val sliding = if (exact == null) {
                 runtime.cache.getSliding(
-                    model = effectiveModel,
+                    model = cacheModelKey,
                     uri = snap.snapshot.uri,
                     line = snap.lineNumber,
                     linePrefix = snap.fimPayload.linePrefix,
@@ -295,7 +313,7 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
             val cachedRaw = exact ?: sliding
             if (!cachedRaw.isNullOrEmpty()) {
                 if (exact != null) runtime.telemetry.bumpCacheHits() else runtime.telemetry.bumpSlidingHits()
-                val cleaned = PostProcessor.cleanCompletion(cachedRaw, settings.multiLine)
+                val cleaned = PostProcessor.cleanCompletion(cachedRaw, snap.scopePlan.multiLine)
                 val processed = PostProcessor.postProcessCompletion(
                     cleaned = cleaned,
                     doc = snap.snapshot,
@@ -320,7 +338,11 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                 if (apiKey.isEmpty()) {
                     return@withContext ""
                 }
-                val transportCfg = settings.toTransportConfig(apiKey)
+                val transportCfg = settings.toTransportConfig(apiKey).copy(
+                    maxTokens = snap.scopePlan.maxTokens,
+                    multiLine = snap.scopePlan.multiLine,
+                    scopePlan = snap.scopePlan,
+                )
 
                 if (snap.isComment) {
                     val chatRaw = try {
@@ -344,7 +366,11 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                             cleaned = cleaned,
                             doc = snap.snapshot,
                             caretOffset = snap.caretOffset,
-                            options = PostProcessOptions(multiLine = true, replacePartialWord = false),
+                            options = PostProcessOptions(
+                                multiLine = true,
+                                replacePartialWord = false,
+                                scopePlan = snap.scopePlan,
+                            ),
                             braceCtx = snap.braceCtx,
                         )
                         if (final.isNotBlank()) {
@@ -366,18 +392,20 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
                     return@withContext ""
                 }
 
-                runtime.cache.put(
-                    key = cacheKey,
-                    text = fimRaw,
-                    model = effectiveModel,
-                    uri = snap.snapshot.uri,
-                    line = snap.lineNumber,
-                    linePrefix = snap.fimPayload.linePrefix,
-                    suffixHead = snap.fimPayload.suffixHead,
-                )
+                if (!isDirectManualCall) {
+                    runtime.cache.put(
+                        key = cacheKey,
+                        text = fimRaw,
+                        model = cacheModelKey,
+                        uri = snap.snapshot.uri,
+                        line = snap.lineNumber,
+                        linePrefix = snap.fimPayload.linePrefix,
+                        suffixHead = snap.fimPayload.suffixHead,
+                    )
+                }
                 runtime.telemetry.addTokensUsed(((fimRaw.length + 3) / 4).toLong())
 
-                val cleaned = PostProcessor.cleanCompletion(fimRaw, settings.multiLine)
+                val cleaned = PostProcessor.cleanCompletion(fimRaw, snap.scopePlan.multiLine)
                 val processed = PostProcessor.postProcessCompletion(
                     cleaned = cleaned,
                     doc = snap.snapshot,
@@ -514,5 +542,6 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
         val fimPayload: com.dsautocomplete.core.context.FimPromptPayload,
         val isComment: Boolean,
         val precedingCommentIndent: String,
+        val scopePlan: CompletionScopePlan,
     )
 }

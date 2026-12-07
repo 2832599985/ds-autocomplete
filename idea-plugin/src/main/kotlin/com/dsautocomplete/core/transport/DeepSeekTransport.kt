@@ -1,9 +1,11 @@
 package com.dsautocomplete.core.transport
 
+import com.dsautocomplete.core.context.CompletionScopePlanner
 import com.dsautocomplete.core.context.PolyglotContextEngine
 import com.dsautocomplete.core.lexer.BraceReconciler
 import com.dsautocomplete.core.lexer.CodeLexer
 import com.dsautocomplete.core.model.BraceContext
+import com.dsautocomplete.core.model.CompletionScopePlan
 import com.dsautocomplete.core.model.DocumentSnapshot
 import com.dsautocomplete.core.model.DsConstants
 import com.dsautocomplete.core.model.RecentEdit
@@ -44,13 +46,14 @@ data class TransportConfig(
     val apiBase: String,
     val apiKey: String,
     val model: String,
-    val maxTokens: Int = 80,
+    val maxTokens: Int = 96,
     val temperature: Double = 0.0,
     val timeoutMs: Int = 20000,
     val multiLine: Boolean = true,
     val stopTokens: List<String> = emptyList(),
     val chatThinking: String = "fast",
     val chatMaxTokens: Int = 0,
+    val scopePlan: CompletionScopePlan? = null,
 )
 
 data class PromptMessage(
@@ -383,6 +386,7 @@ class DeepSeekTransport(
 
         val systemMsg =
             "你是一个代码生成器。根据注释描述的任务，直接输出在光标处插入的实现代码。" +
+                "仅实现该注释直接描述的当前逻辑（单步注释只输出对应的 1~3 行语句，方法注释只实现当前这一个方法），严禁顺带续写未提及的后续代码或多个并列方法；" +
                 "严禁重复文件中已有的 import、光标前已存在的注解(@Override/@Transactional等)、函数/类定义或光标前后的周边代码；" +
                 "不要输出 markdown 代码块标记，不要解释——只要代码。"
         val userMsg = buildString {
@@ -396,11 +400,14 @@ class DeepSeekTransport(
             append("只输出要插入的新代码（不要重复已有 import/注解/定义/周边代码）:")
         }
 
+        val c2cMaxTokens = cfg.scopePlan?.maxTokens?.let { maxOf(it * 3, 384) } ?: 512
+        val effectiveCfg = cfg.copy(chatThinking = ThinkingLevel.FAST.value)
         return requestChat(
             systemMsg = systemMsg,
             userMsg = userMsg,
-            cfg = cfg,
+            cfg = effectiveCfg,
             channel = RequestChannel.AUTOCOMPLETE,
+            maxTokensOverride = c2cMaxTokens,
             isCancelled = isCancelled,
         )
     }
@@ -473,11 +480,16 @@ class DeepSeekTransport(
         if (key.isEmpty()) throw TransportException("No API key", statusCode = 0, retryable = false)
 
         val normLang = DsConstants.normalizeLanguageId(languageId)
-        val multiLine = cfg.multiLine
+        val plan = cfg.scopePlan
+        val multiLine = plan?.multiLine ?: cfg.multiLine
         val rawMaxTokens = if (cfg.maxTokens > 0) cfg.maxTokens else 80
-        val effectiveMaxTokens =
-            if (normLang == "java" && multiLine && rawMaxTokens <= 80) maxOf(rawMaxTokens, 180)
-            else rawMaxTokens
+        val effectiveMaxTokens = if (plan != null) {
+            plan.maxTokens.coerceAtLeast(16)
+        } else if (normLang == "java" && multiLine && rawMaxTokens <= 80) {
+            maxOf(rawMaxTokens, 180)
+        } else {
+            rawMaxTokens
+        }
 
         val stops = (if (multiLine) listOf("\n\n\n") else listOf("\n")) + cfg.stopTokens
         val isChatFim = isChatFimBase(cfg.apiBase)
@@ -493,6 +505,9 @@ class DeepSeekTransport(
                     "Preserve leading newlines and indentation if the completion starts on a new line. " +
                     "Never repeat lines or code that already appear before or immediately after <CURSOR>, do not wrap in markdown fences, and do not add explanations."
             )
+            if (isChatFim && plan != null && plan.promptScopeHint.isNotEmpty()) {
+                append(' ').append(plan.promptScopeHint)
+            }
             if (isChatFim && braceCtx != null && braceCtx.isBraceLang && braceCtx.inCodeContext) {
                 if (braceCtx.immediateSuffixStartsClose && braceCtx.docNetBefore <= 0) {
                     append(" Note: closing '}' already exists after <CURSOR>, so do NOT output a duplicate closing '}'.")
@@ -559,33 +574,45 @@ class DeepSeekTransport(
                     tokenCount++
                     val accStr = accumulated.toString()
 
-                    if (normLang != "java") {
-                        val minTokens = if (multiLine) 8 else 5
-                        if (tokenCount >= minTokens && accStr.trim().isNotEmpty()) {
-                            val unclosed = isStreamBracketsUnclosed(accStr, normLang, multiLine, braceCtx)
-                            val trimmed = accStr.trimEnd()
-                            val canEarlyColon = trimmed.endsWith(":") &&
-                                (normLang !in DsConstants.BRACE_LANGS || DsConstants.RE_EARLY_COLON_CASE.containsMatchIn(trimmed))
-                            val canEarlySpace = accStr.endsWith(" ") &&
-                                !DsConstants.RE_INCOMPLETE_TAIL.containsMatchIn(trimmed)
-                            if (!unclosed && (DsConstants.RE_EARLY_BOUNDARY.containsMatchIn(trimmed) || canEarlyColon || canEarlySpace)) {
-                                earlyStop(trimmed)
+                    if (plan != null) {
+                        if (!multiLine && accStr.contains('\n')) {
+                            earlyStop(accStr.substringBefore('\n'))
+                            return@sendSseStream true
+                        }
+                        val scopedStop = CompletionScopePlanner.checkStreamScopeStop(accStr, normLang, braceCtx, plan)
+                        if (scopedStop != null) {
+                            earlyStop(scopedStop)
+                            return@sendSseStream true
+                        }
+                    } else {
+                        if (normLang != "java") {
+                            val minTokens = if (multiLine) 8 else 5
+                            if (tokenCount >= minTokens && accStr.trim().isNotEmpty()) {
+                                val unclosed = isStreamBracketsUnclosed(accStr, normLang, multiLine, braceCtx)
+                                val trimmed = accStr.trimEnd()
+                                val canEarlyColon = trimmed.endsWith(":") &&
+                                    (normLang !in DsConstants.BRACE_LANGS || DsConstants.RE_EARLY_COLON_CASE.containsMatchIn(trimmed))
+                                val canEarlySpace = accStr.endsWith(" ") &&
+                                    !DsConstants.RE_INCOMPLETE_TAIL.containsMatchIn(trimmed)
+                                if (!unclosed && (DsConstants.RE_EARLY_BOUNDARY.containsMatchIn(trimmed) || canEarlyColon || canEarlySpace)) {
+                                    earlyStop(trimmed)
+                                    return@sendSseStream true
+                                }
+                            }
+                        }
+
+                        if (normLang != "java" && multiLine && accStr.endsWith("\n\n") && accStr.trim().isNotEmpty()) {
+                            val unclosed = isStreamBracketsUnclosed(accStr, normLang, true, braceCtx)
+                            if (!unclosed) {
+                                earlyStop(accStr.replace(DsConstants.RE_DOUBLENEWLINE_END, "\n"))
                                 return@sendSseStream true
                             }
                         }
-                    }
 
-                    if (normLang != "java" && multiLine && accStr.endsWith("\n\n") && accStr.trim().isNotEmpty()) {
-                        val unclosed = isStreamBracketsUnclosed(accStr, normLang, true, braceCtx)
-                        if (!unclosed) {
-                            earlyStop(accStr.replace(DsConstants.RE_DOUBLENEWLINE_END, "\n"))
+                        if (!multiLine && accStr.contains('\n')) {
+                            earlyStop(accStr.substringBefore('\n'))
                             return@sendSseStream true
                         }
-                    }
-
-                    if (!multiLine && accStr.contains('\n')) {
-                        earlyStop(accStr.substringBefore('\n'))
-                        return@sendSseStream true
                     }
                 }
                 false

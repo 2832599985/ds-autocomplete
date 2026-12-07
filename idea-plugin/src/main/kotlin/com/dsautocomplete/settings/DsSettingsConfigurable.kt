@@ -1,5 +1,6 @@
 package com.dsautocomplete.settings
 
+import com.dsautocomplete.core.model.CompletionLengthMode
 import com.dsautocomplete.core.model.DsConstants
 import com.dsautocomplete.core.model.ThinkingLevel
 import com.dsautocomplete.core.transport.DeepSeekTransport
@@ -50,9 +51,10 @@ class DsSettingsConfigurable : SearchableConfigurable {
     private val apiBaseField = JBTextField()
     private val modelCombo = ComboBox<String>()
     private val fetchModelsBtn = JButton("拉取模型 (/v1/models)")
+    private val lengthModeCombo = ComboBox(CompletionLengthMode.entries.toTypedArray())
     private val thinkingCombo = ComboBox(ThinkingLevel.entries.toTypedArray())
 
-    private val maxTokensSpinner = JSpinner(SpinnerNumberModel(120, 16, 4096, 16))
+    private val maxTokensSpinner = JSpinner(SpinnerNumberModel(96, 16, 4096, 16))
     private val temperatureSpinner = JSpinner(SpinnerNumberModel(0.0, 0.0, 2.0, 0.1))
     private val debounceSpinner = JSpinner(SpinnerNumberModel(200, 0, 2000, 20))
     private val timeoutSpinner = JSpinner(SpinnerNumberModel(20000, 1000, 120000, 1000))
@@ -89,6 +91,21 @@ class DsSettingsConfigurable : SearchableConfigurable {
         })
 
         modelCombo.isEditable = true
+        lengthModeCombo.renderer = object : DefaultListCellRenderer() {
+            override fun getListCellRendererComponent(
+                list: JList<*>?,
+                value: Any?,
+                index: Int,
+                isSelected: Boolean,
+                cellHasFocus: Boolean,
+            ): Component {
+                val label = super.getListCellRendererComponent(list, value, index, isSelected, cellHasFocus)
+                if (value is CompletionLengthMode) {
+                    text = "${value.label} - ${value.description}"
+                }
+                return label
+            }
+        }
         thinkingCombo.renderer = object : DefaultListCellRenderer() {
             override fun getListCellRendererComponent(
                 list: JList<*>?,
@@ -162,6 +179,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
             add(fetchModelsBtn, BorderLayout.EAST)
         }
         addLabeledRow("模型 (Model):", modelRowPanel)
+        addLabeledRow("补全长度策略 (自动补全):", lengthModeCombo)
         addLabeledRow("思考强度 (Chat / 注释 / 编辑):", thinkingCombo)
         addLabeledRow("单次补全 Max Tokens:", maxTokensSpinner)
         addLabeledRow("Temperature:", temperatureSpinner)
@@ -193,6 +211,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
         val currentKey = String(apiKeyField.password).trim()
         val keyChanged = apiKeyModifiedByUser.get() && currentKey != loadedSafeKey
         val selectedThinking = (thinkingCombo.selectedItem as? ThinkingLevel)?.value ?: "fast"
+        val selectedLengthMode = (lengthModeCombo.selectedItem as? CompletionLengthMode)?.value ?: "smart"
 
         return enabledCheck.isSelected != state.enabled ||
             preferIdeLookupCheck.isSelected != state.preferIdeLookupOnTab ||
@@ -204,6 +223,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
             keyChanged ||
             apiBaseField.text.trim() != state.effectiveApiBase() ||
             currentModel != state.effectiveModel() ||
+            selectedLengthMode != CompletionLengthMode.resolve(state.completionLengthMode).value ||
             selectedThinking != state.effectiveThinkingLevel().value ||
             (maxTokensSpinner.value as Number).toInt() != state.maxTokens ||
             kotlin.math.abs((temperatureSpinner.value as Number).toDouble() - state.temperature.toDouble()) > 1e-4 ||
@@ -229,6 +249,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
 
         state.apiBase = apiBaseField.text.trim().ifEmpty { DsConstants.DEFAULT_FIM_URL }
         state.model = currentModelText().ifEmpty { DsConstants.DEFAULT_MODEL }
+        state.completionLengthMode = (lengthModeCombo.selectedItem as? CompletionLengthMode)?.value ?: "smart"
         state.chatThinking = (thinkingCombo.selectedItem as? ThinkingLevel)?.value ?: "fast"
         state.maxTokens = (maxTokensSpinner.value as Number).toInt()
         state.temperature = (temperatureSpinner.value as Number).toFloat()
@@ -262,6 +283,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
 
         apiBaseField.text = state.effectiveApiBase()
         populateModelCombo(state.effectiveModel())
+        lengthModeCombo.selectedItem = CompletionLengthMode.resolve(state.completionLengthMode)
         thinkingCombo.selectedItem = state.effectiveThinkingLevel()
 
         maxTokensSpinner.value = state.maxTokens.coerceIn(16, 4096)

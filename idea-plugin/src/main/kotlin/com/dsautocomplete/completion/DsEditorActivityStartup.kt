@@ -10,7 +10,7 @@ import com.intellij.codeInsight.lookup.LookupEvent
 import com.intellij.codeInsight.lookup.LookupListener
 import com.intellij.codeInsight.lookup.LookupManagerListener
 import com.intellij.openapi.application.ApplicationManager
-import com.intellij.openapi.application.ReadAction
+import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.editor.event.DocumentEvent
 import com.intellij.openapi.editor.event.DocumentListener
@@ -64,7 +64,7 @@ class DsEditorActivityStartup : ProjectActivity {
                                 val lookupProject = event.lookup.project
                                 ApplicationManager.getApplication()?.invokeLater {
                                     if (lookupProject.isDisposed || editor.isDisposed) return@invokeLater
-                                    val conflict = ReadAction.compute<Boolean, RuntimeException> {
+                                    val conflict = runReadActionBlocking {
                                         DsIdeCompletionConflictDetector.isIdeLookupOrTemplateActive(editor)
                                     }
                                     if (conflict) {

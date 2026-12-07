@@ -1,6 +1,7 @@
 package com.dsautocomplete.settings
 
 import com.dsautocomplete.core.context.ContextOptions
+import com.dsautocomplete.core.model.CompletionLengthMode
 import com.dsautocomplete.core.model.DsConstants
 import com.dsautocomplete.core.model.ThinkingLevel
 import com.dsautocomplete.core.transport.TransportConfig
@@ -20,7 +21,8 @@ class DsSettingsState : BaseState() {
     var model by string(DsConstants.DEFAULT_MODEL)
     var apiBase by string(DsConstants.DEFAULT_FIM_URL)
     var apiKeyFallback by string("")
-    var maxTokens by property(120)
+    var completionLengthMode by string("smart")
+    var maxTokens by property(96)
     var temperature by property(0.0f)
     var debounceMs by property(200)
     var requestTimeoutMs by property(20000)
@@ -44,6 +46,9 @@ class DsSettingsState : BaseState() {
 
     fun effectiveThinkingLevel(): ThinkingLevel =
         ThinkingLevel.resolve(chatThinking)
+
+    fun effectiveCompletionLengthMode(): CompletionLengthMode =
+        if (!multiLine) CompletionLengthMode.LINE else CompletionLengthMode.resolve(completionLengthMode)
 
     fun disabledLanguageSet(): Set<String> {
         val raw = (disabledLanguages ?: "").trim()

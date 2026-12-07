@@ -1,11 +1,13 @@
 package com.dsautocomplete.live
 
 import com.dsautocomplete.core.cache.PrefixSlidingCache
+import com.dsautocomplete.core.context.CompletionScopePlanner
 import com.dsautocomplete.core.context.ContextOptions
 import com.dsautocomplete.core.context.FimPromptPayload
 import com.dsautocomplete.core.context.PolyglotContextEngine
 import com.dsautocomplete.core.lexer.BraceReconciler
 import com.dsautocomplete.core.lexer.CodeLexer
+import com.dsautocomplete.core.model.CompletionLengthMode
 import com.dsautocomplete.core.model.DocumentSnapshot
 import com.dsautocomplete.core.model.DsConstants
 import com.dsautocomplete.core.model.NeighborFileSnapshot
@@ -237,6 +239,8 @@ class LiveDeepSeekIdeaBenchmarkTest {
         cache: PrefixSlidingCache? = null,
         expectNonEmpty: Boolean = true,
         checkBalanced: Boolean = true,
+        lengthMode: CompletionLengthMode = CompletionLengthMode.SMART,
+        isDirectCall: Boolean = false,
     ): FimCaseOutcome {
         val normWithCursor = PostProcessor.normalizeForIdeaDocument(srcWithCursor)
         val caretOffset = normWithCursor.indexOf(CURSOR)
@@ -262,6 +266,21 @@ class LiveDeepSeekIdeaBenchmarkTest {
             psiOutlineOverride = psiOutlineOverride,
         )
         val isComment = PolyglotContextEngine.isCommentBlock(doc, caretOffset, contextOpts)
+        val scopePlan = transportCfg.scopePlan ?: CompletionScopePlanner.plan(
+            doc = doc,
+            caretOffset = caretOffset,
+            braceCtx = braceCtx,
+            isComment = isComment,
+            isDirectCall = isDirectCall,
+            mode = lengthMode,
+            userMaxTokens = transportCfg.maxTokens,
+            multiLineEnabled = transportCfg.multiLine && contextOpts.multiLine,
+        )
+        val scopedCfg = transportCfg.copy(
+            maxTokens = scopePlan.maxTokens,
+            multiLine = scopePlan.multiLine,
+            scopePlan = scopePlan,
+        )
         val telemetry = DsTelemetry()
         val transport = DeepSeekTransport(telemetry)
 
@@ -273,7 +292,7 @@ class LiveDeepSeekIdeaBenchmarkTest {
             val chatRaw = transport.requestCommentToCode(
                 doc = doc,
                 caretOffset = caretOffset,
-                cfg = transportCfg,
+                cfg = scopedCfg,
                 braceCtx = braceCtx,
             )
             if (!chatRaw.isNullOrBlank()) {
@@ -282,7 +301,7 @@ class LiveDeepSeekIdeaBenchmarkTest {
                     cleaned = cleaned,
                     doc = doc,
                     caretOffset = caretOffset,
-                    options = PostProcessOptions(multiLine = true, replacePartialWord = false),
+                    options = PostProcessOptions(multiLine = true, replacePartialWord = false, scopePlan = scopePlan),
                     braceCtx = braceCtx,
                 )
                 if (processed.isNotBlank()) {
@@ -317,30 +336,34 @@ class LiveDeepSeekIdeaBenchmarkTest {
             val fimRaw = transport.evaluateFIM(
                 prompt = payload.prompt,
                 suffix = payload.suffix,
-                cfg = transportCfg,
+                cfg = scopedCfg,
                 languageId = doc.languageId,
                 braceCtx = braceCtx,
             )
             assertNotNull(fimRaw, "[$testId] evaluateFIM returned null")
             rawOut = fimRaw!!
             if (cache != null && rawOut.isNotBlank()) {
-                val key = cache.cacheKey(payload.prompt, payload.suffix, transportCfg.model)
+                val key = cache.cacheKey(payload.prompt, payload.suffix, scopedCfg.model)
                 cache.put(
                     key = key,
                     text = rawOut,
-                    model = transportCfg.model,
+                    model = scopedCfg.model,
                     uri = doc.uri,
                     line = doc.positionAt(caretOffset).line,
                     linePrefix = payload.linePrefix,
                     suffixHead = payload.suffixHead,
                 )
             }
-            val cleaned = PostProcessor.cleanCompletion(rawOut, transportCfg.multiLine)
+            val cleaned = PostProcessor.cleanCompletion(rawOut, scopedCfg.multiLine)
             val processed = PostProcessor.postProcessCompletion(
                 cleaned = cleaned,
                 doc = doc,
                 caretOffset = caretOffset,
-                options = PostProcessOptions(multiLine = transportCfg.multiLine, replacePartialWord = false),
+                options = PostProcessOptions(
+                    multiLine = scopedCfg.multiLine,
+                    replacePartialWord = false,
+                    scopePlan = scopePlan,
+                ),
                 braceCtx = braceCtx,
             )
             finalText = PostProcessor.normalizeForIdeaDocument(processed)
@@ -1181,6 +1204,134 @@ class LiveDeepSeekIdeaBenchmarkTest {
         compileJavaWithSystemCompiler("L1_18", listOf(JavaSourceSpec("WarehouseLedgerService.java", res.spliced)))
     }
 
+    @Test
+    @Order(57)
+    fun L1_19_smartConciseMidMethodSingleStatement() {
+        val src = """
+            public class CustomerGreeting {
+                public record Customer(String firstName, String lastName, String tier) {}
+
+                public String buildBanner(Customer customer) {
+                    if (customer == null) {
+                        return "Guest";
+                    }
+                    String first = customer.$CURSOR
+                    return customer.tier() + ":" + first;
+                }
+            }
+        """.trimIndent() + "\n"
+
+        val res = runFimPipeline("L1_19", src, "CustomerGreeting.java", "java")
+        val nonEmptyLines = res.finalText.lines().count { it.trim().isNotEmpty() }
+        assertTrue(
+            nonEmptyLines <= 2,
+            "[L1_19] Mid-line Java completion under SMART mode must stay concise (<=2 lines), got $nonEmptyLines:\n${res.finalText}",
+        )
+        assertTrue(res.finalText.contains("firstName()"), "Expected firstName() in:\n${res.finalText}")
+        compileJavaWithSystemCompiler("L1_19", listOf(JavaSourceSpec("CustomerGreeting.java", res.spliced)))
+    }
+
+    @Test
+    @Order(58)
+    fun L1_20_smartConciseBlankLineInsidePopulatedMethod() {
+        val src = """
+            import java.math.BigDecimal;
+            import java.util.Objects;
+
+            public class InvoiceTotalHelper {
+                public BigDecimal computePayable(BigDecimal subtotal, BigDecimal discount) {
+                    BigDecimal safeSubtotal = Objects.requireNonNullElse(subtotal, BigDecimal.ZERO);
+                    BigDecimal safeDiscount = Objects.requireNonNullElse(discount, BigDecimal.ZERO);
+                    $CURSOR
+                    return payable.max(BigDecimal.ZERO);
+                }
+            }
+        """.trimIndent() + "\n"
+
+        val res = runFimPipeline("L1_20", src, "InvoiceTotalHelper.java", "java")
+        val nonEmptyLines = res.finalText.lines().count { it.trim().isNotEmpty() }
+        assertTrue(
+            nonEmptyLines <= 4,
+            "[L1_20] Blank line inside populated method must stay concise (<=4 lines), got $nonEmptyLines:\n${res.finalText}",
+        )
+        assertTrue(res.finalText.contains("payable"), "Expected payable variable declaration in:\n${res.finalText}")
+        compileJavaWithSystemCompiler("L1_20", listOf(JavaSourceSpec("InvoiceTotalHelper.java", res.spliced)))
+    }
+
+    @Test
+    @Order(59)
+    fun L1_21_smartSingleMethodAtClassMemberOverride() {
+        val src = """
+            import java.util.Objects;
+
+            public final class TagKey {
+                private final String namespace;
+                private final String name;
+
+                public TagKey(String namespace, String name) {
+                    this.namespace = Objects.requireNonNull(namespace);
+                    this.name = Objects.requireNonNull(name);
+                }
+
+                @Override$CURSOR
+            }
+        """.trimIndent() + "\n"
+
+        val res = runFimPipeline("L1_21", src, "TagKey.java", "java")
+        val methodMatches = Regex("\\bpublic\\s+(?:boolean|int|String)\\s+(?:equals|hashCode|toString)\\s*\\(")
+            .findAll(res.finalText)
+            .count()
+        assertEquals(
+            1,
+            methodMatches,
+            "[L1_21] @Override SMART mode must emit ONLY 1 method instead of sibling walls:\n${res.finalText}",
+        )
+        compileJavaWithSystemCompiler("L1_21", listOf(JavaSourceSpec("TagKey.java", res.spliced)))
+    }
+
+    @Test
+    @Order(60)
+    fun L1_22_lengthModeLineVsDirectCallFullBlock() {
+        val src = """
+            public class MathHelper {
+                public static int absSum(int a, int b) {
+                    int absA = $CURSOR
+                    int absB = Math.abs(b);
+                    return absA + absB;
+                }
+            }
+        """.trimIndent() + "\n"
+
+        val lineRes = runFimPipeline(
+            testId = "L1_22_line",
+            srcWithCursor = src,
+            fileName = "MathHelper.java",
+            languageId = "java",
+            lengthMode = CompletionLengthMode.LINE,
+        )
+        val lineCount = lineRes.finalText.lines().count { it.trim().isNotEmpty() }
+        assertEquals(1, lineCount, "[L1_22_line] LINE mode must emit strictly 1 line:\n${lineRes.finalText}")
+        compileJavaWithSystemCompiler("L1_22_line", listOf(JavaSourceSpec("MathHelper.java", lineRes.spliced)))
+
+        val emptyBlockSrc = """
+            public class MathHelperFull {
+                public static int absSum(int a, int b) {
+                    $CURSOR
+                }
+            }
+        """.trimIndent() + "\n"
+        val directRes = runFimPipeline(
+            testId = "L1_22_direct",
+            srcWithCursor = emptyBlockSrc,
+            fileName = "MathHelperFull.java",
+            languageId = "java",
+            lengthMode = CompletionLengthMode.SMART,
+            isDirectCall = true,
+        )
+        assertTrue(directRes.finalText.contains("return"), "[L1_22_direct] DirectCall FULL_BLOCK must return complete body:\n${directRes.finalText}")
+        compileJavaWithSystemCompiler("L1_22_direct", listOf(JavaSourceSpec("MathHelperFull.java", directRes.spliced)))
+    }
+
     // =========================================================================
     // L2 — Polyglot FIM, Python PEP 484 Neighbors & Traps (10)
     // =========================================================================
@@ -1525,7 +1676,11 @@ class LiveDeepSeekIdeaBenchmarkTest {
             fixtureWithMarkers = fixture,
             instruction = PRESET_FIX_BUGS,
         )
-        assertFalse("range(len(scores) + 1)" in res.afterText, "Off-by-one bug must be fixed:\n${res.afterText}")
+        val nonCommentCode = res.afterText.lines()
+            .filterNot { it.trimStart().startsWith("#") }
+            .joinToString("\n")
+        assertFalse("range(len(scores) + 1)" in nonCommentCode, "Off-by-one bug must be fixed:\n${res.afterText}")
+        assertTrue("range(len(scores))" in nonCommentCode, "Expected fixed loop bound:\n${res.afterText}")
         compilePythonWithPyCompile("L3_01", "score_summer.py", res.afterText)
     }
 

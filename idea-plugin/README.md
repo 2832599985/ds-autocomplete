@@ -26,11 +26,12 @@
 - **API Key**：通过 IntelliJ `PasswordSafe` 系统凭据库加密保存，不以明文写入项目或插件配置 XML。
 - **API Base URL**：支持官方原生 FIM（留空或 `https://api.deepseek.com/beta/completions`）、OpenAI 兼容网关及本地代理（如 `http://127.0.0.1:3425`）。
 - **模型管理**：内置常用模型快捷选项，支持一键从远端 `/v1/models` 接口拉取可用模型列表，并提供连接测试按钮。
+- **补全长度策略（`Smart` / `Line` / `Block`）**：默认启用 `Smart` 智能精简模式——行内表达式或已有代码的块内只补 1~2 句即停，空代码块/注释后/`@Override` 单成员仅补当前这一个逻辑块（绝不一次倾倒多个并列方法）；如需强制展开完整多行可直接按 `Alt+\`，或切换为 `Line`（单句极简）/ `Block`（完整多行）。
 - **5 档思考强度（Thinking Tier）**：支持在设置面板与控制中心随时切换 `Fast`（极速，关闭思考）/ `Low` / `Medium` / `High` / `Max`。
 
 ## IDEA 原生交互与快捷键
 
-- **自动行内灰字补全**：输入代码或注释后自动触发（或使用 `Alt+\` 手动呼出 Inline Completion）；无联想冲突时按 `Tab` 采纳，`Esc` 取消。
+- **自动行内灰字补全**：输入代码或注释后自动触发（或使用 `Alt+\` 手动呼出完整 Inline Completion）；无联想冲突时按 `Tab` 采纳整段，`Ctrl+Right` 按词局部采纳（`InsertInlineCompletionWordAction`），`End` 按行局部采纳（`InsertInlineCompletionLineAction`），`Esc` 取消。
 - **Tab 优先让出 IDEA 原生语法联想 / Live Template**：默认开启 `preferIdeLookupOnTab`——当原生 Java 代码补全弹窗或 `sout` / `fori` 等 Live Template 处于激活状态时，自动隐藏竞争灰字并由 `DsLookupActionPromoter` 将 `Tab` 键交还给 IDEA；选择完原生联想项并收起弹窗后，AI 自动紧接续写后续代码（可在控制中心或 `Settings -> Tools -> DS Autocomplete` 一键切换优先级）。
 - **AI 内联指令编辑（`Ctrl+Alt+K`）**：选中代码后按 `Ctrl+Alt+K`，在当前编辑器视口居中弹出原生 `JBPopup` 输入改造要求，流式/完成后原地替换并保留整体缩进。
 - **选中代码意图动作（`Alt+Enter`）**：在编辑器选中代码后按 `Alt+Enter`，直接呼出 4 项 `DS Autocomplete` 原生 `IntentionAction`：

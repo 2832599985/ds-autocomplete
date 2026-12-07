@@ -6,6 +6,60 @@ data class ModelOption(
     val value: String,
 )
 
+enum class CompletionLengthMode(
+    val value: String,
+    val label: String,
+    val shortLabel: String,
+    val description: String,
+) {
+    SMART(
+        value = "smart",
+        label = "Smart (智能精简)",
+        shortLabel = "Smart",
+        description = "按光标位置自适应补 1~2 句或单个逻辑块，拒绝刷屏（默认）",
+    ),
+    LINE(
+        value = "line",
+        label = "Line (单句极简)",
+        shortLabel = "Line",
+        description = "仅补全当前行或单条完整语句，极速低干扰",
+    ),
+    BLOCK(
+        value = "block",
+        label = "Block (完整多行)",
+        shortLabel = "Block",
+        description = "允许连续生成完整多行方法或长代码段",
+    );
+
+    companion object {
+        fun resolve(raw: String?): CompletionLengthMode = when (raw?.trim()?.lowercase()) {
+            "line", "single", "single_line" -> LINE
+            "block", "full", "multiline" -> BLOCK
+            else -> SMART
+        }
+    }
+}
+
+enum class CompletionGranularity {
+    SINGLE_LINE,
+    INLINE_STATEMENT,
+    SHORT_STATEMENT,
+    SINGLE_BLOCK,
+    FULL_BLOCK,
+}
+
+data class CompletionScopePlan(
+    val granularity: CompletionGranularity,
+    val maxTokens: Int,
+    val multiLine: Boolean,
+    val maxStatements: Int = 0,
+    val maxNonEmptyLines: Int = 0,
+    val stopOnBalancedStatement: Boolean = false,
+    val stopOnBalancedDoubleNewline: Boolean = true,
+    val singleMemberBlock: Boolean = false,
+    val promptScopeHint: String = "",
+)
+
 enum class ThinkingLevel(
     val value: String,
     val label: String,
@@ -160,6 +214,7 @@ data class DocumentSnapshot(
 data class PostProcessOptions(
     val multiLine: Boolean = true,
     val replacePartialWord: Boolean = false,
+    val scopePlan: CompletionScopePlan? = null,
 )
 
 data class RecentEdit(

@@ -14,7 +14,7 @@ import com.intellij.openapi.actionSystem.ActionPromoter
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.DataContext
-import com.intellij.openapi.application.ReadAction
+import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.editor.Editor
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.impl.source.tree.injected.InjectedLanguageEditorUtil
@@ -27,12 +27,12 @@ class DsPostLookupInlineEvent(
     val editor: Editor,
 ) : InlineCompletionEvent {
     override fun toRequest(): InlineCompletionRequest? {
-        return ReadAction.compute<InlineCompletionRequest?, RuntimeException> {
-            if (editor.isDisposed) return@compute null
-            val project = editor.project ?: return@compute null
-            if (project.isDisposed) return@compute null
+        return runReadActionBlocking {
+            if (editor.isDisposed) return@runReadActionBlocking null
+            val project = editor.project ?: return@runReadActionBlocking null
+            if (project.isDisposed) return@runReadActionBlocking null
             val psiFile = PsiDocumentManager.getInstance(project).getPsiFile(editor.document)
-                ?: return@compute null
+                ?: return@runReadActionBlocking null
             val offset = editor.caretModel.offset.coerceIn(0, editor.document.textLength)
             InlineCompletionRequest(
                 event = this,
@@ -105,13 +105,13 @@ class DsLookupActionPromoter : ActionPromoter {
         }
 
         val caret = CommonDataKeys.CARET.getData(context) ?: editor.caretModel.currentCaret
-        val shouldSuppress = ReadAction.compute<Boolean, RuntimeException> {
-            if (editor.isDisposed) return@compute false
+        val shouldSuppress = runReadActionBlocking {
+            if (editor.isDisposed) return@runReadActionBlocking false
             if (hasChooseItem && DsIdeCompletionConflictDetector.hasActiveLookupSelection(editor)) {
-                return@compute true
+                return@runReadActionBlocking true
             }
             if (hasNextTemplateVar && DsIdeCompletionConflictDetector.hasActiveTemplate(editor)) {
-                return@compute true
+                return@runReadActionBlocking true
             }
             expandTemplateActions.any { act ->
                 try {

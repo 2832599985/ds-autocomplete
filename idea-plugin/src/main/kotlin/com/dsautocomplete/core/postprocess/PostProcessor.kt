@@ -1,5 +1,6 @@
 package com.dsautocomplete.core.postprocess
 
+import com.dsautocomplete.core.context.CompletionScopePlanner
 import com.dsautocomplete.core.lexer.BraceReconciler
 import com.dsautocomplete.core.lexer.CodeLexer
 import com.dsautocomplete.core.model.BraceContext
@@ -652,6 +653,13 @@ object PostProcessor {
                     }
                 }
             }
+        }
+
+        // 3a. Smart scope boundary truncation guard
+        val scopePlan = options.scopePlan
+        if (scopePlan != null) {
+            out = CompletionScopePlanner.trimPostProcessedToScope(out, doc, safeOffset, bCtx, scopePlan)
+            if (out.isBlank()) return ""
         }
 
         // 3b. Suffix next-line overlap / duplicate suppression
