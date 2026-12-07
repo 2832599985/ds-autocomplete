@@ -95,6 +95,16 @@ object DsControlCenter {
                 action = { toggleEnabled(project) },
             ),
         )
+        items.add(
+            ControlItem(
+                text = if (settings.preferIdeLookupOnTab) {
+                    "Tab 优先级: 让出给 IDEA 语法联想 [当前]"
+                } else {
+                    "Tab 优先级: 优先采纳 AI 补全 [当前]"
+                },
+                action = { togglePreferIdeLookupOnTab(project) },
+            ),
+        )
 
         ThinkingLevel.entries.forEachIndexed { idx, level ->
             val tag = if (level == curThink) " [当前]" else ""
@@ -191,6 +201,21 @@ object DsControlCenter {
         DsEditorSupport.notify(
             project,
             if (next) "行内代码自动补全已恢复" else "行内代码自动补全已暂停（保留 AI 修改与生成注释）",
+        )
+    }
+
+    fun togglePreferIdeLookupOnTab(project: Project?) {
+        val state = DsSettingsService.getInstance().state
+        val next = !state.preferIdeLookupOnTab
+        state.preferIdeLookupOnTab = next
+        DsRuntimeService.getInstance().notifyStatusChanged()
+        DsEditorSupport.notify(
+            project,
+            if (next) {
+                "Tab 优先级已切换: 代码联想弹窗 / Live Template 激活时让出给 IDEA"
+            } else {
+                "Tab 优先级已切换: 优先采纳 AI 行内补全"
+            },
         )
     }
 

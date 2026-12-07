@@ -39,6 +39,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
     private var rootPanel: JPanel? = null
 
     private val enabledCheck = JBCheckBox("启用行内代码自动补全 (Ghost Text)")
+    private val preferIdeLookupCheck = JBCheckBox("原生代码联想弹窗 / Live Template 激活时让出 Tab (优先 IDEA 语法补全)")
     private val multiLineCheck = JBCheckBox("启用多行代码补全")
     private val commentToCodeCheck = JBCheckBox("注释转代码 (在注释下方触发 Chat 生成)")
     private val javaPsiContextCheck = JBCheckBox("启用 Java PSI 类型上下文增强")
@@ -146,6 +147,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
         }
 
         addFullRow(enabledCheck)
+        addFullRow(preferIdeLookupCheck)
         addFullRow(multiLineCheck)
         addFullRow(commentToCodeCheck)
         addFullRow(javaPsiContextCheck)
@@ -193,6 +195,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
         val selectedThinking = (thinkingCombo.selectedItem as? ThinkingLevel)?.value ?: "fast"
 
         return enabledCheck.isSelected != state.enabled ||
+            preferIdeLookupCheck.isSelected != state.preferIdeLookupOnTab ||
             multiLineCheck.isSelected != state.multiLine ||
             commentToCodeCheck.isSelected != state.commentToCode ||
             javaPsiContextCheck.isSelected != state.enableJavaPsiContext ||
@@ -217,6 +220,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
         val service = DsSettingsService.getInstance()
         val state = service.state
         state.enabled = enabledCheck.isSelected
+        state.preferIdeLookupOnTab = preferIdeLookupCheck.isSelected
         state.multiLine = multiLineCheck.isSelected
         state.commentToCode = commentToCodeCheck.isSelected
         state.enableJavaPsiContext = javaPsiContextCheck.isSelected
@@ -249,6 +253,7 @@ class DsSettingsConfigurable : SearchableConfigurable {
     override fun reset() {
         val state = DsSettingsService.getInstance().state
         enabledCheck.isSelected = state.enabled
+        preferIdeLookupCheck.isSelected = state.preferIdeLookupOnTab
         multiLineCheck.isSelected = state.multiLine
         commentToCodeCheck.isSelected = state.commentToCode
         javaPsiContextCheck.isSelected = state.enableJavaPsiContext

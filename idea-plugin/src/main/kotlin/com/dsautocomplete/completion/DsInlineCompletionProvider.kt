@@ -27,6 +27,8 @@ import com.intellij.codeInsight.inline.completion.elements.InlineCompletionEleme
 import com.intellij.codeInsight.inline.completion.elements.InlineCompletionGrayTextElement
 import com.intellij.codeInsight.inline.completion.suggestion.InlineCompletionSingleSuggestion
 import com.intellij.codeInsight.inline.completion.suggestion.InlineCompletionSuggestion
+import com.intellij.codeInsight.inline.completion.suggestion.InlineCompletionSuggestionUpdateManager
+import com.intellij.codeInsight.inline.completion.suggestion.InlineCompletionVariant
 import com.intellij.openapi.application.readAction
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileDocumentManager
@@ -48,6 +50,25 @@ import kotlin.time.Duration.Companion.milliseconds
 class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
     override val id: InlineCompletionProviderID = InlineCompletionProviderID("ds-autocomplete")
 
+    override val suggestionUpdateManager: InlineCompletionSuggestionUpdateManager =
+        object : InlineCompletionSuggestionUpdateManager.Default() {
+            override fun onLookupEvent(
+                event: InlineCompletionEvent.InlineLookupEvent,
+                variant: InlineCompletionVariant.Snapshot,
+            ): InlineCompletionSuggestionUpdateManager.UpdateResult {
+                if (DsSettingsService.getInstance().state.preferIdeLookupOnTab &&
+                    event is InlineCompletionEvent.LookupChange &&
+                    event.event.item != null
+                ) {
+                    return InlineCompletionSuggestionUpdateManager.UpdateResult.Invalidated
+                }
+                return super.onLookupEvent(event, variant)
+            }
+        }
+
+    override fun restartOn(event: InlineCompletionEvent): Boolean =
+        event is DsPostLookupInlineEvent
+
     override val insertHandler: InlineCompletionInsertHandler = object : DefaultInlineCompletionInsertHandler() {
         override fun afterInsertion(
             environment: InlineCompletionInsertEnvironment,
@@ -66,7 +87,10 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
     override fun isEnabled(event: InlineCompletionEvent): Boolean {
         val settings = DsSettingsService.getInstance().state
         if (!settings.enabled) return false
-        if (event !is InlineCompletionEvent.DocumentChange && event !is InlineCompletionEvent.DirectCall) {
+        val isSupportedEvent = event is InlineCompletionEvent.DocumentChange ||
+            event is InlineCompletionEvent.DirectCall ||
+            (settings.preferIdeLookupOnTab && event is DsPostLookupInlineEvent)
+        if (!isSupportedEvent) {
             return false
         }
         val editor = extractEditor(event) ?: return false
@@ -88,12 +112,18 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
         if (request.event is InlineCompletionEvent.DirectCall) return Duration.ZERO
 
         val runtime = DsRuntimeService.getInstance()
-        val gapMs = runtime.recordKeystrokeAndGetGapMs()
+        val isPostLookup = request.event is DsPostLookupInlineEvent
+        val gapMs = if (isPostLookup) 200L else runtime.recordKeystrokeAndGetGapMs()
         val model = settings.effectiveModel()
 
         val probe = readAction {
             val editor = request.editor
             if (editor.isDisposed || editor.selectionModel.hasSelection()) {
+                return@readAction DebounceProbe(skipImmediate = true)
+            }
+            if (settings.preferIdeLookupOnTab &&
+                DsIdeCompletionConflictDetector.isIdeLookupOrTemplateActive(editor)
+            ) {
                 return@readAction DebounceProbe(skipImmediate = true)
             }
             val doc = request.document
@@ -141,6 +171,7 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
             suffixHead = probe.suffixHead,
         )
         if (slidingHit != null) return Duration.ZERO
+        if (isPostLookup) return 80.milliseconds
 
         val delayMs = AdaptiveDebounce.computeDelayMs(
             baseMs = settings.debounceMs.toLong(),
@@ -163,9 +194,15 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
         )
         val effectiveModel = settings.effectiveModel()
 
+        val isDirectManualCall = request.event is InlineCompletionEvent.DirectCall
         val snap = readAction {
             val editor = request.editor
             if (editor.isDisposed || !editor.document.isWritable || editor.selectionModel.hasSelection()) {
+                return@readAction null
+            }
+            if (!isDirectManualCall && settings.preferIdeLookupOnTab &&
+                DsIdeCompletionConflictDetector.isIdeLookupOrTemplateActive(editor)
+            ) {
                 return@readAction null
             }
             val vf = DsEditorSupport.resolveFile(editor)
@@ -354,6 +391,14 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
             if (finalText.isEmpty() || !callerCtx.isActive) {
                 return InlineCompletionSuggestion.Empty
             }
+            if (!isDirectManualCall && settings.preferIdeLookupOnTab) {
+                val suppressedAfterFetch = readAction {
+                    request.editor.isDisposed || DsIdeCompletionConflictDetector.isIdeLookupOrTemplateActive(request.editor)
+                }
+                if (suppressedAfterFetch) {
+                    return InlineCompletionSuggestion.Empty
+                }
+            }
             return emitSuggestion(runtime, snap.snapshot.uri, snap.caretOffset, finalText)
         } catch (ce: CancellationException) {
             throw ce
@@ -446,6 +491,7 @@ class DsInlineCompletionProvider : DebouncedInlineCompletionProvider() {
     private fun extractEditor(event: InlineCompletionEvent): Editor? = when (event) {
         is InlineCompletionEvent.DocumentChange -> event.editor
         is InlineCompletionEvent.DirectCall -> event.editor
+        is DsPostLookupInlineEvent -> event.editor
         else -> null
     }
 

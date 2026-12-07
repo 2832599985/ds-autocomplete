@@ -3,6 +3,14 @@ package com.dsautocomplete.completion
 import com.dsautocomplete.core.postprocess.PostProcessor
 import com.dsautocomplete.settings.DsCredentialStore
 import com.dsautocomplete.settings.DsRuntimeService
+import com.dsautocomplete.settings.DsSettingsService
+import com.intellij.codeInsight.inline.completion.InlineCompletion
+import com.intellij.codeInsight.lookup.Lookup
+import com.intellij.codeInsight.lookup.LookupEvent
+import com.intellij.codeInsight.lookup.LookupListener
+import com.intellij.codeInsight.lookup.LookupManagerListener
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.editor.event.DocumentEvent
 import com.intellij.openapi.editor.event.DocumentListener
@@ -32,11 +40,42 @@ class DsEditorActivityStartup : ProjectActivity {
             )
         }
 
-        project.messageBus.simpleConnect().subscribe(
+        val connection = project.messageBus.simpleConnect()
+        connection.subscribe(
             FileEditorManagerListener.FILE_EDITOR_MANAGER,
             object : FileEditorManagerListener {
                 override fun selectionChanged(event: FileEditorManagerEvent) {
                     runtime.notifyStatusChanged()
+                }
+            },
+        )
+
+        connection.subscribe(
+            LookupManagerListener.TOPIC,
+            object : LookupManagerListener {
+                override fun activeLookupChanged(oldLookup: Lookup?, newLookup: Lookup?) {
+                    val lookup = newLookup ?: return
+                    lookup.addLookupListener(
+                        object : LookupListener {
+                            override fun itemSelected(event: LookupEvent) {
+                                val settings = DsSettingsService.getInstanceOrNull()?.state ?: return
+                                if (!settings.enabled || !settings.preferIdeLookupOnTab) return
+                                val editor = event.lookup.editor
+                                val lookupProject = event.lookup.project
+                                ApplicationManager.getApplication()?.invokeLater {
+                                    if (lookupProject.isDisposed || editor.isDisposed) return@invokeLater
+                                    val conflict = ReadAction.compute<Boolean, RuntimeException> {
+                                        DsIdeCompletionConflictDetector.isIdeLookupOrTemplateActive(editor)
+                                    }
+                                    if (conflict) {
+                                        return@invokeLater
+                                    }
+                                    InlineCompletion.getHandlerOrNull(editor)
+                                        ?.invokeEvent(DsPostLookupInlineEvent(editor))
+                                }
+                            }
+                        },
+                    )
                 }
             },
         )

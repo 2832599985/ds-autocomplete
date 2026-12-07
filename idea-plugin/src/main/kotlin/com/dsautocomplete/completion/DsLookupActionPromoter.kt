@@ -1,0 +1,127 @@
+package com.dsautocomplete.completion
+
+import com.dsautocomplete.settings.DsSettingsService
+import com.intellij.codeInsight.inline.completion.InlineCompletionEvent
+import com.intellij.codeInsight.inline.completion.InlineCompletionRequest
+import com.intellij.codeInsight.inline.completion.InsertInlineCompletionAction
+import com.intellij.codeInsight.inline.completion.session.InlineCompletionSession
+import com.intellij.codeInsight.lookup.LookupManager
+import com.intellij.codeInsight.lookup.impl.actions.ChooseItemAction
+import com.intellij.codeInsight.template.TemplateManager
+import com.intellij.codeInsight.template.impl.actions.NextVariableAction
+import com.intellij.codeInsight.template.impl.editorActions.ExpandLiveTemplateByTabAction
+import com.intellij.openapi.actionSystem.ActionPromoter
+import com.intellij.openapi.actionSystem.AnAction
+import com.intellij.openapi.actionSystem.CommonDataKeys
+import com.intellij.openapi.actionSystem.DataContext
+import com.intellij.openapi.application.ReadAction
+import com.intellij.openapi.editor.Editor
+import com.intellij.psi.PsiDocumentManager
+import com.intellij.psi.impl.source.tree.injected.InjectedLanguageEditorUtil
+
+/**
+ * Custom inline-completion trigger emitted right after the user accepts a native IDE Lookup item,
+ * allowing DeepSeek to seamlessly continue completing the remainder of the statement.
+ */
+class DsPostLookupInlineEvent(
+    val editor: Editor,
+) : InlineCompletionEvent {
+    override fun toRequest(): InlineCompletionRequest? {
+        return ReadAction.compute<InlineCompletionRequest?, RuntimeException> {
+            if (editor.isDisposed) return@compute null
+            val project = editor.project ?: return@compute null
+            if (project.isDisposed) return@compute null
+            val psiFile = PsiDocumentManager.getInstance(project).getPsiFile(editor.document)
+                ?: return@compute null
+            val offset = editor.caretModel.offset.coerceIn(0, editor.document.textLength)
+            InlineCompletionRequest(
+                event = this,
+                file = psiFile,
+                editor = editor,
+                document = editor.document,
+                startOffset = offset,
+                endOffset = offset,
+                lookupElement = null,
+            )
+        }
+    }
+}
+
+/**
+ * Detects whether IntelliJ IDEA's own code-completion Lookup popup or Live Template session is
+ * currently active in [editor] (or its top-level host editor).
+ */
+object DsIdeCompletionConflictDetector {
+    fun hasActiveLookupSelection(editor: Editor): Boolean {
+        if (editor.isDisposed) return false
+        val topEditor = InjectedLanguageEditorUtil.getTopLevelEditor(editor)
+        return LookupManager.getActiveLookup(editor)?.currentItem != null ||
+            LookupManager.getActiveLookup(topEditor)?.currentItem != null
+    }
+
+    fun hasActiveTemplate(editor: Editor): Boolean {
+        if (editor.isDisposed) return false
+        val topEditor = InjectedLanguageEditorUtil.getTopLevelEditor(editor)
+        val project = editor.project ?: topEditor.project ?: return false
+        if (project.isDisposed) return false
+        val tm = TemplateManager.getInstance(project)
+        return tm.getActiveTemplate(editor) != null || tm.getActiveTemplate(topEditor) != null
+    }
+
+    fun isIdeLookupOrTemplateActive(editor: Editor): Boolean =
+        hasActiveLookupSelection(editor) || hasActiveTemplate(editor)
+}
+
+/**
+ * Resolves the `Tab` key collision between IntelliJ Platform's built-in `InlineCompletionActionsPromoter`
+ * and IntelliJ's native Java syntax Lookup popup / Live Templates (`sout`, `psvm`, `fori`, parameter hints).
+ *
+ * When a [DsInlineCompletionProvider] session is active and `preferIdeLookupOnTab` is enabled, any
+ * competing [ChooseItemAction], [NextVariableAction], or enabled [ExpandLiveTemplateByTabAction]
+ * suppresses [InsertInlineCompletionAction] so `Tab` executes IDEA's native action first.
+ */
+class DsLookupActionPromoter : ActionPromoter {
+    override fun suppress(actions: List<AnAction>, context: DataContext): List<AnAction> {
+        val settings = DsSettingsService.getInstanceOrNull()?.state ?: return emptyList()
+        if (!settings.preferIdeLookupOnTab) return emptyList()
+
+        val editor = CommonDataKeys.EDITOR.getData(context) ?: return emptyList()
+        if (editor.isDisposed) return emptyList()
+
+        val topEditor = InjectedLanguageEditorUtil.getTopLevelEditor(editor)
+        val session = InlineCompletionSession.getOrNull(topEditor)
+            ?: InlineCompletionSession.getOrNull(editor)
+            ?: return emptyList()
+        if (session.provider !is DsInlineCompletionProvider) return emptyList()
+
+        val insertActions = actions.filterIsInstance<InsertInlineCompletionAction>()
+        if (insertActions.isEmpty()) return emptyList()
+
+        val hasChooseItem = actions.any { it is ChooseItemAction }
+        val hasNextTemplateVar = actions.any { it is NextVariableAction }
+        val expandTemplateActions = actions.filterIsInstance<ExpandLiveTemplateByTabAction>()
+        if (!hasChooseItem && !hasNextTemplateVar && expandTemplateActions.isEmpty()) {
+            return emptyList()
+        }
+
+        val caret = CommonDataKeys.CARET.getData(context) ?: editor.caretModel.currentCaret
+        val shouldSuppress = ReadAction.compute<Boolean, RuntimeException> {
+            if (editor.isDisposed) return@compute false
+            if (hasChooseItem && DsIdeCompletionConflictDetector.hasActiveLookupSelection(editor)) {
+                return@compute true
+            }
+            if (hasNextTemplateVar && DsIdeCompletionConflictDetector.hasActiveTemplate(editor)) {
+                return@compute true
+            }
+            expandTemplateActions.any { act ->
+                try {
+                    act.handler.isEnabled(editor, caret, context)
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+        }
+
+        return if (shouldSuppress) insertActions else emptyList()
+    }
+}

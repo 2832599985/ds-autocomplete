@@ -16,6 +16,7 @@ import com.intellij.openapi.components.Storage
  */
 class DsSettingsState : BaseState() {
     var enabled by property(true)
+    var preferIdeLookupOnTab by property(true)
     var model by string(DsConstants.DEFAULT_MODEL)
     var apiBase by string(DsConstants.DEFAULT_FIM_URL)
     var apiKeyFallback by string("")

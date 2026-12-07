@@ -12,6 +12,7 @@ import com.dsautocomplete.core.transport.RemoteModelInfo
 import com.dsautocomplete.core.transport.RequestChannel
 import com.dsautocomplete.core.transport.TransportConfig
 import com.dsautocomplete.core.transport.TransportException
+import com.dsautocomplete.settings.DsSettingsState
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import org.junit.jupiter.api.AfterEach
@@ -937,5 +938,26 @@ class DeepSeekTransportMockTest {
             }
         }
         assertTrue(violations.isEmpty(), "Emoji codepoints found in UI/plugin metadata: $violations")
+    }
+
+    @Test
+    fun lookupTabConflictResolutionDefaultsAndPluginXmlRegistration() {
+        val defaults = DsSettingsState()
+        assertTrue(defaults.enabled)
+        assertTrue(defaults.preferIdeLookupOnTab)
+
+        defaults.preferIdeLookupOnTab = false
+        assertFalse(defaults.preferIdeLookupOnTab)
+
+        val pluginRoot = resolveIdeaPluginRoot()
+        val pluginXml = Files.readString(pluginRoot.resolve("src/main/resources/META-INF/plugin.xml"), StandardCharsets.UTF_8)
+        assertTrue(
+            pluginXml.contains("com.dsautocomplete.completion.DsLookupActionPromoter"),
+            "plugin.xml must register DsLookupActionPromoter",
+        )
+        assertTrue(
+            pluginXml.contains("<actionPromoter"),
+            "plugin.xml must declare <actionPromoter> extension",
+        )
     }
 }

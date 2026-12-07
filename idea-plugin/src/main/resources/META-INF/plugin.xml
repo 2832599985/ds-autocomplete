@@ -12,6 +12,8 @@
     <extensions defaultExtensionNs="com.intellij">
         <inline.completion.provider
             implementation="com.dsautocomplete.completion.DsInlineCompletionProvider"/>
+        <actionPromoter
+            implementation="com.dsautocomplete.completion.DsLookupActionPromoter"/>
 
         <applicationService
             serviceImplementation="com.dsautocomplete.settings.DsSettingsService"/>
