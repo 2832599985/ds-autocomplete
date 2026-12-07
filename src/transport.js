@@ -1,0 +1,704 @@
+"use strict";
+
+const http = require("http");
+const https = require("https");
+const { StringDecoder } = require("string_decoder");
+const {
+  BRACE_LANGS,
+  RE_DSML_TAIL,
+  RE_EARLY_BOUNDARY,
+  RE_DOUBLENEWLINE_END,
+  RE_ANNOTATION_LINE,
+  resolveThinkingConfig,
+} = require("./constants");
+const { state } = require("./state");
+const { config, getApiKey } = require("./config");
+const { statBump, recordTtft } = require("./stats");
+const { scanCodeBrackets, analyzeCursorBraceContext } = require("./lexer");
+const { isCommentLine, findBlockCommentStart } = require("./contextEngine");
+
+// ══════════════════════════════════════════════════════════════════════
+// DeepSeek HTTP/SSE Transport — FIM 流式 + 早停 + Chat API + 429/5xx 重试
+// ══════════════════════════════════════════════════════════════════════
+
+const DEFAULT_FIM_URL = "https://api.deepseek.com/beta/completions";
+const RE_EARLY_COLON_CASE = /(?:^|\n)[ \t]*(?:case\b[^:\n]*|default):$/;
+const RE_INCOMPLETE_TAIL = /(?:[=+\-*/%<>!&|^~?.\\:]|\b(?:return|await|throw|typeof|yield|new|case|delete|void|in|instanceof|of|else|and|or|not|const|let|var|val|mut|func|fn|def|class|struct|enum|trait|impl|type|interface|import|from|export|async|if|elif|for|while|with|match|switch|catch))$/;
+
+// 顺替指定通道在途请求: 标记 _superseded 后 destroy, 其 finish 会 resolve(null) 而不是 reject "socket hang up"
+function supersedeChannel(channel) {
+  const ch = channel === "command" ? "command" : "autocomplete";
+  const prev = state.activeRequests && state.activeRequests[ch];
+  if (!prev) return;
+  state.activeRequests[ch] = null;
+  prev._superseded = true;
+  try { prev.destroy(); } catch {}
+}
+
+// 停用或全局重置: 同时清空双通道在途请求并销毁连接池，防止句柄泄漏
+function supersedeActiveRequest() {
+  supersedeChannel("autocomplete");
+  supersedeChannel("command");
+  if (state.agents) {
+    for (const key of ["http", "https"]) {
+      const a = state.agents[key];
+      if (a && typeof a.destroy === "function") {
+        try { a.destroy(); } catch {}
+      }
+      state.agents[key] = null;
+    }
+  }
+}
+
+function makeAbortError() {
+  const err = new Error("aborted");
+  err.code = "ECONNRESET";
+  return err;
+}
+
+function makeTimeoutError() {
+  const err = new Error("timeout");
+  err.code = "ETIMEDOUT";
+  return err;
+}
+
+// 非 200(或 200 HTML) 响应: 收集错误体(UTF-8 安全), 抽取 error.message, 带 statusCode reject
+function collectErrorBody(res, finish) {
+  const errDecoder = new StringDecoder("utf8");
+  let errData = "";
+  res.on("data", (c) => { errData += errDecoder.write(c); });
+  res.on("end", () => {
+    errData += errDecoder.end();
+    let msg = res.statusCode === 200
+      ? "HTTP 200 text/html (proxy/portal page?)"
+      : `HTTP ${res.statusCode}`;
+    try {
+      msg = JSON.parse(errData).error?.message || msg;
+    } catch {}
+    const err = new Error(msg);
+    err.statusCode = res.statusCode;
+    finish(err, true);
+  });
+  res.on("aborted", () => finish(makeAbortError(), true));
+  res.on("error", (e) => finish(e, true));
+}
+
+function isChatFimBase(apiBase) {
+  // 空 apiBase = 默认的 DeepSeek 原生 FIM 端点(不是 Chat-FIM)
+  const b = String(apiBase || "").trim().split(/[?#]/)[0].replace(/\/+$/, "");
+  if (!b) return false;
+  return b.endsWith("/chat/completions") || !b.endsWith("/completions");
+}
+
+function resolveChatUrl(apiBase) {
+  const raw = String(apiBase || "").trim() || DEFAULT_FIM_URL;
+  // query string(如 ?api-version=...)原样保留到最终 URL 尾部
+  const qIdx = raw.search(/[?#]/);
+  const query = qIdx >= 0 ? raw.slice(qIdx) : "";
+  const b = (qIdx >= 0 ? raw.slice(0, qIdx) : raw).replace(/\/+$/, "");
+  let url;
+  if (b.endsWith("/chat/completions")) url = b;
+  else if (/(?:\/beta|\/v1)?\/completions$/.test(b)) {
+    url = b.replace(/(?:\/beta|\/v1)?\/completions$/, "/v1/chat/completions");
+  } else if (b.endsWith("/v1")) url = b + "/chat/completions";
+  else url = b + "/v1/chat/completions";
+  return url + query;
+}
+
+function isHttpUrl(urlStr) {
+  return /^http:\/\//i.test(String(urlStr || ""));
+}
+
+function requestTransport(urlStr) {
+  return isHttpUrl(urlStr) ? http : https;
+}
+
+/** Lazily creates a keep-alive Agent when the transport module exposes Agent. */
+function getKeepAliveAgent(mod, isHttp) {
+  if (!mod || typeof mod.Agent !== "function") return undefined;
+  const key = isHttp ? "http" : "https";
+  if (!state.agents) state.agents = { http: null, https: null };
+  if (!state.agents[key]) {
+    state.agents[key] = new mod.Agent({
+      keepAlive: true,
+      keepAliveMsecs: 30000,
+      maxSockets: 8,
+    });
+  }
+  return state.agents[key];
+}
+
+/** Resolves any supported apiBase format to its OpenAI-compatible /v1/models endpoint. */
+function resolveModelsUrl(apiBase) {
+  const raw = String(apiBase || "").trim() || DEFAULT_FIM_URL;
+  const qIdx = raw.search(/[?#]/);
+  const query = qIdx >= 0 ? raw.slice(qIdx) : "";
+  const b = (qIdx >= 0 ? raw.slice(0, qIdx) : raw).replace(/\/+$/, "");
+  let url;
+  if (b.endsWith("/v1/models")) {
+    url = b;
+  } else if (/\/chat\/completions$/.test(b)) {
+    url = b.replace(/(?:\/v1)?\/chat\/completions$/, "/v1/models");
+  } else if (/\/v1(?:\/.*)?$/.test(b)) {
+    url = b.replace(/\/v1(?:\/.*)?$/, "/v1/models");
+  } else if (/(?:\/beta)?\/completions$/.test(b)) {
+    url = b.replace(/(?:\/beta)?\/completions$/, "/v1/models");
+  } else {
+    url = b + "/v1/models";
+  }
+  return url + query;
+}
+
+/** Fetches available model IDs from /v1/models; never throws, returning [] on any failure. */
+function fetchRemoteModels(apiBase, apiKey, timeoutMs = 4000) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (list) => {
+      if (done) return;
+      done = true;
+      resolve(list);
+    };
+
+    try {
+      const url = resolveModelsUrl(apiBase);
+      const isHttp = isHttpUrl(url);
+      const transportMod = isHttp ? http : https;
+      const agent = getKeepAliveAgent(transportMod, isHttp);
+      const effectiveTimeout =
+        typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+          ? timeoutMs
+          : 4000;
+      const headers = { Accept: "application/json" };
+      const key = String(apiKey || "").trim();
+      if (key) headers.Authorization = "Bearer " + key;
+      const reqOpts = {
+        method: "GET",
+        headers,
+        timeout: effectiveTimeout,
+      };
+      if (agent !== undefined) reqOpts.agent = agent;
+
+      const req = transportMod.request(url, reqOpts, (res) => {
+        if (!res || res.statusCode !== 200) {
+          if (res && typeof res.resume === "function") {
+            try { res.resume(); } catch {}
+          }
+          finish([]);
+          return;
+        }
+        const decoder = new StringDecoder("utf8");
+        let raw = "";
+        let totalBytes = 0;
+        const MAX_MODELS_BYTES = 2 * 1024 * 1024;
+        res.on("data", (chunk) => {
+          if (done) return;
+          totalBytes += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(String(chunk));
+          if (totalBytes > MAX_MODELS_BYTES) {
+            try { req.destroy(); } catch {}
+            finish([]);
+            return;
+          }
+          raw += decoder.write(chunk);
+        });
+        res.on("end", () => {
+          if (done) return;
+          raw += decoder.end();
+          try {
+            const parsed = JSON.parse(raw);
+            const list = Array.isArray(parsed && parsed.data) ? parsed.data : [];
+            const mapped = [];
+            const seen = new Set();
+            for (const item of list) {
+              if (!item || typeof item.id !== "string") continue;
+              const id = item.id.trim();
+              if (!id || seen.has(id)) continue;
+              seen.add(id);
+              mapped.push({
+                id,
+                display_name: typeof item.display_name === "string" && item.display_name.trim()
+                  ? item.display_name.trim()
+                  : id,
+                owned_by: typeof item.owned_by === "string" ? item.owned_by.trim() : "",
+              });
+            }
+            mapped.sort((a, b) => a.id.localeCompare(b.id));
+            finish(mapped);
+          } catch {
+            finish([]);
+          }
+        });
+        res.on("aborted", () => finish([]));
+        res.on("error", () => finish([]));
+      });
+
+      req.on("error", () => finish([]));
+      req.on("timeout", () => {
+        try { req.destroy(); } catch {}
+        finish([]);
+      });
+      req.end();
+    } catch {
+      finish([]);
+    }
+  });
+}
+
+function isStreamBracketsUnclosed(accumulated, languageId, multiLine, braceCtx) {
+  const s = scanCodeBrackets(
+    accumulated,
+    languageId,
+    braceCtx && braceCtx.prefixEndState ? braceCtx.prefixEndState : null
+  );
+  if (s.parenDelta > 0 || s.bracketDelta > 0 || s.braceDelta > 0 || s.openBraceStack.length > 0) return true;
+  if (
+    braceCtx &&
+    braceCtx.isBraceLang &&
+    braceCtx.inCodeContext &&
+    (s.unterminatedString || s.endState.inBlockComment)
+  ) {
+    return true;
+  }
+  if (multiLine && braceCtx && s.braceDelta + (braceCtx.unclosedInnerBraces || 0) > 0) return true;
+  return false;
+}
+
+// Shared SSE POST transport used by both requestFIM and requestChat
+function sendSseStream({ url, apiKey, body, timeoutMs, cancelToken, channel = "autocomplete", onJson, getAccumulated, transformResult }) {
+  return new Promise((resolve, reject) => {
+    const ch = channel === "command" ? "command" : "autocomplete";
+    // 新请求顶替同通道旧请求: 先标记 superseded 再 destroy
+    supersedeChannel(ch);
+
+    let done = false;
+    let buffer = "";
+    let req = null;
+    const decoder = new StringDecoder("utf8"); // 多字节 UTF-8(中文/emoji)跨 TCP 分片不乱码
+
+    const finish = (value, isError) => {
+      if (done) return;
+      done = true;
+      if (state.activeRequests && state.activeRequests[ch] === req) state.activeRequests[ch] = null;
+      if (isError && req && req._superseded) { resolve(null); return; }
+      if (isError) reject(value);
+      else resolve(transformResult ? transformResult(value) : value);
+    };
+
+    const handleEvent = (event) => {
+      const line = event.split("\n").find((l) => l.startsWith("data:"));
+      if (!line) return false;
+      const payload = line.slice(5).trim(); // "data: {...}" 与 "data:{...}" 都合规
+      if (payload === "[DONE]") {
+        finish(getAccumulated(), false);
+        return true;
+      }
+      try {
+        const j = JSON.parse(payload);
+        if (onJson(j, { req, finish })) return true;
+      } catch {}
+      return false;
+    };
+
+    const isHttp = isHttpUrl(url);
+    const transportMod = isHttp ? http : https;
+    const agent = getKeepAliveAgent(transportMod, isHttp);
+    const reqOpts = {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer " + apiKey,
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(body),
+        Accept: "text/event-stream",
+      },
+      timeout: timeoutMs,
+    };
+    if (agent !== undefined) reqOpts.agent = agent;
+
+    req = transportMod.request(
+      url,
+      reqOpts,
+      (res) => {
+        const ctype = String((res.headers && res.headers["content-type"]) || "").toLowerCase();
+        // 非 200, 或 200 却是 HTML(代理/认证门户页) → 当错误处理, 不能静默返回空
+        if (res.statusCode !== 200 || ctype.includes("text/html")) {
+          collectErrorBody(res, finish);
+          return;
+        }
+
+        res.on("data", (chunk) => {
+          if (done) return;
+          buffer = (buffer + decoder.write(chunk)).replace(/\r\n/g, "\n");
+          let idx;
+          while ((idx = buffer.indexOf("\n\n")) >= 0) {
+            const event = buffer.slice(0, idx);
+            buffer = buffer.slice(idx + 2);
+            if (handleEvent(event)) return;
+          }
+        });
+        res.on("end", () => {
+          if (!done) {
+            // 流结束时最后一个事件没有以 \n\n 收尾: 照样解析, 不能丢
+            buffer = (buffer + decoder.end()).replace(/\r\n/g, "\n");
+            for (const event of buffer.split("\n\n")) {
+              if (done) break;
+              if (event.trim()) handleEvent(event);
+            }
+            buffer = "";
+          }
+          finish(getAccumulated(), false);
+        });
+        res.on("aborted", () => finish(makeAbortError(), true));
+        res.on("error", (e) => finish(e, true));
+      }
+    );
+
+    req.on("error", (e) => finish(e, true));
+    req.on("timeout", () => {
+      req.destroy();
+      finish(makeTimeoutError(), true);
+    });
+
+    if (state.activeRequests) state.activeRequests[ch] = req;
+
+    if (cancelToken) {
+      cancelToken.onCancellationRequested(() => {
+        finish(null, false);
+        req.destroy();
+      });
+    }
+
+    req.write(body);
+    req.end();
+  });
+}
+
+function requestFIM(prompt, suffix, cancelToken, languageId = "", braceCtx = null) {
+  const cfg = config();
+  const key = getApiKey();
+  if (!key) return Promise.reject(new Error("No API key"));
+
+  const multiLine = cfg.get("multiLine");
+  const rawMaxTokens = cfg.get("maxTokens");
+  const effectiveMaxTokens =
+    languageId === "java" && multiLine && (rawMaxTokens || 80) <= 80
+      ? Math.max(rawMaxTokens || 80, 180)
+      : rawMaxTokens;
+  const stops = multiLine ? ["\n\n\n"] : ["\n"];
+  const extraStops = cfg.get("stopTokens") || [];
+
+  const apiBase = cfg.get("apiBase");
+  const isChatFim = isChatFimBase(apiBase);
+  const targetUrl = isChatFim ? resolveChatUrl(apiBase) : (String(apiBase || "").trim() || DEFAULT_FIM_URL);
+
+  let chatFimSystemPrompt =
+    "You are a code completion engine. Given code with a <CURSOR> marker, output ONLY the exact new code to insert at <CURSOR>. Preserve leading newlines and indentation if the completion starts on a new line. Never repeat lines or code that already appear before or immediately after <CURSOR>, do not wrap in markdown fences, and do not add explanations.";
+  if (isChatFim && braceCtx && braceCtx.isBraceLang && braceCtx.inCodeContext) {
+    if (braceCtx.immediateSuffixStartsClose && braceCtx.docNetBefore <= 0) {
+      chatFimSystemPrompt +=
+        " Note: closing '}' already exists after <CURSOR>, so do NOT output a duplicate closing '}'.";
+    } else if (braceCtx.unclosedInnerBraces > 0) {
+      chatFimSystemPrompt +=
+        " Note: there are " +
+        braceCtx.unclosedInnerBraces +
+        " unclosed '{' block(s) before <CURSOR>; close every block you complete or open with matching '}'.";
+    }
+  }
+
+  const body = JSON.stringify(
+    isChatFim
+      ? {
+          model: cfg.get("model"),
+          messages: [
+            { role: "system", content: chatFimSystemPrompt },
+            { role: "user", content: prompt + "<CURSOR>" + suffix },
+          ],
+          max_tokens: effectiveMaxTokens,
+          temperature: cfg.get("temperature"),
+          stream: true,
+          stop: [...stops, ...extraStops],
+          thinking: { type: "disabled" },
+          reasoning_effort: "none",
+        }
+      : {
+          model: cfg.get("model"),
+          prompt,
+          suffix,
+          max_tokens: effectiveMaxTokens,
+          temperature: cfg.get("temperature"),
+          stream: true,
+          stop: [...stops, ...extraStops],
+        }
+  );
+
+  statBump("requests");
+
+  const reqStart = Date.now();
+  let ttftRecorded = false;
+  let accumulated = "";
+  let tokenCount = 0;
+
+  return sendSseStream({
+    url: targetUrl,
+    apiKey: key,
+    body,
+    timeoutMs: cfg.get("requestTimeoutMs"),
+    cancelToken,
+    getAccumulated: () => accumulated,
+    onJson: (j, { req, finish }) => {
+      const delta = isChatFim
+        ? (j.choices?.[0]?.delta?.content ?? "")
+        : (j.choices?.[0]?.text ?? "");
+      if (delta) {
+        if (!ttftRecorded) {
+          ttftRecorded = true;
+          recordTtft(Date.now() - reqStart);
+        }
+        accumulated += delta;
+        tokenCount++;
+
+        // Early resolve: 5 tokens single-line, 8 multi-line (skip for Java)
+        if (languageId !== "java") {
+          const minTokens = multiLine ? 8 : 5;
+          if (tokenCount >= minTokens && accumulated.trim().length > 0) {
+            const unclosed = isStreamBracketsUnclosed(accumulated, languageId, multiLine, braceCtx);
+            const trimmed = accumulated.trimEnd();
+            const canEarlyColon =
+              trimmed.endsWith(":") &&
+              (!BRACE_LANGS.has(languageId) || RE_EARLY_COLON_CASE.test(trimmed));
+            const canEarlySpace =
+              accumulated.endsWith(" ") &&
+              !RE_INCOMPLETE_TAIL.test(trimmed);
+            if (!unclosed && (RE_EARLY_BOUNDARY.test(trimmed) || canEarlyColon || canEarlySpace)) {
+              req.destroy();
+              finish(trimmed, false);
+              return true;
+            }
+          }
+        }
+
+        if (languageId !== "java" && multiLine && accumulated.endsWith("\n\n") && accumulated.trim().length > 0) {
+          const unclosed = isStreamBracketsUnclosed(accumulated, languageId, multiLine, braceCtx);
+          if (!unclosed) {
+            req.destroy();
+            finish(accumulated.replace(RE_DOUBLENEWLINE_END, "\n"), false);
+            return true;
+          }
+        }
+        if (!multiLine && accumulated.includes("\n")) {
+          req.destroy();
+          finish(accumulated.split("\n")[0], false);
+          return true;
+        }
+      }
+      return false;
+    },
+  });
+}
+
+function isRetryableNetworkError(err) {
+  if (!err) return false;
+  if (err.code === "ECONNRESET" || err.code === "ETIMEDOUT" || err.code === "ECONNABORTED") return true;
+  const msg = String(err.message).toLowerCase();
+  return ["econnreset", "etimedout", "timeout", "socket hang up", "aborted"].some((m) => msg.includes(m));
+}
+
+// 可取消的等待: cancelToken 触发时立即返回, 不干等到超时
+function cancellableSleep(ms, cancelToken) {
+  return new Promise((resolve) => {
+    if (cancelToken && cancelToken.isCancellationRequested) { resolve(); return; }
+    const t = setTimeout(resolve, ms);
+    if (cancelToken && typeof cancelToken.onCancellationRequested === "function") {
+      cancelToken.onCancellationRequested(() => { clearTimeout(t); resolve(); });
+    }
+  });
+}
+
+async function evaluateFIM(prompt, suffix, cancelToken, languageId = "", braceCtx = null) {
+  const maxRetry = 1;
+  for (let attempt = 0; attempt <= maxRetry; attempt++) {
+    try {
+      return await requestFIM(prompt, suffix, cancelToken, languageId, braceCtx);
+    } catch (err) {
+      const retryable =
+        err.statusCode === 429 ||
+        (err.statusCode >= 500 && err.statusCode < 600) ||
+        isRetryableNetworkError(err);
+      if (attempt < maxRetry && retryable && !(cancelToken && cancelToken.isCancellationRequested)) {
+        statBump("retries");
+        await cancellableSleep(800, cancelToken);
+        if (cancelToken && cancelToken.isCancellationRequested) return null;
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+function requestCommentToCode(document, position, cancelToken, braceCtx = null) {
+  if (!getApiKey()) return Promise.reject(new Error("No API key"));
+
+  const full = document.getText();
+  const offset = document.offsetAt(position);
+
+  const lines = full.slice(0, offset).replace(/\r\n?/g, "\n").split("\n");
+  let end = lines.length - 1;
+  while (end >= 0 && lines[end].trim() === "") end--;
+
+  let annStart = end;
+  const annotations = [];
+  while (annStart >= 0 && RE_ANNOTATION_LINE.test(lines[annStart])) {
+    annotations.unshift(lines[annStart].trim());
+    annStart--;
+  }
+
+  let commentStart = annStart + 1;
+  let commentParts = [];
+  if (annStart >= 0 && isCommentLine(lines[annStart])) {
+    let cs = annStart;
+    while (cs >= 0 && isCommentLine(lines[cs])) cs--;
+    cs++;
+    commentStart = cs;
+    commentParts = lines.slice(cs, annStart + 1);
+  } else if (annStart >= 0) {
+    const blockStart = findBlockCommentStart((k) => lines[k], annStart);
+    if (blockStart >= 0) {
+      commentStart = blockStart;
+      const rawBlock = lines.slice(blockStart, annStart + 1);
+      const cleanedBlock = rawBlock
+        .map((l) => l.trim().replace(/^\/\*\*?/, "").replace(/\*\/$/, "").replace(/^\*\s?/, "").trim())
+        .filter(Boolean);
+      commentParts = cleanedBlock.length > 0 ? cleanedBlock : rawBlock;
+    }
+  }
+
+  let instruction = commentParts.join("\n").trim();
+  if (annotations.length > 0) {
+    instruction = instruction ? `${instruction}\n${annotations.join("\n")}` : annotations.join("\n");
+  }
+  if (!instruction && end >= 0) {
+    commentStart = end;
+    instruction = lines[end].trim();
+  }
+  const rawAnnLines = annotations.length > 0 && commentStart <= annStart
+    ? lines.slice(annStart + 1, end + 1)
+    : [];
+  const preceding = lines
+    .slice(0, Math.max(0, commentStart))
+    .concat(rawAnnLines)
+    .join("\n")
+    .slice(-6000);
+  const suffixBrief = full.slice(offset, offset + 600).replace(/\r\n?/g, "\n");
+  const lang = document.languageId || "";
+  const bCtx = braceCtx || analyzeCursorBraceContext(document, position);
+  let braceHint = "";
+  if (bCtx.isBraceLang && bCtx.inCodeContext) {
+    if (bCtx.immediateSuffixStartsClose && bCtx.docNetBefore <= 0) {
+      braceHint = "注意: 光标后已有匹配的闭合 '}'，不要重复输出外层 '}'。\n\n";
+    } else if (bCtx.suffixHasOuterCloseOnly || bCtx.unclosedInnerBraces > 0) {
+      braceHint = "注意: 光标前有未闭合的 '{' 块，请用匹配的 '}' 闭合所写代码块。\n\n";
+    }
+  }
+
+  const systemMsg =
+    "你是一个代码生成器。根据注释描述的任务，直接输出在光标处插入的实现代码。" +
+    "严禁重复文件中已有的 import、光标前已存在的注解(@Override/@Transactional等)、函数/类定义或光标前后的周边代码；" +
+    "不要输出 markdown 代码块标记，不要解释——只要代码。";
+  const userMsg =
+    `语言: ${lang}\n` +
+    `文件上下文(光标前):\n${preceding}\n\n` +
+    `任务（根据注释）:\n${instruction}\n\n` +
+    braceHint +
+    (suffixBrief.trim() ? `光标后的代码(仅供参考, 不要重复):\n${suffixBrief}\n\n` : "") +
+    `只输出要插入的新代码（不要重复已有 import/注解/定义/周边代码）:`;
+  return requestChat(systemMsg, userMsg, cancelToken);
+}
+
+function requestChat(systemMsg, userMsg, cancelToken, opts = {}) {
+  if (cancelToken && cancelToken.isCancellationRequested) return Promise.resolve(null);
+  const cfg = config();
+  const key = getApiKey();
+  if (!key) return Promise.reject(new Error("No API key"));
+
+  const thinkCfg = resolveThinkingConfig(cfg.get("chatThinking"));
+  const chatBudget = cfg.get("chatMaxTokens") || thinkCfg.defaultMaxTokens;
+  const maxTokens = (typeof opts.maxTokens === "number" && opts.maxTokens > 0)
+    ? opts.maxTokens
+    : chatBudget;
+  const disableStop = !!opts.disableStop;
+  const rawTimeout = cfg.get("requestTimeoutMs");
+  const timeoutMs = (typeof opts.timeoutMs === "number" && opts.timeoutMs > 0)
+    ? opts.timeoutMs
+    : (thinkCfg.thinkingType === "enabled" && (rawTimeout || 0) >= 10000
+        ? Math.max(rawTimeout, thinkCfg.minTimeoutMs)
+        : rawTimeout);
+
+  const bodyObj = {
+    model: cfg.get("model"),
+    messages: [
+      { role: "system", content: systemMsg },
+      { role: "user", content: userMsg },
+    ],
+    stream: true,
+    max_tokens: maxTokens,
+    temperature: 0,
+    thinking: { type: thinkCfg.thinkingType },
+    reasoning_effort: thinkCfg.effort,
+  };
+  if (!disableStop) bodyObj.stop = ["\n\n\n"];
+  if (opts.jsonMode) bodyObj.response_format = { type: "json_object" };
+  const body = JSON.stringify(bodyObj);
+
+  statBump("requests");
+
+  const reqStart = Date.now();
+  let ttftRecorded = false;
+  let accumulated = "";
+  const chatUrl = resolveChatUrl(cfg.get("apiBase"));
+
+  return sendSseStream({
+    url: chatUrl,
+    apiKey: key,
+    body,
+    timeoutMs,
+    cancelToken,
+    channel: opts.channel || "autocomplete",
+    getAccumulated: () => accumulated,
+    transformResult: (value) => (typeof value === "string" ? value.replace(RE_DSML_TAIL, "") : value),
+    onJson: (j, { req, finish }) => {
+      const delta = j.choices?.[0]?.delta?.content ?? "";
+      if (delta && !ttftRecorded) {
+        ttftRecorded = true;
+        recordTtft(Date.now() - reqStart);
+      }
+      accumulated += delta;
+      // Stop at a natural break — 并掐断流, 不让服务端白白继续生成
+      if (!disableStop && accumulated.includes("\n\n\n")) {
+        req.destroy();
+        finish(accumulated.replace(/\n\n\n.*$/s, ""), false);
+        return true;
+      }
+      return false;
+    },
+  });
+}
+
+module.exports = {
+  DEFAULT_FIM_URL,
+  supersedeChannel,
+  supersedeActiveRequest,
+  collectErrorBody,
+  makeAbortError,
+  makeTimeoutError,
+  isChatFimBase,
+  resolveChatUrl,
+  resolveModelsUrl,
+  requestTransport,
+  getKeepAliveAgent,
+  fetchRemoteModels,
+  isStreamBracketsUnclosed,
+  isRetryableNetworkError,
+  cancellableSleep,
+  requestFIM,
+  evaluateFIM,
+  requestCommentToCode,
+  requestChat,
+};

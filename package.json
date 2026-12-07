@@ -2,7 +2,7 @@
   "name": "ds-autocomplete",
   "displayName": "DS Autocomplete",
   "description": "DeepSeek V4 inline code autocomplete — zero quota, direct FIM endpoint. 中文母语优化版。",
-  "version": "1.10.0",
+  "version": "1.11.0",
   "publisher": "local",
   "icon": "assets/icon.png",
   "repository": {
@@ -37,6 +37,12 @@
     "onStartupFinished"
   ],
   "main": "./extension.js",
+  "scripts": {
+    "check": "node scripts/check-project.js",
+    "test": "node scripts/run-all-tests.js",
+    "test:live": "node test/brace-live-benchmark.js",
+    "package": "npx @vscode/vsce package --no-dependencies"
+  },
   "contributes": {
     "configurationDefaults": {
       "editor.inlineSuggest.suppressSuggestions": true,
@@ -47,6 +53,11 @@
     "configuration": {
       "title": "DS Autocomplete",
       "properties": {
+        "dsAutocomplete.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "启用行内代码自动补全幽灵文（可在右下角状态栏一键暂停或恢复）"
+        },
         "dsAutocomplete.apiKey": {
           "type": "string",
           "default": "",
@@ -265,6 +276,18 @@
       {
         "command": "dsAutocomplete.switchThinking",
         "title": "DS: 切换思考强度"
+      },
+      {
+        "command": "dsAutocomplete.toggleEnabled",
+        "title": "DS: 暂停/恢复代码自动补全"
+      },
+      {
+        "command": "dsAutocomplete.fetchModels",
+        "title": "DS: 从网关拉取可用模型列表"
+      },
+      {
+        "command": "dsAutocomplete.setApiKey",
+        "title": "DS: 设置 API Key (安全加密存储)"
       }
     ],
     "keybindings": [

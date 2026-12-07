@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.11.0
+
+- **模块化 DAG 架构重构**: 将扩展拆分重构为轻量入口 `extension.js` 与 `src/` 下 14 个单职责 CommonJS 模块（`constants` / `state` / `config` / `stats` / `cache` / `javaLang` / `lexer` / `contextEngine` / `postProcess` / `transport` / `ui` / `completionProvider` / `inlineTransform` / `nextEdit`），依赖图严格无环且零外部运行时 npm 依赖。
+- **低延迟传输与双通道隔离**: 新增 HTTP/HTTPS `Keep-Alive` 连接池与首字延迟（TTFT）EMA 观测；拆分 `autocomplete` 与 `command` 双请求通道，并在执行行内编辑/生成注释期间锁定目标编辑器，避免幽灵文请求互相取消或冲突；新增前缀滑动 LRU 缓存与语法感知自适应防抖。
+- **多语言上下文与 KV-Cache 优化**: 扩展 JS/TS/JSX/TSX、Go、Rust、C/C++/C# 的 imports 提取、作用域链、符号大纲与前缀边界对齐；新增跨标签页相关文件签名摘要，并将静态文件头与 imports 前置以提升 Prompt 缓存命中率。
+- **5 档思考强度与纯文本控制中心**: 升级思考强度为 `Fast`（默认）/ `Low` / `Medium` / `High` / `Max`（兼容旧别名，行内 Chat-FIM 强制关闭思考）；全面移除 `package.json` 与运行时 UI 中的 emoji；升级状态栏控制中心，新增一键暂停/恢复自动补全（`dsAutocomplete.enabled` / `dsAutocomplete.toggleEnabled`）、`/v1/models` 动态模型拉取（`dsAutocomplete.fetchModels`）、`SecretStorage` 安全加密存储 API Key（`dsAutocomplete.setApiKey`）以及 TTFT 延迟展示。
+- **工程门禁与自动化测试流水线**: 新增 `scripts/check-project.js`（校验 `package.json`、`.vscodeignore`、`node --check`、CRLF、DAG 无环与零 UI emoji）及 `scripts/run-all-tests.js`，并在 `package.json` 中提供 `npm run check` / `npm test` / `npm run test:live` / `npm run package` 脚本。
+
 ## 1.10.0 (2026-07-26)
 
 - ✨ **全局编辑预测(NES 完全体)**: 命令 `DS Autocomplete: 预测下一处编辑(全局)`(快捷键 **Ctrl+Alt+E**)——最近编辑历史+全文件发给模型, 预测文件**任意位置**的下一个修改; 光标自动跳过去, range 替换幽灵文, Tab 接受/Esc 拒绝

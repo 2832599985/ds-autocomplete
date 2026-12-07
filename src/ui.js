@@ -1,0 +1,399 @@
+"use strict";
+
+const vscode = require("vscode");
+const {
+  EXTENSION_VERSION,
+  _availableModels,
+  _thinkingLevels,
+  resolveThinkingConfig,
+} = require("./constants");
+const { state } = require("./state");
+const { config, outputChannel, dbg, getApiKey, setSecretApiKey } = require("./config");
+
+// ══════════════════════════════════════════════════════════════════════
+// 状态栏 & 模型/思考强度/统计 UI 命令
+// ══════════════════════════════════════════════════════════════════════
+
+function initStatusBar() {
+  state.statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 99);
+  state.statusBar.command = "dsAutocomplete.switchModel";
+  state.statusBar.tooltip = "Click to switch model or thinking level";
+  updateStatusBarModel();
+  state.statusBar.show();
+}
+
+function updateStatusBarModel() {
+  if (!state.statusBar) return;
+  const enabled = config().get("enabled") !== false;
+  const model = config().get("model");
+  const entry = _availableModels.find(
+    (m) => m.value === model || String(model || "").endsWith("/" + m.value)
+  );
+  const label = entry ? entry.label.replace("DeepSeek ", "") : model;
+  const thinkCfg = resolveThinkingConfig(config().get("chatThinking"));
+
+  const editor = vscode.window.activeTextEditor;
+  const lang = (editor && editor.document) ? editor.document.languageId : "";
+  const disabled = (config().get("disabledLanguages") || []).includes(lang);
+  const s = state.stats;
+  const ttftTip = s && s.avgTtftMs > 0
+    ? ` · 首字 ${s.lastTtftMs}ms (均值 ${s.avgTtftMs}ms)`
+    : "";
+
+  if (!enabled) {
+    state.statusBar.text = `$(circle-slash) DS 已暂停 · ${thinkCfg.shortLabel}`;
+    state.statusBar.tooltip =
+      `DeepSeek: ${label} · 已暂停自动补全 · 思考: ${thinkCfg.label}${lang ? ` (${lang})` : ""}${ttftTip}`;
+    return;
+  }
+
+  const langIcon = disabled ? "$(circle-slash)" : "$(symbol-text)";
+  state.statusBar.text = `${langIcon} DS ${label} · ${thinkCfg.shortLabel}`;
+  state.statusBar.tooltip = disabled
+    ? `DeepSeek: ${label} · 思考: ${thinkCfg.label} (disabled for ${lang} — check dsAutocomplete.disabledLanguages)${ttftTip}`
+    : `DeepSeek: ${label} · 思考: ${thinkCfg.label}${lang ? ` (${lang})` : ""}${ttftTip}`;
+}
+
+function showStatus(text, icon, ms) {
+  if (!state.statusBar) return;
+  state.statusBar.text = `${icon || "$(sync~spin)"} ${text}`;
+  state.statusBar.show();
+  if (state.statusTimer) clearTimeout(state.statusTimer);
+  if (ms) {
+    state.statusTimer = setTimeout(() => updateStatusBarModel(), ms);
+  }
+}
+
+function flashError(text) {
+  showStatus(text, "$(error)", 5000);
+}
+
+async function applyThinkingLevel(level) {
+  await config().update("chatThinking", level.value, true);
+  updateStatusBarModel();
+  if (typeof state.refreshSelectionHintIfActive === "function") {
+    state.refreshSelectionHintIfActive(60);
+  }
+  vscode.window.showInformationMessage(`DS 思考强度 → ${level.label}`);
+}
+
+function showMissingApiKeyWarning() {
+  vscode.window
+    .showWarningMessage(
+      "DS Autocomplete: 未配置 API key。请先设置 DeepSeek API 密钥。",
+      "设置 API Key",
+      "获取 Key",
+      "打开设置"
+    )
+    .then((choice) => {
+      if (choice === "设置 API Key") {
+        setApiKeyAction();
+      } else if (choice === "获取 Key") {
+        vscode.env.openExternal(vscode.Uri.parse("https://platform.deepseek.com/api_keys"));
+      } else if (choice === "打开设置") {
+        vscode.commands.executeCommand("workbench.action.openSettings", "dsAutocomplete.apiKey");
+      }
+    });
+}
+
+async function withProgressHelper(title, task) {
+  if (typeof vscode.window.withProgress === "function") {
+    return vscode.window.withProgress(
+      {
+        location: (vscode.ProgressLocation && vscode.ProgressLocation.Notification) || 15,
+        title,
+        cancellable: false,
+      },
+      () => task()
+    );
+  }
+  return task();
+}
+
+async function applyModelSelection(modelValue, modelLabel) {
+  await config().update("model", modelValue, true);
+  updateStatusBarModel();
+  if (typeof state.refreshSelectionHintIfActive === "function") {
+    state.refreshSelectionHintIfActive(60);
+  }
+  vscode.window.showInformationMessage(`DS Autocomplete → ${modelLabel || modelValue}`);
+}
+
+async function toggleEnabledAction() {
+  const curEnabled = config().get("enabled") !== false;
+  const nextEnabled = !curEnabled;
+  await config().update("enabled", nextEnabled, true);
+  updateStatusBarModel();
+  vscode.window.showInformationMessage(
+    nextEnabled ? "DS 代码自动补全已恢复" : "DS 代码自动补全已暂停"
+  );
+}
+
+async function setApiKeyAction() {
+  if (typeof vscode.window.showInputBox !== "function") return;
+  const val = await vscode.window.showInputBox({
+    password: true,
+    prompt: "输入 DeepSeek API Key (存入 VS Code 安全加密存储，留空按取消)",
+    placeHolder: "sk-...",
+    ignoreFocusOut: true,
+  });
+  if (!val || !val.trim()) return;
+  await setSecretApiKey(val.trim());
+  updateStatusBarModel();
+  vscode.window.showInformationMessage("DS Autocomplete: API Key 已保存至 VS Code 安全加密存储");
+}
+
+async function fetchModelsAction() {
+  let transport;
+  try {
+    transport = require("./transport");
+  } catch {
+    transport = null;
+  }
+  if (!transport || typeof transport.fetchRemoteModels !== "function") {
+    vscode.window.showWarningMessage("DS Autocomplete: 当前未加载远端模型发现模块，请稍后重试。");
+    return;
+  }
+
+  const apiBase = config().get("apiBase");
+  const apiKey = getApiKey();
+  const models = await withProgressHelper("DS: 正在从网关拉取可用模型...", () =>
+    transport.fetchRemoteModels(apiBase, apiKey)
+  );
+  if (!Array.isArray(models) || models.length === 0) {
+    vscode.window.showWarningMessage(
+      "DS Autocomplete: 未从网关拉取到可用模型，请检查 apiBase 或 API Key 配置。"
+    );
+    return;
+  }
+
+  const curModel = String(config().get("model") || "");
+  const pickItems = models
+    .map((m) => {
+      const id = typeof m === "string"
+        ? m.trim()
+        : String((m && (m.id || m.value || m.name)) || "").trim();
+      if (!id) return null;
+      const rawTitle = (m && typeof m === "object" && (m.display_name || m.label)) || id;
+      const cleanLabel = String(rawTitle).replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, "").trim() || id;
+      const isCur = id === curModel || curModel.endsWith("/" + id);
+      const descParts = [];
+      if (cleanLabel !== id) descParts.push(id);
+      if (m && typeof m === "object" && m.owned_by) descParts.push(String(m.owned_by));
+      if (m && typeof m === "object" && m.description && m.description !== id) {
+        descParts.push(String(m.description).replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, "").trim());
+      }
+      const baseDesc = descParts.filter(Boolean).join(" · ") || "网关可用模型";
+      return {
+        label: cleanLabel,
+        description: isCur ? "当前 · " + baseDesc : baseDesc,
+        value: id,
+        kind: "model",
+      };
+    })
+    .filter(Boolean);
+
+  if (pickItems.length === 0) {
+    vscode.window.showWarningMessage("DS Autocomplete: 网关返回的模型列表为空。");
+    return;
+  }
+
+  const picked = await vscode.window.showQuickPick(pickItems, {
+    placeHolder: `选择模型 (${pickItems.length} 个可用, 当前: ${curModel || "未配置"})`,
+  });
+  if (!picked || !picked.value) return;
+  await applyModelSelection(picked.value, picked.label);
+}
+
+function showStatsAction() {
+  const s = state.stats;
+  const rate = s.shown > 0 ? Math.round((s.accepted / s.shown) * 100) : 0;
+  const cacheRate = s.requests > 0 ? Math.round((s.cacheHits / (s.requests + s.cacheHits)) * 100) : 0;
+  const ttftPart = s.avgTtftMs > 0 ? ` · 首字延迟 ${s.lastTtftMs}ms (均值 ${s.avgTtftMs}ms)` : "";
+  vscode.window.showInformationMessage(
+    `DS Autocomplete v${EXTENSION_VERSION} · ${config().get("model")}\n` +
+      `补全 ${s.shown} 次 · 接受 ${s.accepted} (${rate}%) · 缓存命中 ${s.cacheHits} (${cacheRate}%)\n` +
+      `API 请求 ${s.requests} 次 · 重试 ${s.retries} 次 · 约 ${s.tokensUsed} tokens${ttftPart}`
+  );
+}
+
+function registerUiCommands(context, secretInitPromise = null) {
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration("dsAutocomplete.debug")) {
+        state.debugEnabled = config().get("debug");
+        if (state.debugEnabled) {
+          dbg("debug logging ENABLED via settings change");
+        } else {
+          outputChannel().appendLine("[debug] logging DISABLED via settings change");
+        }
+      }
+      const modelOrThinkChanged =
+        e.affectsConfiguration("dsAutocomplete.chatThinking") ||
+        e.affectsConfiguration("dsAutocomplete.model");
+      if (
+        modelOrThinkChanged ||
+        e.affectsConfiguration("dsAutocomplete.selectionHint") ||
+        e.affectsConfiguration("dsAutocomplete.disabledLanguages") ||
+        e.affectsConfiguration("dsAutocomplete.enabled")
+      ) {
+        updateStatusBarModel();
+        if (modelOrThinkChanged && typeof state.refreshSelectionHintIfActive === "function") {
+          state.refreshSelectionHintIfActive(60);
+        }
+      }
+    })
+  );
+
+  context.subscriptions.push(
+    vscode.window.onDidChangeActiveTextEditor(() => {
+      updateStatusBarModel();
+    })
+  );
+
+  // Thinking level switcher
+  context.subscriptions.push(
+    vscode.commands.registerCommand("dsAutocomplete.switchThinking", async () => {
+      const cur = resolveThinkingConfig(config().get("chatThinking"));
+      const items = Object.values(_thinkingLevels).map((lvl) => ({
+        label: lvl.label,
+        description: lvl.value === cur.value ? "当前 · " + lvl.description : lvl.description,
+        value: lvl.value,
+        _level: lvl,
+      }));
+      const picked = await vscode.window.showQuickPick(items, {
+        placeHolder: `选择 AI 思考强度 (当前: ${cur.label})`,
+      });
+      if (picked && picked._level) {
+        await applyThinkingLevel(picked._level);
+      }
+    })
+  );
+
+  // Model & thinking switcher
+  context.subscriptions.push(
+    vscode.commands.registerCommand("dsAutocomplete.switchModel", async () => {
+      const curThink = resolveThinkingConfig(config().get("chatThinking"));
+      const curModel = String(config().get("model") || "");
+      const sep = vscode.QuickPickItemKind && vscode.QuickPickItemKind.Separator;
+
+      const thinkItems = Object.values(_thinkingLevels).map((lvl) => ({
+        label: lvl.label,
+        description: lvl.value === curThink.value ? "当前 · " + lvl.description : lvl.description,
+        value: lvl.value,
+        kind: "thinking",
+        _level: lvl,
+      }));
+
+      let matchedModel = false;
+      const modelItems = _availableModels.map((m) => {
+        const isCur = m.value === curModel || curModel.endsWith("/" + m.value);
+        if (isCur) matchedModel = true;
+        return {
+          label: m.label,
+          description: isCur ? "当前 · " + m.description : m.description,
+          value: m.value,
+          kind: "model",
+        };
+      });
+      if (curModel && !matchedModel) {
+        modelItems.unshift({
+          label: curModel,
+          description: "当前自定义模型",
+          value: curModel,
+          kind: "model",
+        });
+      }
+
+      const isEnabled = config().get("enabled") !== false;
+      const actionItems = [
+        {
+          label: isEnabled ? "暂停代码自动补全" : "恢复代码自动补全",
+          description: isEnabled ? "临时关闭行内幽灵文（保留 AI 修改与生成注释）" : "重新开启行内幽灵文补全",
+          value: "__toggleEnabled",
+          kind: "action",
+        },
+        {
+          label: "从当前网关拉取可用模型",
+          description: "请求当前 apiBase 的 /v1/models 发现可用模型",
+          value: "__fetchModels",
+          kind: "action",
+        },
+        {
+          label: "设置 API Key (安全加密存储)",
+          description: "写入 VS Code SecretStorage 加密凭据库",
+          value: "__setApiKey",
+          kind: "action",
+        },
+        {
+          label: "查看延迟与缓存统计",
+          description: "查看首字延迟 (TTFT)、缓存命中率与接受率",
+          value: "__showStats",
+          kind: "action",
+        },
+      ];
+
+      const items = [];
+      if (sep !== undefined) items.push({ label: "思考强度 (AI 修改 / 生成注释 / 注释转代码)", kind: sep });
+      items.push(...thinkItems);
+      if (sep !== undefined) items.push({ label: "补全模型", kind: sep });
+      items.push(...modelItems);
+      items.push(...actionItems);
+
+      const picked = await vscode.window.showQuickPick(items, {
+        placeHolder: `选择思考强度、模型或控制操作 (当前: ${curThink.shortLabel} · ${curModel || "未配置"})`,
+      });
+      if (!picked || !picked.value) return;
+      if (picked.kind === "thinking") {
+        await applyThinkingLevel(picked._level || resolveThinkingConfig(picked.value));
+      } else if (picked.kind === "action") {
+        if (picked.value === "__toggleEnabled") {
+          await toggleEnabledAction();
+        } else if (picked.value === "__fetchModels") {
+          await fetchModelsAction();
+        } else if (picked.value === "__setApiKey") {
+          await setApiKeyAction();
+        } else if (picked.value === "__showStats") {
+          showStatsAction();
+        }
+      } else {
+        await applyModelSelection(picked.value, picked.label);
+      }
+    })
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand("dsAutocomplete.toggleEnabled", toggleEnabledAction)
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand("dsAutocomplete.fetchModels", fetchModelsAction)
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand("dsAutocomplete.setApiKey", setApiKeyAction)
+  );
+
+  // Stats
+  context.subscriptions.push(
+    vscode.commands.registerCommand("dsAutocomplete.showStats", showStatsAction)
+  );
+
+  // No API key? Prompt once (after SecretStorage check when available)
+  if (secretInitPromise && typeof secretInitPromise.then === "function") {
+    secretInitPromise.then(() => {
+      if (state.context === context && !getApiKey()) showMissingApiKeyWarning();
+    });
+  } else if (!getApiKey()) {
+    showMissingApiKeyWarning();
+  }
+}
+
+module.exports = {
+  initStatusBar,
+  updateStatusBarModel,
+  showStatus,
+  flashError,
+  applyThinkingLevel,
+  registerUiCommands,
+};

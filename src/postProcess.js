@@ -1,0 +1,969 @@
+"use strict";
+
+const vscode = require("vscode");
+const {
+  C_FAMILY_LANGS,
+  RE_FIM_END,
+  RE_FIM_BEGIN,
+  RE_FIM_HOLE,
+  RE_EOS,
+  RE_EOF,
+  RE_DSML_TAIL,
+  RE_CURSOR_TAG,
+  RE_MARKDOWN_FENCE,
+  RE_MULTIBLANK,
+  RE_ANNOTATION_LINE,
+  RE_PY_BLOCK_LINE,
+  RE_CODE_STATEMENT_START,
+  RECENT_EDITS_TTL_MS,
+  indentWidth,
+  safeLineAt,
+} = require("./constants");
+const { state } = require("./state");
+const { config, dbg } = require("./config");
+const { scanCodeBrackets, analyzeCursorBraceContext } = require("./lexer");
+const { isCommentLine } = require("./contextEngine");
+
+// ══════════════════════════════════════════════════════════════════════
+// 后处理 — 清洗、改正模式(NES/Zeta)、去重、缩进对齐、括号配平
+// ══════════════════════════════════════════════════════════════════════
+
+function cleanCompletion(text, multiLine) {
+  // 先统一换行(CRLF/孤立 CR → LF), 再剥标签/FIM token/围栏, 最后才折叠空行
+  // (顺序反了的话, 标签剥掉后留下的空行不会被折叠)
+  let cleaned = String(text || "")
+    .replace(/\r\n?/g, "\n")
+    .replace(RE_DSML_TAIL, "")
+    .replace(RE_CURSOR_TAG, "")
+    .replace(RE_FIM_END, "")
+    .replace(RE_FIM_BEGIN, "")
+    .replace(RE_FIM_HOLE, "")
+    .replace(RE_EOS, "")
+    .replace(RE_EOF, "")
+    .replace(RE_MARKDOWN_FENCE, "")
+    .replace(RE_MULTIBLANK, "\n\n")
+    .trimEnd();
+  if (!multiLine) {
+    cleaned = cleaned.split("\n")[0].trimEnd();
+  }
+  return cleaned;
+}
+
+// 行相似度: 公共前缀+后缀占比。"total = 0" vs "total = 1" → 8/9 ≈ 0.89
+function lineSimilarity(a, b) {
+  if (!a.length || !b.length) return 0;
+  const minLen = Math.min(a.length, b.length);
+  let prefix = 0;
+  while (prefix < minLen && a[prefix] === b[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < minLen - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix++;
+  return (prefix + suffix) / Math.max(a.length, b.length);
+}
+
+// 注释行不参与和 doc 代码行的对齐，但保留在最终文本里；返回首个非注释行下标
+function firstCodeLineIndex(compLines) {
+  let i = 0;
+  while (i < compLines.length - 1) {
+    const t = compLines[i].trim();
+    if (t.startsWith("#") || t.startsWith("//")) { i++; continue; }
+    break;
+  }
+  return i;
+}
+
+// 检测补全的前几行是否构成"对光标前几行的改正"。
+// 返回 { startLine } — 被改正区域的起点行; 不构成改正返回 null。
+function detectCorrectionRange(compLines, document, position) {
+  // 光标行前缀非空 = 正在续写当前行, 不判改正(与 0a 同一前提)
+  const curLineText = safeLineAt(document, position.line).text;
+  if (curLineText.slice(0, position.character).trim() !== "") return null;
+
+  // 最近编辑过的行集合(Zeta 范式: 改正目标几乎总是刚写/刚改的代码)
+  const now = Date.now();
+  const uri = document.uri.toString();
+  const recentLines = new Set();
+  for (const e of state.recentEdits) {
+    if (e.uri === uri && now - e.ts < RECENT_EDITS_TTL_MS) recentLines.add(e.line);
+  }
+  if (recentLines.size === 0) return null;
+
+  const tok = (s) => s.match(/[A-Za-z_$][\w$]*|\d+(?:\.\d+)?|[^\s\w]/g) || [];
+  const memberCalls = (s) => (s.match(/\.[A-Za-z_$][\w$]*\s*\(/g) || []).join("|");
+
+  // 从长到短试 k 行: 每行要么与 doc 精确相同, 要么"相似但不同"且是最近编辑行
+  const codeStart = firstCodeLineIndex(compLines);
+  const codeLines = compLines.slice(codeStart);
+  const maxK = Math.min(codeLines.length - 1, 3, position.line);
+  for (let k = maxK; k >= 1; k--) {
+    const startLine = position.line - k;
+    let similarCount = 0;
+    let valid = true;
+    for (let i = 0; i < k; i++) {
+      const docLine = safeLineAt(document, startLine + i).text.trim();
+      const compLine = codeLines[i].trim();
+      if (compLine === docLine) continue;                    // 精确重复, 不算改正
+      if (!recentLines.has(startLine + i)) { valid = false; break; }
+      if (lineSimilarity(compLine, docLine) < 0.85) { valid = false; break; }
+      if (tok(compLine).length !== tok(docLine).length) { valid = false; break; }
+      // 顺序调用不同方法(如 verify(repo).save(...) vs verify(repo).delete(...))是下一行而非纠错
+      if (docLine.endsWith(";") && compLine.endsWith(";")) {
+        const dm = memberCalls(docLine);
+        const cm = memberCalls(compLine);
+        if (dm && cm && dm !== cm) { valid = false; break; }
+      }
+      similarCount++;
+    }
+    if (valid && similarCount >= 1) {
+      return { startLine };
+    }
+  }
+  return null;
+}
+
+function scanLineMetrics(s) {
+  let paren = 0, bracket = 0, brace = 0;
+  let quote = null;
+  let codeOnly = "";
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (quote) {
+      if (c === "\\") { i++; continue; }
+      if (c === quote) quote = null;
+      else if (c === "\n") quote = null;
+      continue;
+    }
+    if (c === "/" && s[i + 1] === "/") {
+      const nl = s.indexOf("\n", i);
+      if (nl < 0) break;
+      i = nl;
+      continue;
+    }
+    if (c === "/" && s[i + 1] === "*") {
+      const endC = s.indexOf("*/", i + 2);
+      if (endC < 0) break;
+      i = endC + 1;
+      continue;
+    }
+    if (c === '"' && s.startsWith('"""', i)) {
+      const endTb = s.indexOf('"""', i + 3);
+      if (endTb < 0) break;
+      i = endTb + 2;
+      continue;
+    }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === "(") paren++;
+    else if (c === ")") paren--;
+    else if (c === "[") bracket++;
+    else if (c === "]") bracket--;
+    else if (c === "{") brace++;
+    else if (c === "}") brace--;
+    codeOnly += c;
+  }
+  const badness = Math.abs(paren) + Math.abs(bracket) + Math.abs(brace);
+  const doubleSemi = /;\s*;/.test(codeOnly) && !/\bfor\s*\(/.test(codeOnly);
+  const doubleComma = /,\s*,/.test(codeOnly);
+  return { paren, bracket, brace, unterminatedQuote: quote, badness, doubleSemi, doubleComma };
+}
+
+function detectIndentUnit(document, cursorIndent, completionLines) {
+  const docLines = document.getText().replace(/\r\n?/g, "\n").split("\n");
+  let tabCount = 0;
+  const spaceSizes = [];
+  for (let i = 0; i < Math.min(docLines.length, 200); i++) {
+    const m = docLines[i].match(/^([ \t]+)\S/);
+    if (!m) continue;
+    if (m[1].startsWith("\t")) { tabCount++; continue; }
+    spaceSizes.push(m[1].length);
+  }
+  if (tabCount > 0 && tabCount > spaceSizes.length) return { indentUnit: "\t", unitCols: 4 };
+  const pickSpaces = (sizes) => {
+    const ge2 = sizes.filter((n) => n >= 2);
+    if (ge2.length === 0) return null;
+    if (ge2.includes(2)) return 2;
+    if (ge2.includes(4) || ge2.every((n) => n % 4 === 0)) return 4;
+    return Math.min(...ge2);
+  };
+  const fromDoc = pickSpaces(spaceSizes);
+  if (fromDoc) return { indentUnit: " ".repeat(fromDoc), unitCols: fromDoc };
+  // 文档无缩进参考: 光标行缩进
+  if (cursorIndent.startsWith("\t")) return { indentUnit: "\t", unitCols: 4 };
+  if (/^ +$/.test(cursorIndent)) {
+    const n = cursorIndent.length;
+    const unit = n % 4 === 0 ? 4 : n % 2 === 0 ? 2 : 4;
+    return { indentUnit: " ".repeat(unit), unitCols: unit };
+  }
+  // 再看补全自身
+  const compIndents = (completionLines || [])
+    .map((l) => (l.match(/^([ \t]+)\S/) || [])[1])
+    .filter(Boolean);
+  if (compIndents.some((s) => s.startsWith("\t"))) return { indentUnit: "\t", unitCols: 4 };
+  const fromComp = pickSpaces(compIndents.map((s) => s.length));
+  if (fromComp) return { indentUnit: " ".repeat(fromComp), unitCols: fromComp };
+  return { indentUnit: "    ", unitCols: 4 };
+}
+
+// 光标严格位于【空白行】的缩进内部(列 < 缩进长度)时, 补全项需要 range 覆盖光标后剩余的缩进
+function indentReplaceRange(document, position) {
+  const line = safeLineAt(document, position.line).text;
+  if (line.trim() !== "") return undefined;
+  if (position.character >= line.length) return undefined;
+  return new vscode.Range(position, new vscode.Position(position.line, line.length));
+}
+
+function reconcileCompletionBraces(cleaned, document, position, braceCtx) {
+  if (!cleaned || !braceCtx || !braceCtx.isBraceLang || !braceCtx.inCodeContext) return cleaned;
+  const langId = String(document.languageId || "").toLowerCase();
+  const curLine = safeLineAt(document, position.line).text;
+  const charIdx = position.character;
+  const beforeOnLineCur = curLine.slice(0, charIdx);
+  const afterOnLineCur = curLine.slice(charIdx);
+  const initState = braceCtx.prefixEndState;
+
+  // A. Strip excess closing '}'
+  const allowedNetClose = braceCtx.localImmediateCloseMatchesPrefix
+    ? 0
+    : Math.max(0, braceCtx.docNetBefore);
+  let lines = cleaned.split("\n");
+  let compScan = scanCodeBrackets(lines.join("\n"), langId, initState);
+  let strippedSingleLineAfterOpenBrace = false;
+
+  const stripExcessCloses = () => {
+    while (compScan.braceDelta < -allowedNetClose) {
+      let lastIdx = lines.length - 1;
+      while (lastIdx >= 0 && lines[lastIdx].trim() === "") lastIdx--;
+      if (lastIdx < 0) return false;
+      const lastTrim = lines[lastIdx].trim();
+      if (
+        lastTrim === "}" ||
+        (/^\}\s*[;,\)]+$/.test(lastTrim) &&
+          braceCtx.sufLeadingCloses.some((sl) => sl.startsWith(lastTrim)))
+      ) {
+        lines.length = lastIdx;
+        while (lines.length > 0 && lines[lines.length - 1].trim() === "") lines.pop();
+        if (lines.length === 0) return false;
+        compScan = scanCodeBrackets(lines.join("\n"), langId, initState);
+        continue;
+      }
+      if (
+        (afterOnLineCur.trim() === "" || afterOnLineCur.trimStart().startsWith("}")) &&
+        braceCtx.immediateSuffixStartsClose &&
+        /[ \t]*\}[ \t]*$/.test(lines[lastIdx])
+      ) {
+        const candidateLine = lines[lastIdx].replace(/[ \t]*\}[ \t]*$/, "");
+        const candLines = lines.slice();
+        candLines[lastIdx] = candidateLine;
+        const nextScan = scanCodeBrackets(candLines.join("\n"), langId, initState);
+        if (
+          nextScan.closeBraces === compScan.closeBraces - 1 &&
+          nextScan.openBraceStack.length <= compScan.openBraceStack.length
+        ) {
+          if (
+            !cleaned.includes("\n") &&
+            beforeOnLineCur.trimEnd().endsWith("{") &&
+            afterOnLineCur.trim() === ""
+          ) {
+            strippedSingleLineAfterOpenBrace = true;
+          }
+          lines = candLines;
+          while (lines.length > 0 && lines[lines.length - 1].trim() === "") lines.pop();
+          if (lines.length === 0) return false;
+          compScan = nextScan;
+          continue;
+        }
+      }
+      break;
+    }
+    return true;
+  };
+  if (!stripExcessCloses()) return "";
+
+  cleaned = lines.join("\n").trimEnd();
+  if (!cleaned.trim()) return "";
+
+  if (
+    strippedSingleLineAfterOpenBrace &&
+    config().get("multiLine") === true &&
+    !cleaned.includes("\n") &&
+    !/^[ \t]/.test(cleaned)
+  ) {
+    const lineIndent = curLine.match(/^[ \t]*/)[0];
+    const { indentUnit } = detectIndentUnit(document, lineIndent, [cleaned]);
+    cleaned = "\n" + lineIndent + indentUnit + cleaned;
+    lines = cleaned.split("\n");
+    compScan = scanCodeBrackets(cleaned, langId, initState);
+  }
+
+  // B. Synthesize missing closing '}' (ONLY when multiLine === true)
+  if (config().get("multiLine") !== true) return cleaned;
+
+  const buildEffLines = (ls) => {
+    const eff = ls.slice();
+    if (!cleaned.startsWith("\n") && beforeOnLineCur.length > 0 && eff.length > 0) {
+      eff[0] = beforeOnLineCur + eff[0];
+    }
+    return eff;
+  };
+  const hasNonEmptyAfter = (ls, idx) => {
+    for (let j = idx + 1; j < ls.length; j++) {
+      if (ls[j].trim().length > 0) return true;
+    }
+    return false;
+  };
+  const nonEmptyCount = (ls) => ls.reduce((acc, l) => acc + (l.trim().length > 0 ? 1 : 0), 0);
+
+  const hasSubstantiveCodeBefore = (ls, idx) =>
+    ls.slice(0, idx).some((l) => {
+      const t = l.trim();
+      return t && !isCommentLine(l) && !t.startsWith("/*") && !t.startsWith("*") && !RE_ANNOTATION_LINE.test(l);
+    });
+
+  if (
+    compScan.openBraceStack.length > 0 &&
+    compScan.parenDelta === 0 &&
+    compScan.bracketDelta === 0 &&
+    !compScan.unterminatedString
+  ) {
+    lines = cleaned.split("\n");
+    let poppedOpenHeader = false;
+    while (nonEmptyCount(lines) >= 2) {
+      let lastIdx = lines.length - 1;
+      while (lastIdx >= 0 && lines[lastIdx].trim() === "") lastIdx--;
+      if (lastIdx < 0) break;
+      const lastInStack = compScan.openBraceStack.some((e) => e.line === lastIdx);
+      const endsOpen = compScan.lineMetrics[lastIdx] && compScan.lineMetrics[lastIdx].endsWithCodeOpenBrace;
+      if (lastInStack && endsOpen && !hasNonEmptyAfter(lines, lastIdx) && hasSubstantiveCodeBefore(lines, lastIdx)) {
+        lines.length = lastIdx;
+        while (lines.length > 0 && lines[lines.length - 1].trim() === "") lines.pop();
+        if (lines.length === 0) return "";
+        cleaned = lines.join("\n").trimEnd();
+        compScan = scanCodeBrackets(cleaned, langId, initState);
+        poppedOpenHeader = true;
+        continue;
+      }
+      break;
+    }
+    if (poppedOpenHeader) {
+      if (!stripExcessCloses()) return "";
+      cleaned = lines.join("\n").trimEnd();
+      if (!cleaned.trim()) return "";
+    }
+  }
+
+  if (
+    compScan.braceDelta > 0 &&
+    braceCtx.docNetBefore + compScan.braceDelta > Math.max(0, braceCtx.docNetBefore) &&
+    compScan.parenDelta === 0 &&
+    compScan.bracketDelta === 0 &&
+    !compScan.unterminatedString
+  ) {
+    lines = cleaned.split("\n");
+    const effLines = buildEffLines(lines);
+    const effIndentOf = (lineIdx) => (effLines[lineIdx] || "").match(/^[ \t]*/)[0];
+    const toClose = [];
+    for (const entry of compScan.openBraceStack) {
+      if (hasNonEmptyAfter(lines, entry.line)) {
+        toClose.push(entry);
+      }
+    }
+    if (toClose.length > 0) {
+      const closers = [];
+      for (let i = toClose.length - 1; i >= 0; i--) {
+        closers.push(`${effIndentOf(toClose[i].line)}}`);
+      }
+      cleaned = cleaned + "\n" + closers.join("\n");
+    }
+  } else if (
+    braceCtx.suffixHasOuterCloseOnly === true &&
+    compScan.braceDelta === 0 &&
+    compScan.parenDelta === 0 &&
+    compScan.bracketDelta === 0 &&
+    !compScan.unterminatedString
+  ) {
+    lines = cleaned.split("\n");
+    const effLines = buildEffLines(lines);
+    let lastEffIdx = effLines.length - 1;
+    while (lastEffIdx >= 0 && effLines[lastEffIdx].trim() === "") lastEffIdx--;
+    if (lastEffIdx >= 0) {
+      const lastEff = effLines[lastEffIdx];
+      const lastIndent = lastEff.match(/^[ \t]*/)[0];
+      const lastTrim = lastEff.trim();
+      const deeperIndent = indentWidth(lastIndent, 4) > indentWidth(braceCtx.innerUnclosedIndent, 4);
+      const isReturnOrThrowSemi =
+        /(?:return|throw)\b[^;{}]*;\s*$/.test(cleaned) ||
+        (deeperIndent && /^(?:return|throw)\b.*;\s*$/.test(lastTrim));
+      const isBareReturn =
+        deeperIndent &&
+        /^return(?:\s|$)/.test(lastTrim) &&
+        (langId === "go" ||
+          langId === "rust" ||
+          langId === "javascript" ||
+          langId === "typescript" ||
+          langId === "javascriptreact" ||
+          langId === "typescriptreact" ||
+          langId === "kotlin" ||
+          langId === "scala" ||
+          langId === "swift" ||
+          langId === "groovy");
+      if (isReturnOrThrowSemi || isBareReturn) {
+        cleaned = cleaned + "\n" + braceCtx.innerUnclosedIndent + "}";
+      }
+    }
+  }
+
+  return cleaned;
+}
+
+function postProcessCompletion(cleaned, document, position, braceCtx = null) {
+  if (!cleaned) return cleaned;
+  cleaned = String(cleaned).replace(/\r\n?/g, "\n");
+  const bCtx = braceCtx || analyzeCursorBraceContext(document, position);
+
+  const curLine = safeLineAt(document, position.line).text;
+  const charIdx = position.character;
+
+  // 0. 前缀去重 — 模型把光标前已写好的代码又输出一遍时裁掉
+  {
+    // 0a. 整行重复: 补全的前 k 行 == 光标前 k 行 → 丢这 k 行
+    const curPrefix = curLine.slice(0, charIdx).trim();
+    if (curPrefix === "" && cleaned.includes("\n")) {
+      const compLines = cleaned.split("\n");
+      const codeStart = firstCodeLineIndex(compLines);
+      const codeLines = compLines.slice(codeStart);
+      let drop = 0;
+      const maxK = Math.min(codeLines.length - 1, 10);
+      for (let k = maxK; k >= 1; k--) {
+        const startLine = position.line - k;
+        if (startLine < 0) continue;
+        let ok = true;
+        for (let i = 0; i < k; i++) {
+          const compT = codeLines[i].trim();
+          const docLine = safeLineAt(document, startLine + i).text;
+          if (compT === "" || compT !== docLine.trim()) { ok = false; break; }
+        }
+        if (ok) { drop = k; break; }
+      }
+      if (drop > 0) {
+        cleaned = compLines.slice(0, codeStart).concat(codeLines.slice(drop)).join("\n");
+        if (!cleaned.trim()) return "";
+      }
+    }
+    // 0a-ann. 光标前紧邻 @Annotation 行时, 剥掉补全开头重复输出的同名注解
+    if (curPrefix === "" && position.line > 0) {
+      const prevAnns = new Set();
+      for (let ln = position.line - 1; ln >= 0; ln--) {
+        const lt = safeLineAt(document, ln).text;
+        if (!RE_ANNOTATION_LINE.test(lt)) break;
+        const am = lt.match(/^\s*@([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)/);
+        if (am) prevAnns.add(am[1]);
+      }
+      if (prevAnns.size > 0) {
+        const compLines = cleaned.split("\n");
+        const codeStart = firstCodeLineIndex(compLines);
+        let idx = codeStart;
+        const keptAnns = [];
+        let droppedAnn = false;
+        while (idx < compLines.length) {
+          const lt = compLines[idx];
+          if (lt.trim() === "") { idx++; continue; }
+          if (!RE_ANNOTATION_LINE.test(lt)) break;
+          const am = lt.match(/^\s*@([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)/);
+          if (am && prevAnns.has(am[1])) {
+            droppedAnn = true;
+          } else {
+            keptAnns.push(lt);
+          }
+          idx++;
+        }
+        if (droppedAnn && idx < compLines.length) {
+          cleaned = compLines.slice(0, codeStart).concat(keptAnns, compLines.slice(idx)).join("\n");
+          if (!cleaned.trim()) return "";
+        }
+      }
+    }
+    // 0b. 行内重叠: 补全开头与光标前文本尾部重叠
+    if (!config().get("replacePartialWord")) {
+      const before = document
+        .getText(new vscode.Range(new vscode.Position(0, 0), position))
+        .replace(/\r\n?/g, "\n");
+      if (bCtx.isBraceLang && bCtx.inCodeContext) {
+        const beforeTrim = before.replace(/[ \t]+$/, "");
+        if (beforeTrim.endsWith("{")) {
+          const beforeBrace = beforeTrim.slice(0, -1).trimEnd();
+          const excludedBeforeBrace =
+            beforeBrace.endsWith("=>") ||
+            beforeBrace.endsWith("->") ||
+            ["(", "[", ",", ":"].includes(beforeBrace.slice(-1)) ||
+            /(?:^|[^=!<>])=$/.test(beforeBrace) ||
+            /\breturn$/.test(beforeBrace);
+          if (!excludedBeforeBrace && /^[ \t]*\{(?:\s*\n|\s*$)/.test(cleaned)) {
+            cleaned = cleaned.replace(/^[ \t]*\{[ \t]*/, "");
+            if (/^\n\S/.test(cleaned)) cleaned = cleaned.slice(1);
+            if (!cleaned.trim()) return "";
+          }
+        }
+      }
+      if (before.endsWith(".") && !before.endsWith("..") && /^\.[A-Za-z_$]/.test(cleaned)) {
+        cleaned = cleaned.slice(1);
+        if (!cleaned.trim()) return "";
+      }
+      const maxLen = Math.min(cleaned.length, before.length, 120);
+      for (let len = maxLen; len >= 3; len--) {
+        const prefixCand = cleaned.slice(0, len);
+        if (/\S/.test(prefixCand) && before.endsWith(prefixCand)) {
+          cleaned = cleaned.slice(len);
+          break;
+        }
+      }
+      if (!cleaned.trim()) return "";
+    }
+  }
+
+  // 1. Dedup — trim prefix that already appears right after cursor
+  const endPos = document.positionAt(document.getText().length);
+  const suffix = document.getText(new vscode.Range(position, endPos)).replace(/\r\n?/g, "\n");
+  if (suffix) {
+    for (let len = Math.min(cleaned.length, suffix.length, 40); len >= 2; len--) {
+      const candidate = cleaned.slice(0, len);
+      if (/\S/.test(candidate) && suffix.startsWith(candidate)) {
+        cleaned = cleaned.slice(len);
+        break;
+      }
+    }
+    if (!cleaned) return "";
+  }
+
+  // 1b. Tail overlap dedup against auto-closed brackets/quotes/semicolons on rest of line
+  const afterOnLineCur = curLine.slice(charIdx);
+  if (afterOnLineCur.length > 0) {
+    const beforeOnLineCur = curLine.slice(0, charIdx);
+    if (!isCommentLine(beforeOnLineCur)) {
+      const mBase = scanLineMetrics(beforeOnLineCur);
+      const maxOverlap = Math.min(cleaned.length, afterOnLineCur.length);
+      for (let len = maxOverlap; len >= 1; len--) {
+        const tail = cleaned.slice(-len);
+        if (!/^[)\]}'";,\s]/.test(tail)) continue;
+        if (afterOnLineCur.slice(0, len) !== tail) continue;
+        const rem = cleaned.slice(0, -len);
+        if (!rem.length) continue;
+        if ((tail.startsWith('"') || tail.startsWith("'")) && rem.endsWith("\\")) continue;
+        const mRem = scanLineMetrics((mBase.unterminatedQuote || "") + rem);
+        const mWithout = scanLineMetrics(beforeOnLineCur + cleaned + afterOnLineCur);
+        const mWith = scanLineMetrics(beforeOnLineCur + rem + afterOnLineCur);
+        if (mWithout.unterminatedQuote === null && mWith.unterminatedQuote !== null) continue;
+        const quoteFixed = mWithout.unterminatedQuote !== null && mWith.unterminatedQuote === null;
+        if (/[)\]}]/.test(tail) && (mRem.paren > 0 || mRem.bracket > 0 || mRem.brace > 0)) continue;
+        if (mWith.badness > mWithout.badness) continue;
+        const delimImproved =
+          quoteFixed ||
+          mWith.badness < mWithout.badness ||
+          (mWithout.doubleSemi && !mWith.doubleSemi) ||
+          (mWithout.doubleComma && !mWith.doubleComma) ||
+          /^\s+$/.test(tail);
+        if (delimImproved) {
+          cleaned = rem;
+          break;
+        }
+      }
+      if (!cleaned) return "";
+    }
+  }
+
+  // 1c. Multi-line trailing Java text block """ dedup against immediate suffix start
+  if (document.languageId === "java" && cleaned.includes("\n") && afterOnLineCur.trim() === "") {
+    const sufNl = suffix.indexOf("\n");
+    if (sufNl >= 0) {
+      const sufRestLines = suffix.slice(sufNl + 1).split("\n");
+      const firstSufIdx = sufRestLines.findIndex((l) => l.trim().length > 0);
+      const firstSufTrim = firstSufIdx >= 0 ? sufRestLines[firstSufIdx].trim() : "";
+      if (/^"""\s*;?$/.test(firstSufTrim)) {
+        const compLines = cleaned.split("\n");
+        const beforeDoc = document
+          .getText(new vscode.Range(new vscode.Position(0, 0), position))
+          .replace(/\r\n?/g, "\n");
+        let changed = false;
+        while (compLines.length > 1) {
+          let lastIdx = compLines.length - 1;
+          while (lastIdx >= 0 && compLines[lastIdx].trim() === "") lastIdx--;
+          if (lastIdx <= 0) break;
+          const lastTrim = compLines[lastIdx].trim();
+          if (lastTrim === firstSufTrim) {
+            const beforeTb = (beforeDoc.match(/"""/g) || []).length;
+            const compTb = (compLines.slice(0, lastIdx + 1).join("\n").match(/"""/g) || []).length;
+            if (beforeTb % 2 === 1 && compTb % 2 === 1) {
+              compLines.length = lastIdx;
+              changed = true;
+              continue;
+            }
+          }
+          break;
+        }
+        if (changed) {
+          cleaned = compLines.join("\n").trimEnd();
+          if (!cleaned.trim()) return "";
+        }
+      }
+    }
+  }
+
+  // 2. Fix indentation — 光标在缩进行(列 0 / 缩进内部 / 缩进末尾)时对齐到光标行缩进
+  const cursorIndent = curLine.match(/^[ \t]*/)[0];
+  if (cursorIndent.length > 0 && charIdx <= cursorIndent.length) {
+    const lineBlank = curLine.trim() === "";
+    const insideIndent = lineBlank && charIdx < cursorIndent.length;
+    const { indentUnit, unitCols } = detectIndentUnit(document, cursorIndent, cleaned.split("\n"));
+    const cursorCols = indentWidth(cursorIndent, unitCols);
+    const beforeOnLine = curLine.slice(0, charIdx);
+    const beforeCols = indentWidth(beforeOnLine, unitCols);
+
+    if (!cleaned.includes("\n")) {
+      const m = cleaned.match(/^[ \t]+/);
+      if ((charIdx > 0 && m) || insideIndent) {
+        const modelCols = m ? indentWidth(m[0], unitCols) : 0;
+        const extraCols = Math.max(0, modelCols - cursorCols);
+        const target = cursorIndent + indentUnit.repeat(Math.round(extraCols / unitCols));
+        cleaned = target.slice(charIdx) + cleaned.slice(m ? m[0].length : 0);
+      }
+    } else {
+      let lines = cleaned.split("\n");
+      const indentOf = (l) => l.match(/^[ \t]*/)[0];
+      let firstNonEmpty = lines.findIndex((l) => l.trim().length > 0);
+      if (firstNonEmpty >= 0) {
+        if (lineBlank && firstNonEmpty > 0) {
+          lines = lines.slice(firstNonEmpty);
+          firstNonEmpty = 0;
+        }
+        const modelFirstCols = indentWidth(indentOf(lines[firstNonEmpty]), unitCols);
+        let modelAnchorCols = modelFirstCols;
+        let extraFluentUnits = 0;
+        if (
+          firstNonEmpty === 0 &&
+          lines[0].trimStart().startsWith(".") &&
+          modelFirstCols > cursorCols
+        ) {
+          const extraCols = Math.min(8, modelFirstCols - cursorCols);
+          extraFluentUnits = Math.max(0, Math.round(extraCols / unitCols));
+          modelAnchorCols = modelFirstCols - extraFluentUnits * unitCols;
+        } else if (firstNonEmpty === 0 && modelFirstCols === 0 && beforeCols > 0) {
+          const refCols = lineBlank ? cursorCols : beforeCols;
+          const laterCols = lines
+            .slice(1)
+            .filter((l) => l.trim().length > 0)
+            .map((l) => indentWidth(indentOf(l), unitCols));
+          let hasRelativeZeroLater = laterCols.length === 0;
+          if (!hasRelativeZeroLater) {
+            if (bCtx && bCtx.isBraceLang && bCtx.inCodeContext) {
+              const langId = String(document.languageId || "").toLowerCase();
+              const indentScan = scanCodeBrackets(lines.join("\n"), langId, bCtx.prefixEndState);
+              let runningDepth = 0;
+              let crossedOuterClose = false;
+              for (let li = 0; li < lines.length; li++) {
+                const lm = indentScan.lineMetrics[li];
+                if (lm) runningDepth += lm.braceDelta;
+                if (li > 0 && runningDepth < 0) crossedOuterClose = true;
+                if (li === 0 || lines[li].trim().length === 0) continue;
+                const cols = indentWidth(indentOf(lines[li]), unitCols);
+                if (cols === 0) {
+                  const isOuterCloser =
+                    runningDepth < 0 &&
+                    /^\s*\}(?:\s*(?:else|catch|finally|while)\b|\s*[;,\)\]]*\s*$)/.test(lines[li]);
+                  if (!isOuterCloser && !crossedOuterClose) {
+                    hasRelativeZeroLater = true;
+                    break;
+                  }
+                }
+              }
+            } else {
+              hasRelativeZeroLater = Math.min(...laterCols) === 0;
+            }
+          }
+          if (
+            hasRelativeZeroLater ||
+            (Math.max(...laterCols) <= refCols && /[:{([]\s*$/.test(lines[0].trimEnd()))
+          ) {
+            modelAnchorCols = 0;
+          } else {
+            modelAnchorCols = refCols;
+          }
+        }
+        const extraFluentIndent = indentUnit.repeat(extraFluentUnits);
+
+        for (let i = firstNonEmpty; i < lines.length; i++) {
+          if (lines[i].trim().length === 0) continue;
+          if (i === firstNonEmpty) {
+            if (i === 0 && charIdx > 0) lines[0] = cursorIndent.slice(charIdx) + extraFluentIndent + lines[0].trimStart();
+            else lines[i] = cursorIndent + extraFluentIndent + lines[i].trimStart();
+            continue;
+          }
+          const relCols = indentWidth(indentOf(lines[i]), unitCols) - modelAnchorCols;
+          let newIndent;
+          if (relCols >= 0) {
+            newIndent = cursorIndent + indentUnit.repeat(Math.max(0, Math.round(relCols / unitCols)));
+          } else {
+            const totalUnits = Math.max(
+              0,
+              Math.round(cursorCols / unitCols) - Math.round(Math.abs(relCols) / unitCols)
+            );
+            newIndent = indentUnit.repeat(totalUnits);
+          }
+          lines[i] = newIndent + lines[i].trimStart();
+        }
+        cleaned = lines.join("\n");
+      }
+    }
+  }
+
+  // P2a. 复读循环截断 — 模型陷入重复时同一非空行连续出现3+次
+  if (cleaned.includes("\n")) {
+    const lines = cleaned.split("\n");
+    for (let i = 2; i < lines.length; i++) {
+      const t = lines[i].trim();
+      if (t.length > 3 && t === lines[i - 1].trim() && t === lines[i - 2].trim()) {
+        cleaned = lines.slice(0, i - 1).join("\n").trimEnd();
+        break;
+      }
+    }
+    if (!cleaned.trim()) return "";
+  }
+
+  // P2b. 括号整体配平 — 词法扫描, 忽略字符串/注释/正则/模板字面量中的虚假括号
+  if (cleaned.includes("\n")) {
+    const langId = document.languageId || "";
+    const initState = bCtx && bCtx.isBraceLang ? bCtx.prefixEndState : null;
+    const initTemplateDepth = initState ? initState.templateExprBraceStack.length : 0;
+    const isUnbalanced = (s) =>
+      s.parenDelta > 0 ||
+      s.bracketDelta > 0 ||
+      s.braceDelta > 0 ||
+      (bCtx &&
+        bCtx.isBraceLang &&
+        bCtx.inCodeContext &&
+        s.endState.templateExprBraceStack.length > initTemplateDepth);
+    let compScan = scanCodeBrackets(cleaned, langId, initState);
+    if (isUnbalanced(compScan)) {
+      const allLines = cleaned.split("\n");
+      const lines = allLines.slice();
+      while (lines.length > 1 && isUnbalanced(compScan)) {
+        lines.pop();
+        compScan = scanCodeBrackets(lines.join("\n"), langId, initState);
+      }
+      if (!isUnbalanced(compScan)) {
+        cleaned = lines.join("\n").trimEnd();
+      } else {
+        let depth = 0;
+        let keep = 0;
+        let lineState = initState;
+        for (let i = 0; i < allLines.length; i++) {
+          const ls = scanCodeBrackets(allLines[i], langId, lineState);
+          lineState = ls.endState;
+          depth += ls.parenDelta + ls.bracketDelta;
+          if (
+            depth === 0 &&
+            allLines[i].trim().length > 0 &&
+            !ls.unterminatedString &&
+            !lineState.inBlockComment
+          ) {
+            keep = i + 1;
+          }
+        }
+        cleaned = keep > 0 ? allLines.slice(0, keep).join("\n").trimEnd() : "";
+      }
+      if (!cleaned.trim()) return "";
+    }
+  }
+
+  // 3. 行尾补全的换行处理 — 光标在一行代码末尾(后面没东西)
+  {
+    const beforeOnLine = curLine.slice(0, charIdx);
+    const afterOnLine = curLine.slice(charIdx);
+    if (beforeOnLine.trim().length > 0 && afterOnLine.trim().length === 0) {
+      const isIndentedNextLine = /^(?: {2,}|\t+)[ \t]*\S/.test(cleaned);
+      const isInlineComment =
+        !cleaned.includes("\n") && /^(?: {2,}|\t+)(?:#|\/\/|\/\*|--)/.test(cleaned);
+      if (!config().get("multiLine")) {
+        if (isIndentedNextLine && !isInlineComment) return "";
+      } else if (!cleaned.startsWith("\n")) {
+        const isCFamily = C_FAMILY_LANGS.has(document.languageId);
+        const isAnyInlineComment = !cleaned.includes("\n") && /^\s*(?:#|\/\/|\/\*|--)/.test(cleaned);
+        if (isIndentedNextLine && !isInlineComment) {
+          cleaned = "\n" + cleaned;
+        } else if (RE_PY_BLOCK_LINE.test(beforeOnLine) && /^\S/.test(cleaned)) {
+          const lineIndent = curLine.match(/^[ \t]*/)[0];
+          const { indentUnit } = detectIndentUnit(document, lineIndent, cleaned.split("\n"));
+          const bodyIndent = lineIndent + indentUnit;
+          cleaned = "\n" + cleaned
+            .split("\n")
+            .map((l) => (l.trim().length > 0 ? bodyIndent + l : l))
+            .join("\n");
+        } else if (isCFamily && !isCommentLine(beforeOnLine) && /^\S/.test(cleaned) && !isAnyInlineComment) {
+          const trimmedBefore = beforeOnLine.trimEnd();
+          const lineIndent = curLine.match(/^[ \t]*/)[0];
+          const { indentUnit, unitCols } = detectIndentUnit(document, lineIndent, cleaned.split("\n"));
+          const prependLines = (baseIndent) => {
+            const baseCols = indentWidth(baseIndent, unitCols);
+            const ls = cleaned.split("\n");
+            const laterCols = ls
+              .slice(1)
+              .filter((l) => l.trim().length > 0)
+              .map((l) => indentWidth(l.match(/^[ \t]*/)[0], unitCols));
+            if (laterCols.length === 0 || Math.min(...laterCols) < baseCols) {
+              return "\n" + ls.map((l) => (l.trim().length > 0 ? baseIndent + l : l)).join("\n");
+            }
+            return "\n" + baseIndent + ls[0] + "\n" + ls.slice(1).join("\n");
+          };
+          if (RE_ANNOTATION_LINE.test(beforeOnLine)) {
+            cleaned = prependLines(lineIndent);
+          } else if (
+            document.languageId === "java" &&
+            trimmedBefore.endsWith('"""') &&
+            (beforeOnLine.match(/"""/g) || []).length % 2 === 1
+          ) {
+            cleaned = prependLines(lineIndent + indentUnit);
+          } else if (
+            trimmedBefore.endsWith("{") &&
+            !(!cleaned.includes("\n") && /\}\s*;?\s*$/.test(cleaned))
+          ) {
+            cleaned = prependLines(lineIndent + indentUnit);
+          } else if (
+            trimmedBefore.endsWith(";") &&
+            !/\bfor\s*\([^)]*$/.test(trimmedBefore)
+          ) {
+            cleaned = prependLines(lineIndent);
+          }
+        } else if (
+          isCommentLine(beforeOnLine) &&
+          /\S$/.test(beforeOnLine) &&
+          cleaned.includes("\n") &&
+          RE_CODE_STATEMENT_START.test(cleaned)
+        ) {
+          cleaned = "\n" + cleaned;
+        }
+      }
+    }
+  }
+
+  // 3b. Suffix next-line overlap / duplicate suppression
+  cleaned = dedupSuffixNextLines(cleaned, curLine, charIdx, cursorIndent, suffix, afterOnLineCur);
+  if (!cleaned) return "";
+
+  // 4. Unified brace balance reconciliation (strip excess '}' / synthesize missing '}')
+  if (bCtx.isBraceLang && bCtx.inCodeContext) {
+    cleaned = reconcileCompletionBraces(cleaned, document, position, bCtx);
+    if (!cleaned) return "";
+  }
+
+  return cleaned;
+}
+
+/** Strips trailing spillover lines or suppresses verbatim whole-completion duplicates of immediate suffix lines. */
+function dedupSuffixNextLines(cleaned, curLine, charIdx, cursorIndent, suffix, afterOnLineCur) {
+  if (!cleaned || afterOnLineCur.trim() !== "") return cleaned;
+  const sufNl = suffix.indexOf("\n");
+  if (sufNl < 0) return cleaned;
+
+  const sufNonEmpty = [];
+  for (const sl of suffix.slice(sufNl + 1).split("\n")) {
+    if (sl.trim().length === 0) {
+      if (sufNonEmpty.length > 0) break;
+      continue;
+    }
+    sufNonEmpty.push(sl);
+    if (sufNonEmpty.length >= 20) break;
+  }
+  if (sufNonEmpty.length === 0) return cleaned;
+
+  if (cleaned.includes("\n")) {
+    const compLines = cleaned.split("\n");
+    const compNonEmpty = [];
+    for (let li = 0; li < compLines.length; li++) {
+      if (compLines[li].trim().length > 0) {
+        compNonEmpty.push({ lineIdx: li, text: compLines[li] });
+      }
+    }
+    if (compNonEmpty.length >= 2) {
+      const maxK = Math.min(compNonEmpty.length, sufNonEmpty.length);
+      for (let k = maxK; k >= 1; k--) {
+        if (k === compNonEmpty.length) continue;
+        if (
+          k === 1 &&
+          (sufNonEmpty[0].trim().length < 8 || /^[{}()\[\];,]+$/.test(sufNonEmpty[0].trim()))
+        ) {
+          continue;
+        }
+        let matched = true;
+        for (let j = 0; j < k; j++) {
+          if (compNonEmpty[compNonEmpty.length - k + j].text !== sufNonEmpty[j]) {
+            matched = false;
+            break;
+          }
+        }
+        if (matched) {
+          const cutAt = compNonEmpty[compNonEmpty.length - k].lineIdx;
+          cleaned = compLines.slice(0, cutAt).join("\n").trimEnd();
+          if (!cleaned.trim()) return "";
+          break;
+        }
+      }
+    }
+  }
+
+  let effNonEmpty = [];
+  if (cleaned.startsWith("\n")) {
+    effNonEmpty = cleaned
+      .replace(/^\n+/, "")
+      .split("\n")
+      .filter((l) => l.trim().length > 0);
+  } else if (curLine.trim() === "" && charIdx <= cursorIndent.length) {
+    const candLines = cleaned.split("\n");
+    candLines[0] = curLine.slice(0, charIdx) + candLines[0];
+    effNonEmpty = candLines.filter((l) => l.trim().length > 0);
+  }
+
+  if (
+    effNonEmpty.length > 0 &&
+    effNonEmpty.length <= sufNonEmpty.length &&
+    effNonEmpty.every((l, idx) => l === sufNonEmpty[idx]) &&
+    effNonEmpty.some((l) => {
+      const t = l.trim();
+      return t.length >= 6 && !/^[{}()\[\];,]+$/.test(t);
+    })
+  ) {
+    return "";
+  }
+
+  return cleaned;
+}
+
+function makeCompletionItem(text, range) {
+  // Tabby pattern: attach a command that fires when the user accepts (Tab)
+  return new vscode.InlineCompletionItem(text, range, {
+    title: "",
+    command: "dsAutocomplete.onAccept",
+    arguments: [],
+  });
+}
+
+// 构造补全项: 构成改正 → range 覆盖旧行(接受=替换); 否则普通插入。
+function makeCorrectionAwareItem(final, document, position) {
+  const corr = detectCorrectionRange(final.split("\n"), document, position);
+  const indentRange = indentReplaceRange(document, position);
+  if (corr) {
+    dbg(`correction mode: replacing from line ${corr.startLine}`);
+    return makeCompletionItem(final, new vscode.Range(
+      new vscode.Position(corr.startLine, 0), indentRange ? indentRange.end : position));
+  }
+  return makeCompletionItem(final, indentRange);
+}
+
+module.exports = {
+  cleanCompletion,
+  lineSimilarity,
+  firstCodeLineIndex,
+  detectCorrectionRange,
+  scanLineMetrics,
+  detectIndentUnit,
+  indentReplaceRange,
+  reconcileCompletionBraces,
+  postProcessCompletion,
+  makeCompletionItem,
+  makeCorrectionAwareItem,
+};

@@ -1,198 +1,161 @@
-# DS Autocomplete — DeepSeek 代码自动补全
+# DS Autocomplete
 
-直连 DeepSeek API 的行内代码自动补全 VSCode 扩展。两种模式自动切换：代码中间用 **FIM 填空**，注释后用 **chat API 生成实现**。
-
-> 🆕 v1.9.1：思考强度两档 + token 预算 8000/16000(可覆盖至 40000) + 最近编辑注入 + 作用域链/符号大纲 + 后处理四件套
+直连 DeepSeek API 的 VS Code 行内代码自动补全与智能编辑扩展（零中间商额度限制、零外部 npm 运行时依赖）。支持原生 FIM 端点（`/beta/completions`）、兼容 OpenAI 网关的 Chat-FIM（`/v1/chat/completions`）、Cursor 风格选中代码行内修改与右键生成注释、全局下一处编辑预测（NES），以及多语言词法级括号配平。
 
 ---
 
-## 特性一览
+## 核心特性 (v1.11.0)
 
-| 特性 | 说明 |
+| 能力 | 说明 |
 |------|------|
-| 🧠 **comment-to-code** | 注释后自动切 chat API——注释当指令执行生成代码 |
-| 🤔 **思考强度两档** | `med`(默认,关思考秒出省token) / `max`(开思考,复杂注释质量更高) |
-| 🎯 **作用域链注入** | prompt 头部标注 `class > def` 链——长函数截断后模型也知道自己在哪 |
-| 📇 **符号大纲** | 文件内全部 def/class 签名入 prompt——调函数不瞎编名字 |
-| 🕒 **最近编辑注入** | 跨文件追踪你刚改的行——改完 A 文件,B 文件补全新签名 |
-| ✂️ **后处理四件套** | 去重(防重抄下文) + 缩进重对齐(检测 tabs/spaces) + 复读截断 + 括号配平 |
-| 🔍 **幽灵文全生命周期** | Tab 接受 (100% 可靠) / 光标移走拒绝 / 被覆盖忽略，全可观测 |
-| 📂 **智能上下文** | 文件路径 + imports 提取 + 函数边界对齐 |
-| 🚀 **流式早停** | 5-8 token 即展示，不等完整生成 |
-| 💾 **缓存** | LRU + TTL，100 条缓存跨会话持久化 |
-| ✂️ **逐词/逐行接受** | `Cmd+Right` 一词、`Cmd+Down` 一行 |
-| 🎯 **模型切换** | 右下角点击 → V4 Flash / V4 Pro / Coder |
-| 📊 **统计面板** | 接受率、缓存命中率、拒绝率 |
-| 🛡️ **健壮** | 文本选中跳过、历史恢复、重试退避、空文件/字符串过滤 |
+| **双模补全路由** | 代码上下文直连原生 FIM (`/beta/completions`) 或 OpenAI 兼容网关 Chat-FIM (`/v1/chat/completions`)；注释后自动切换 `commentToCode` 生成实现代码 |
+| **极速响应与 KV 缓存优化** | HTTP/HTTPS Keep-Alive 连接池、首字流式早停（TTFT 监控）、前缀滑动 LRU+TTL 缓存、语法感知自适应防抖，以及静态信息前置的 KV-Cache 友好 Prompt 顺序 |
+| **双通道请求隔离** | 自动补全通道（`autocomplete`）与显式指令通道（`command`）相互隔离；主动执行 AI 修改/生成注释期间锁定目标编辑器防幽灵文抢占 |
+| **5 档 AI 思考强度** | `Fast`（默认，0 推理延迟）/ `Low` / `Medium` / `High` / `Max`；行内打字 Chat-FIM 始终强制禁用思考 (`thinking: disabled`) 以保障输入极速 |
+| **Cursor 风格选中修改** | 选中代码后在视口可见行尾展示纯文本提示，悬停浮窗提供操作入口；按 `Ctrl+Alt+K` (`Cmd+Alt+K`) 打开预设与自定义指令 QuickPick，支持一键优化与修复 Bug |
+| **上下文生成注释 + 安全护栏** | 右键菜单为选中代码或整个文件生成地道语言注释（Javadoc / JSDoc / Python docstring 等）；内置词法级代码保真守卫（`verifyCodePreserved`），发现模型删改或截断代码自动拒绝替换 |
+| **全局编辑预测 (NES)** | `Ctrl+Alt+E` 结合最近编辑历史与全文预测下一处编辑位置，自动跳转并提供幽灵文预览或整行删除确认 |
+| **多语言上下文与词法配平** | 覆盖 Java / JS / TS / Python / Go / Rust / C / C++ / C# 的 imports 提取、作用域链、符号大纲、跨标签页邻居摘要，以及字符串/注释/正则/模板免疫的词法级括号配平 |
+| **控制中心与安全密钥** | 右下角纯文本状态栏一键切换模型与思考强度、暂停/恢复补全、从网关 `/v1/models` 动态拉取模型、将 API Key 加密写入 VS Code `SecretStorage`，以及查看 TTFT 与缓存命中率 |
 
 ---
 
-## 安装
+## 安装与配置
+
+### 1. 安装或本地打包
 
 ```bash
-code --install-extension https://github.com/heshuren371/ds-autocomplete/releases/latest/download/ds-autocomplete-1.9.5.vsix
+npm run package
+code --install-extension ds-autocomplete-1.11.0.vsix
 ```
 
-`Cmd+Shift+P` → `Reload Window`。
+### 2. 配置 API Key（推荐安全加密存储）
+
+可通过以下任一方式配置：
+
+1. 点击右下角状态栏 `DS ...` 打开控制中心 -> 选择 **设置 API Key (安全加密存储)**（或命令面板执行 `DS: 设置 API Key (安全加密存储)`），密钥将存入 VS Code `SecretStorage`。
+2. 或在设置（`Cmd+,` / `Ctrl+,`）中搜索 `dsAutocomplete.apiKey` 填入密钥（作为回退配置）。
+
+如需使用自定义兼容网关（如代理或私有部署），可设置 `dsAutocomplete.apiBase` 后在控制中心点击 **从当前网关拉取可用模型**（命令 `DS: 从网关拉取可用模型列表`）。
 
 ---
 
-## 配置 API Key
+## 快捷键与命令
 
-`Cmd+,` → 搜 `dsAutocomplete` → **Api Key** 粘贴 `sk-` 开头的 key。
+| 快捷键 | 命令 | 说明 |
+|--------|------|------|
+| `Tab` | — | 接受完整行内补全 |
+| `Ctrl+Right` / `Cmd+Right` | `dsAutocomplete.acceptWord` | 逐词接受补全 |
+| `Ctrl+Down` / `Cmd+Down` | `dsAutocomplete.acceptLine` | 逐行接受补全 |
+| `Ctrl+Alt+K` / `Cmd+Alt+K` | `dsAutocomplete.inlineEdit` | AI 修改选中代码（`DS: AI 修改选中代码…`） |
+| `Ctrl+Alt+E` | `dsAutocomplete.nextEdit` | 全局预测下一处编辑（`DS Autocomplete: 预测下一处编辑(全局)`） |
 
-没有 key：去 [platform.deepseek.com](https://platform.deepseek.com) 注册即可。
+### 全部已注册命令
 
----
-
-## 使用
-
-### 触发补全
-
-打开 Python / JavaScript / TypeScript / Go / Rust / Java / C / C++ 文件，正常打字：
-
-```python
-# 筛选偶数并存入新列表
-even_list = [     ← 灰字自动出现
-```
-
-| 按键 | 行为 |
-|------|------|
-| **Tab** | 接受整段补全 |
-| **Cmd+Right** | 接受一个词 |
-| **Cmd+Down** | 接受一行 |
-| **Esc** | 拒绝 |
-| **继续打字** | 幽灵文自动收缩 |
-
-### comment-to-code
-
-在注释后另起一行，灰字出现的是对注释的实现代码（走 chat API）。
-
-```python
-# 1. 读取 CSV 文件
-# 2. 按成绩排序
-# 3. 输出前三名
-              ← 光标在这里等补全 → 自动生成实现代码
-```
-
-`dsAutocomplete.commentToCode` 可关。
-
-### 切换模型
-
-右下角状态栏 → 点击 `DS V4 Flash` → 菜单选模型。
-
-### 查看统计
-
-`Cmd+Shift+P` → `DS Autocomplete: Show Stats`
+- `DS Autocomplete: Switch Model` (`dsAutocomplete.switchModel`) — 打开控制中心（思考强度 / 模型 / 暂停恢复 / 拉取模型 / 设置 Key / 统计）
+- `DS: 切换思考强度` (`dsAutocomplete.switchThinking`)
+- `DS: 暂停/恢复代码自动补全` (`dsAutocomplete.toggleEnabled`)
+- `DS: 从网关拉取可用模型列表` (`dsAutocomplete.fetchModels`)
+- `DS: 设置 API Key (安全加密存储)` (`dsAutocomplete.setApiKey`)
+- `DS Autocomplete: Show Info` (`dsAutocomplete.showStats`) — 查看补全次数、接受率、缓存命中率与首字延迟 (TTFT)
+- `DS: AI 修改选中代码…` (`dsAutocomplete.inlineEdit`)
+- `DS: 优化选中代码` (`dsAutocomplete.inlineEditOptimize`)
+- `DS: 找出并修复选中代码 Bug` (`dsAutocomplete.inlineEditFixBugs`)
+- `DS: 为选中代码生成注释` (`dsAutocomplete.generateComments`)
+- `DS: 为当前文件生成注释` (`dsAutocomplete.generateFileComments`)
+- `DS Autocomplete: 预测下一处编辑(全局)` (`dsAutocomplete.nextEdit`)
+- `DS Autocomplete: Accept Word` (`dsAutocomplete.acceptWord`)
+- `DS Autocomplete: Accept Line` (`dsAutocomplete.acceptLine`)
 
 ---
 
-## 设置
+## 思考强度档位
 
-打开方式：`Cmd+,` → 搜 `dsAutocomplete`；或直接编辑 settings.json（键名前缀 `dsAutocomplete.`）。
+配置项 `dsAutocomplete.chatThinking` 作用于 **AI 修改选中代码、生成注释、注释转代码（comment-to-code）、全局编辑预测**；行内打字 FIM / Chat-FIM 补全始终关闭思考以保持最低延迟。
 
-### 思考强度（comment-to-code 专用）
+| 档位 | 模式 | 默认 `chatMaxTokens` | 适用场景 |
+|------|------|----------------------|----------|
+| `fast`（默认） | 关闭思考 | `8000` | 日常高频交互，0 推理延迟、最省 token |
+| `low` | 轻量思考 | `12000` | 简单重构与常见注释生成 |
+| `medium` | 中等思考 | `14000` | 常规代码修改与模块级注释 |
+| `high` | 深度思考 | `16000` | 复杂重构与隐蔽 Bug 排查 |
+| `max` | 极限思考 | `16000` | 疑难算法与复杂多步逻辑 |
 
-写注释生成实现代码时，模型要不要"先想再写"：
+兼容旧版别名：`med` / `none` / `off` / `disabled` 自动映射为 `fast`，`minimal` 映射为 `low`，`xhigh` 映射为 `high`。设置 `dsAutocomplete.chatMaxTokens` 为非 0 正数（最高 `128000`）可覆盖默认输出上限。
 
-| 档 | 效果 | 适合 |
-|---|---|---|
-| `med`（默认） | 关闭思考——秒出，实测省 ~95% token | 日常 |
-| `max` | 开启思考——复杂逻辑质量更高，慢几秒 | 多步算法/复杂注释 |
+---
 
-**切换方法**（二选一）：
+## 全部配置项
 
-```jsonc
-// settings.json
-"dsAutocomplete.chatThinking": "max"   // 或 "med"(默认,删掉这行即恢复)
-```
-
-或 `Cmd+,` → 搜 `chatThinking` → 下拉选择。
-
-> 注意：只影响**注释→代码**（chat 路径）。普通代码补全（FIM）永远不走思考——实测 DeepSeek FIM 端点免疫该参数，inline 补全要的就是快。
-
-### 思考 token 上限
-
-comment-to-code 的输出预算（`max_tokens`）：
-
-| 档 | 默认预算 |
-|---|---|
-| `med` | 8000 |
-| `max` | 16000 |
-
-**手动覆盖**（想要更高直接填，比如 40000）：
-
-```jsonc
-"dsAutocomplete.chatMaxTokens": 40000   // 0 = 自动(8000/16000), 上限 128000
-```
-
-**关键认知：`max_tokens` 是上限不是消费。** 实测官方 API：预算填 40000 问 "1+1=?" 只花 5 个 token。拉高预算只是让长实现不被截断，短回答不多烧一分钱。
-
-### 全部配置项
-
-| 设置项 | 默认值 | 说明 |
+| 配置项 | 默认值 | 说明 |
 |--------|--------|------|
-| `apiKey` | — | DeepSeek API key（[申请](https://platform.deepseek.com)） |
-| `model` | `deepseek-v4-flash` | 模型（flash / pro / coder） |
-| `chatThinking` | `med` | 思考强度：`med`关 / `max`开（仅 comment-to-code） |
-| `chatMaxTokens` | `0` | comment-to-code 输出上限覆盖，0=自动(8000/16000) |
-| `maxTokens` | `80` | FIM 单次补全最大 token |
-| `temperature` | `0` | 采样温度（0=确定性） |
-| `debounceMs` | `200` | 按键后等待 ms 再请求 |
-| `requestTimeoutMs` | `12000` | 请求超时 |
-| `multiLine` | `true` | 多行补全开关 |
-| `multiLineMode` | `always` | 多行策略 |
-| `commentToCode` | `true` | 注释→代码模式开关 |
-| `replacePartialWord` | `false` | 补全替换光标处半个词（**别开**——会破坏幽灵文跟随收缩） |
-| `triggerOnExplicit` | `true` | 手动触发也补全 |
-| `skipInString` | `false` | 字符串内跳过（**别开**——会杀掉 `print("hello` 这类最需要的补全） |
-| `maxPrefixChars` | `8000` | 上文字符上限(≈200行,prompt缓存重复部分仅10%费用) |
-| `maxSuffixChars` | `4000` | 下文字符上限(≈100行,防模型重抄下文) |
-| `wholeFileMaxChars` | `24000` | 全文件模式阈值：小文件整篇喂模型不截断(V4 上下文 1M+缓存命中 2% 价),0=关 |
-| `stopTokens` | `[]` | 额外停止序列 |
-| `enabledLanguages` | `["*"]` | 启用补全的语言 |
-| `disabledLanguages` | `[]` | 在此语言里关闭（优先级高于 enabled） |
-| `debug` | `false` | 日志输出到 Output 面板「DS Autocomplete」 |
+| `dsAutocomplete.enabled` | `true` | 行内代码自动补全幽灵文总开关（可在状态栏控制中心一键暂停/恢复） |
+| `dsAutocomplete.apiKey` | `""` | DeepSeek API Key 回退设置（优先读取 VS Code `SecretStorage`） |
+| `dsAutocomplete.model` | `"deepseek-v4-flash"` | 补全与对话模型（支持 `deepseek-v4.1-flash`、`deepseek-v4-flash`、`deepseek-v4-pro`、`deepseek-coder` 或网关自定义 ID） |
+| `dsAutocomplete.apiBase` | `"https://api.deepseek.com/beta/completions"` | API 端点 URL（自动适配 `/beta/completions`、`/v1/completions`、`/v1`、`/v1/chat/completions` 或裸域名） |
+| `dsAutocomplete.chatThinking` | `"fast"` | AI 思考强度：`fast` / `low` / `medium` / `high` / `max` |
+| `dsAutocomplete.chatMaxTokens` | `0` | Chat / 注释转代码输出上限覆盖，`0` 表示随思考档位自动选择 |
+| `dsAutocomplete.maxTokens` | `80` | 单次 FIM 补全最大 token 数（范围 `10`–`500`） |
+| `dsAutocomplete.temperature` | `0` | 采样温度（`0` 为确定性输出） |
+| `dsAutocomplete.debounceMs` | `200` | 基础防抖延迟 ms（范围 `100`–`2000`） |
+| `dsAutocomplete.requestTimeoutMs` | `12000` | API 请求超时 ms（范围 `3000`–`30000`） |
+| `dsAutocomplete.multiLine` | `true` | 启用多行补全 |
+| `dsAutocomplete.multiLineMode` | `"always"` | 多行策略：`always` / `auto` / `never` |
+| `dsAutocomplete.commentToCode` | `true` | 光标位于注释后时自动通过 Chat API 生成实现代码 |
+| `dsAutocomplete.chainedTab` | `true` | 连锁补全：接受一段补全后自动触发下一段 |
+| `dsAutocomplete.selectionHint` | `true` | 选中代码时在行尾显示操作提示与悬停按钮栏 |
+| `dsAutocomplete.replacePartialWord` | `false` | 是否覆盖光标处半个词（保持 `false` 以保留 VS Code 原生输入收缩体验） |
+| `dsAutocomplete.triggerOnExplicit` | `true` | 支持显式触发及空括号自动触发 |
+| `dsAutocomplete.skipInString` | `false` | 是否跳过未闭合字符串内部补全（建议保持 `false`） |
+| `dsAutocomplete.maxPrefixChars` | `8000` | 上文最大字符数（`500`–`10000`） |
+| `dsAutocomplete.maxSuffixChars` | `4000` | 下文最大字符数（`0`–`5000`） |
+| `dsAutocomplete.wholeFileMaxChars` | `24000` | 全文件上下文模式阈值（字符），`0` 为关闭 |
+| `dsAutocomplete.stopTokens` | `[]` | 额外停止序列 |
+| `dsAutocomplete.enabledLanguages` | `["*"]` | 启用补全的语言 ID 列表 |
+| `dsAutocomplete.disabledLanguages` | `[]` | 显式禁用的语言 ID 列表（支持按语言覆盖） |
+| `dsAutocomplete.debug` | `false` | 输出详细调试日志至「DS Autocomplete」Output 面板 |
 
 ---
 
-## 更新
+## 模块化架构
 
-```bash
-code --install-extension https://github.com/heshuren371/ds-autocomplete/releases/latest/download/ds-autocomplete-1.9.5.vsix
+v1.11.0 将原有单文件重构为严格的零环依赖 CommonJS DAG 分层架构（`extension.js` + `src/` 下 14 个职责单一的模块）：
+
+```
+extension.js
+  ├── src/constants.js          语言集合、预编译正则、模型/思考档位配置、纯文本与位置工具
+  ├── src/state.js              共享运行时状态与瞬态/缓存清理
+  ├── src/config.js             配置读取、Output 调试日志、SecretStorage 凭据读写
+  ├── src/stats.js              统计指标与首字延迟 (TTFT) EMA 计算
+  ├── src/cache.js              LRU+TTL 缓存（含前缀滑动命中）与建议历史恢复
+  ├── src/javaLang.js           Java 声明/字段/Text Block/括号扫描工具
+  ├── src/lexer.js              多语言词法级括号/注释/字符串/正则/模板扫描与代码保真校验
+  ├── src/contextEngine.js      多语言 imports/作用域链/符号大纲/跨文件摘要与 KV 缓存顺序 FIM 构造
+  ├── src/postProcess.js        清洗、前后缀去重、缩进重对齐、复读截断、括号配平与改正模式
+  ├── src/transport.js          Keep-Alive SSE 传输、双通道隔离、重试退避与 /v1/models 发现
+  ├── src/ui.js                 状态栏（含暂停态与 TTFT）、纯文本控制中心与配置指令
+  ├── src/completionProvider.js 行内补全提供器、即时余量、逐词/逐行接受与连锁补全
+  ├── src/inlineTransform.js    选中提示、Hover/CodeAction、AI 修改选中代码与右键生成注释
+  └── src/nextEdit.js           全局下一处编辑预测 (NES) 与文本定位/删除确认
 ```
 
 ---
 
-## 更新日志
+## 工程校验与测试
 
-### v1.9.x
-- 🆕 **思考强度两档**：`med`(默认,关思考秒出省 ~95% token) / `max`(开思考,复杂注释质量更高)——实测官方 API 默认开思考白烧 token
-- 🆕 **最近编辑注入**：跨文件追踪刚改的行——改完 A 文件,B 文件补全新签名
-- 🆕 **作用域链 + 符号大纲**：长函数截断后模型也知道自己在哪、调函数不瞎编名字
-- 🆕 **后处理四件套**：去重 + 缩进重对齐 + 复读截断 + 括号配平
-- 🐛 修 `unitLen` 未声明(多行+缩进光标时幽灵文静默消失)
-- 🐛 修 6 个逻辑 bug(dedup 越界/chat 互斥/历史去重等)
+```bash
+# 静态工程门禁：package.json schema、.vscodeignore、全部 JS 语法检查、CRLF、DAG 无环、零 UI Emoji
+npm run check
 
-### v1.6.x
-- 🆕 **comment-to-code**：注释后自动 chat API 生成实现
-- 🆕 **幽灵文全生命周期**：接受/拒绝/忽略 追踪
-- 🆕 **每语言禁用** + 状态栏语言指示
-- 🆕 **智能上下文**：文件路径 + imports + 函数边界对齐
-- 🆕 **流式早停**：5-8 token 立即展示
-- 🆕 **文本选中跳过**（Tabby 同款）
-- ⚡ 正则编译到模块顶层 + imports 缓存 + dbg 惰性
-- ⚡ `maxPrefixChars` 默认降到 2000（token 节省）
-- 🐛 FIM 格式修复（删错误 token 包裹）
-- 🐛 Stop token 放宽（函数体内空行不截 return）
-- 🐛 `Cmd+Right`/`Cmd+Down` 异步清空崩溃
+# 先执行工程门禁，再依次运行全部确定性测试套件并输出汇总耗时表
+npm test
 
-### v1.1.0
-- 流式 SSE、LRU 缓存、逐词/逐行接受、重试、统计面板
-
-### v1.0.0
-- 首次发布
+# 运行真实接口括号配平基准测试（需要本地/网关测试环境）
+npm run test:live
+```
 
 ---
 
-MIT © 2024
+## 许可证
+
+[MIT](LICENSE)
